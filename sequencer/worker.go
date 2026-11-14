@@ -106,6 +106,7 @@ type Worker struct {
 	failCh    chan struct{}
 
 	skipFinal                                        atomic.Bool
+	failing                                          atomic.Bool // failErr 已设置,供批内逐条短路
 	processed, duplicates, invalid, snaps, snapFails atomic.Int64
 }
 
@@ -225,6 +226,16 @@ func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 		return err
 	}
 	for i := range batch {
+		// produce 失败后必须停止 emit 本批剩余记录。否则这些 (conv, seq) 会被写进
+		// kafka-seq,而 Worker 随即退出、检查点回退,重放时再写一遍 —— 净效果是
+		// 多出一批必然被覆盖的记录。README 不变量 #2 要求的是"整体放弃"。
+		//
+		// 这里用 atomic 读,窗口是上一条 emit 到这一条循环开始;更细的窗口无法
+		// 消除:emit 不能持 mu(done 可能同步回调),所以失败检测与 emit 之间
+		// 必然存在竞态。残余部分由下游 (conv_id, seq) 唯一索引吸收。
+		if w.failing.Load() {
+			return w.failure()
+		}
 		r := &batch[i]
 		if r.Offset != w.nextOff {
 			// raw 被截断(保留期过短)、topic 重建或消费者重置都会走到这里:
@@ -365,6 +376,7 @@ func (w *Worker) setFailLocked(err error) {
 		return
 	}
 	w.failErr = err
+	w.failing.Store(true)
 	select {
 	case w.failCh <- struct{}{}:
 	default:

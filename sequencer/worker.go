@@ -71,6 +71,16 @@ type persistResult struct {
 	err error
 }
 
+// pendingKey 用「去重键 + 序号」定位等待者,不能只用 dedupKey。
+//
+// 同一个 cmid 在窗口过期后会被当作新消息、拿到新的 seq,并覆盖 dedup 表里同 key
+// 的条目;此时旧 seq 的 produce 回调若后到,只按 key 取等待者就会把新记录的
+// 重试一并回复成旧 seq。按 seq 区分后,每条 ack 只兑现它自己那一轮的等待者。
+type pendingKey struct {
+	k   dedupKey
+	seq int64
+}
+
 // Worker 负责一个 raw 分区。Run 内部是单 goroutine,会话状态无需加锁;
 // 只有 dedup 表、pending 与失败状态会被 produce 回调并发访问,由 mu 保护。
 type Worker struct {
@@ -100,7 +110,7 @@ type Worker struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	dedup     *dedupTable
-	pending   map[dedupKey][]string // 原消息尚未 ack 时到来的重试,等 ack 后回复
+	pending   map[pendingKey][]string // 原消息尚未 ack 时到来的重试,等 ack 后回复
 	nInflight int
 	failErr   error
 	failCh    chan struct{}
@@ -129,7 +139,7 @@ func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worke
 		missSet:      make(map[string]struct{}),
 		persistDone:  make(chan persistResult, 1),
 		dedup:        newDedupTable(),
-		pending:      make(map[dedupKey][]string),
+		pending:      make(map[pendingKey][]string),
 		failCh:       make(chan struct{}, 1),
 	}
 	w.cond = sync.NewCond(&w.mu)
@@ -314,7 +324,9 @@ func (w *Worker) process(r *RawRecord) error {
 	if v, ok := w.dedup.get(k, ts, w.windowMs); ok {
 		if !v.acked {
 			// 原消息还没被 kafka-seq 确认:不能先回 seq,挂起等 ack。
-			w.pending[k] = append(w.pending[k], r.Reply)
+			// 按 (key, 命中的 seq) 挂:同 key 可能已经被窗口外的新消息覆盖。
+			pk := pendingKey{k, v.seq}
+			w.pending[pk] = append(w.pending[pk], r.Reply)
 			w.mu.Unlock()
 			w.duplicates.Add(1)
 			return nil
@@ -368,8 +380,9 @@ func (w *Worker) onAck(k dedupKey, seq int64, reply string, err error) {
 		return
 	}
 	w.dedup.markAcked(k, seq)
-	waiters := w.pending[k]
-	delete(w.pending, k)
+	pk := pendingKey{k, seq}
+	waiters := w.pending[pk]
+	delete(w.pending, pk)
 	w.cond.Broadcast()
 	w.mu.Unlock()
 

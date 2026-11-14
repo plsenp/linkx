@@ -94,6 +94,18 @@ func (f *fakeStore) Snapshot(_ context.Context, s Snapshot) error {
 
 func (f *fakeStore) ckpt() int64 { f.mu.Lock(); defer f.mu.Unlock(); return f.ckptOff }
 func (f *fakeStore) snapCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.snaps }
+func (f *fakeStore) convLast(id string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.convs[id]
+}
+
+// setFailAfter:>=0 时,成功这么多次快照后所有快照都失败;-1 恢复正常。
+func (f *fakeStore) setFailAfter(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAfter = n
+}
 
 type fakeSink struct {
 	mu   sync.Mutex
@@ -119,6 +131,77 @@ func (s *fakeSink) all() []OutRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]OutRecord(nil), s.out...)
+}
+
+// syncSink 在 Emit 内部同步回调 done,用来构造「第一条就失败」的确定性时序。
+// fakeSink 是异步的,压不出「failErr 已置位后同批是否继续 emit」这个分支。
+type syncSink struct {
+	mu  sync.Mutex
+	out []OutRecord
+}
+
+func (s *syncSink) Emit(o OutRecord, done func(error)) {
+	s.mu.Lock()
+	s.out = append(s.out, o)
+	s.mu.Unlock()
+	done(errors.New("broker unavailable"))
+}
+
+func (s *syncSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.out)
+}
+
+// manualSink 把 ack 交给测试控制,用来验证「原消息未 ack 时重试挂起」。
+type manualSink struct {
+	mu    sync.Mutex
+	out   []OutRecord
+	dones []func(error)
+}
+
+func (s *manualSink) Emit(o OutRecord, done func(error)) {
+	s.mu.Lock()
+	s.out = append(s.out, o)
+	s.dones = append(s.dones, done)
+	s.mu.Unlock()
+}
+
+func (s *manualSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.out)
+}
+
+func (s *manualSink) ack(i int, err error) {
+	s.mu.Lock()
+	d := s.dones[i]
+	s.mu.Unlock()
+	d(err)
+}
+
+// blockingSink 让首条 Emit 阻塞,用来验证 ctx 取消后积压的批次不会再被消费。
+type blockingSink struct {
+	release chan struct{}
+	mu      sync.Mutex
+	n       int
+}
+
+func (s *blockingSink) Emit(_ OutRecord, done func(error)) {
+	s.mu.Lock()
+	s.n++
+	first := s.n == 1
+	s.mu.Unlock()
+	if first {
+		<-s.release
+	}
+	done(nil)
+}
+
+func (s *blockingSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n
 }
 
 type fakeReplier struct {
@@ -149,11 +232,17 @@ func (r *fakeReplier) count() int { r.mu.Lock(); defer r.mu.Unlock(); return len
 // ---------- helpers ----------
 
 func newTestWorker(st *fakeStore, sink Sink, rep Replier, window time.Duration) *Worker {
+	return newTestWorkerCfg(st, sink, rep, window, 5*time.Millisecond)
+}
+
+// newTestWorkerCfg 允许指定快照间隔:需要精确控制 ack 时序的用例(如 pending
+// 挂起回复)必须关掉周期快照,否则 trySnapshot 里的 drain 会卡住 Run goroutine。
+func newTestWorkerCfg(st *fakeStore, sink Sink, rep Replier, window, interval time.Duration) *Worker {
 	claim, _ := st.Claim(context.Background(), 0)
 	return NewWorker(Config{
 		Partition:        0,
 		DedupWindow:      window,
-		SnapshotInterval: 5 * time.Millisecond,
+		SnapshotInterval: interval,
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}, claim, st, sink, rep)
 }
@@ -371,7 +460,7 @@ func TestDedupWindowAndTimeEnvelope(t *testing.T) {
 	w.In() <- []RawRecord{
 		rec(0, 5000, "A", "u1", "x"), // seq 1
 		rec(1, 5500, "A", "u1", "x"), // 窗口内的重试 → 原 seq
-		rec(2, 1000, "A", "u1", "y"), // 时间戳倒退:包络保持 5000,seq 2
+		rec(2, 1000, "A", "u1", "y"), // 时间戳倒退:包络停在 5500(offset 1 的峰值),seq 2
 		rec(3, 7000, "A", "u1", "x"), // 超出窗口 → 新消息,seq 3
 	}
 	waitFor(t, 2*time.Second, "replies", func() bool { return rep.count() == 4 })
@@ -385,8 +474,10 @@ func TestDedupWindowAndTimeEnvelope(t *testing.T) {
 		t.Fatalf("out-of-window resend must be a new message: %+v", r)
 	}
 	for _, o := range sink.all() {
-		if o.RawOffset == 2 && o.TsMillis != 5000 {
-			t.Fatalf("time envelope regressed: %d", o.TsMillis)
+		// 包络是"所有已见记录 ts 的最大值",不是上一条的 ts:offset 1 的 5500
+		// 已经把包络推上去了,所以 offset 2 的倒退记录应沿用 5500。
+		if o.RawOffset == 2 && o.TsMillis != 5500 {
+			t.Fatalf("time envelope regressed: got %d, want 5500", o.TsMillis)
 		}
 	}
 }
@@ -441,5 +532,197 @@ func TestDedupSegmentCodecRoundTrip(t *testing.T) {
 	}
 	if _, err := decodeEntries(make([]byte, 31)); err == nil {
 		t.Fatal("expected error for truncated segment")
+	}
+}
+
+// produce 首条就失败时,同批剩余记录不能继续 emit:它们会被写进 kafka-seq,
+// 而 Worker 随即退出、检查点回退,重放时再写一遍。
+func TestProduceFailureStopsRemainingBatch(t *testing.T) {
+	st, sink, rep := newFakeStore(), &syncSink{}, newFakeReplier()
+	w := newTestWorker(st, sink, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+	defer cancel()
+
+	w.In() <- []RawRecord{
+		rec(0, 1000, "A", "u1", "m1"),
+		rec(1, 1001, "A", "u1", "m2"),
+		rec(2, 1002, "A", "u1", "m3"),
+	}
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected produce failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not abandon after produce failure")
+	}
+	if n := sink.count(); n != 1 {
+		t.Fatalf("emitted %d records after first produce failure, want 1", n)
+	}
+}
+
+// 原消息还没被 kafka-seq 确认时,同一 cmid 的重试必须挂起,不能先回 seq。
+func TestPendingReplyWaitsForOriginalAck(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	sink := &manualSink{}
+	// 周期快照会调 drain,把 Run goroutine 卡在未 ack 的记录上,这里关掉。
+	w := newTestWorkerCfg(st, sink, rep, 5*time.Minute, time.Hour)
+	cancel, errCh := start(w)
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+	waitFor(t, 2*time.Second, "first emit", func() bool { return sink.count() == 1 })
+
+	w.In() <- []RawRecord{rec(1, 1001, "A", "u1", "m1")} // 重试
+	waitFor(t, 2*time.Second, "duplicate counted", func() bool { return w.Stats().Duplicates == 1 })
+
+	if _, ok := rep.get("r0"); ok {
+		t.Fatal("original replied before its produce was acked")
+	}
+	if _, ok := rep.get("r1"); ok {
+		t.Fatal("retry replied before the original was acked")
+	}
+
+	sink.ack(0, nil)
+	waitFor(t, 2*time.Second, "both replies", func() bool { return rep.count() == 2 })
+
+	if r, _ := rep.get("r0"); r.Seq != 1 || r.Duplicate {
+		t.Fatalf("original reply = %+v", r)
+	}
+	if r, _ := rep.get("r1"); r.Seq != 1 || !r.Duplicate {
+		t.Fatalf("retry reply = %+v, want seq 1 duplicate", r)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("graceful shutdown returned %v", err)
+	}
+}
+
+// 快照失败后状态必须放回待持久化队列,恢复后追上检查点,且 conv_seq 不丢。
+func TestSnapshotFailureRetriesAndMerges(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	st.setFailAfter(1) // 第一次成功,之后模拟 PG 故障
+	w := newTestWorker(st, &fakeSink{}, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+
+	const n = 10
+	for i := 0; i < n; i++ {
+		w.In() <- []RawRecord{rec(int64(i), int64(1000+i), "A", "u1", fmt.Sprintf("m%d", i))}
+		time.Sleep(2 * time.Millisecond)
+	}
+	waitFor(t, 2*time.Second, "first snapshot", func() bool { return st.ckpt() > 0 })
+	waitFor(t, 2*time.Second, "snapshot failures observed", func() bool { return w.Stats().SnapshotFailures > 0 })
+	waitFor(t, 2*time.Second, "all replies", func() bool { return rep.count() == n })
+
+	st.setFailAfter(-1)
+	waitFor(t, 3*time.Second, "checkpoint catches up", func() bool { return st.ckpt() == n })
+
+	if got := st.convLast("A"); got != n {
+		t.Fatalf("conv A last_seq = %d, want %d", got, n)
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("graceful shutdown returned %v", err)
+	}
+}
+
+// 会话被淘汰后重新从 PG 载入,last_seq 不能回退:淘汰的前提是「干净且已持久化」。
+func TestConvEvictionKeepsPersistedState(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	claim, _ := st.Claim(context.Background(), 0)
+	w := NewWorker(Config{
+		Partition:        0,
+		DedupWindow:      5 * time.Minute,
+		SnapshotInterval: 5 * time.Millisecond,
+		MaxConvs:         4,
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, claim, st, &fakeSink{}, rep)
+	cancel, errCh := start(w)
+
+	const n = 20
+	for i := 0; i < n; i++ {
+		w.In() <- []RawRecord{rec(int64(i), int64(1000+i), fmt.Sprintf("c%d", i), "u1", "m1")}
+		time.Sleep(8 * time.Millisecond) // 留出快照时间,让会话变干净从而可被淘汰
+	}
+	waitFor(t, 3*time.Second, "replies", func() bool { return rep.count() == n })
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("graceful shutdown returned %v", err)
+	}
+
+	if got := st.ckpt(); got != n {
+		t.Fatalf("checkpoint = %d, want %d", got, n)
+	}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if got := st.convLast(id); got != 1 {
+			t.Fatalf("conv %s last_seq = %d after eviction, want 1", id, got)
+		}
+	}
+}
+
+// 重启后去重表从 PG 的段恢复:窗口内的重试仍然命中原 seq,且不重新 emit。
+func TestDedupSurvivesRestart(t *testing.T) {
+	st := newFakeStore()
+	sink1, rep1 := &fakeSink{}, newFakeReplier()
+	w1 := newTestWorker(st, sink1, rep1, 5*time.Minute)
+	cancel1, err1 := start(w1)
+
+	w1.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+	waitFor(t, 2*time.Second, "w1 reply", func() bool { return rep1.count() == 1 })
+	waitFor(t, 2*time.Second, "w1 snapshot", func() bool { return st.ckpt() == 1 })
+	cancel1()
+	if err := <-err1; err != nil {
+		t.Fatalf("w1 shutdown returned %v", err)
+	}
+
+	// 新 epoch,从检查点 offset 1 继续。
+	sink2, rep2 := &fakeSink{}, newFakeReplier()
+	w2 := newTestWorker(st, sink2, rep2, 5*time.Minute)
+	cancel2, err2 := start(w2)
+	w2.In() <- []RawRecord{rec(1, 1500, "A", "u1", "m1")}
+	waitFor(t, 2*time.Second, "w2 reply", func() bool { return rep2.count() == 1 })
+	cancel2()
+	if err := <-err2; err != nil {
+		t.Fatalf("w2 shutdown returned %v", err)
+	}
+
+	if n := len(sink2.all()); n != 0 {
+		t.Fatalf("retry after restart was emitted %d times, want 0", n)
+	}
+	r, _ := rep2.get("r1")
+	if r.Seq != 1 || !r.Duplicate {
+		t.Fatalf("retry after restart = %+v, want seq 1 duplicate", r)
+	}
+}
+
+// ctx 取消后积压的批次不能再被消费:那些 offset 不在最终快照里,应由新 owner 重读。
+func TestCancelDropsQueuedBatches(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	sink := &blockingSink{release: make(chan struct{})}
+	w := newTestWorkerCfg(st, sink, rep, 5*time.Minute, time.Hour)
+	cancel, errCh := start(w)
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m0")}
+	waitFor(t, 2*time.Second, "worker blocked in emit", func() bool { return sink.count() == 1 })
+
+	// 批次量要足够大:Run 的 select 在 ctx.Done 与 in 之间随机选,样本小的时候
+	// 可能一次都没选中 in,测不出「取消后继续消费」这个缺陷。
+	for i := 1; i <= 50; i++ {
+		w.In() <- []RawRecord{rec(int64(i), int64(1000+i), "A", "u1", fmt.Sprintf("m%d", i))}
+	}
+	cancel()
+	close(sink.release) // 放行首条 produce
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("graceful shutdown returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit after cancel")
+	}
+	if n := sink.count(); n != 1 {
+		t.Fatalf("consumed %d batches after cancel, want 1", n)
 	}
 }

@@ -1,0 +1,14 @@
+version: v2
+
+# 模块根就是本目录:proto 文件路径必须与 package 对应
+# (linkx.gateway.v1 → linkx/gateway/v1/gateway.proto)。
+modules:
+  - path: .
+
+lint:
+  use:
+    - STANDARD
+
+breaking:
+  use:
+    - FILE

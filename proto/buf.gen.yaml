@@ -1,0 +1,11 @@
+version: v2
+
+# 生成物入库,构建不依赖 buf/protoc。改完 proto 跑 `make proto`。
+#
+# out 相对于本文件所在目录(proto/),所以落到仓库根的 gen/。
+# paths=source_relative 保留 linkx/gateway/v1/ 的目录结构,
+# 与 go_package 的 module 路径拼起来就是完整的 import path。
+plugins:
+  - local: protoc-gen-go
+    out: ../gen
+    opt: paths=source_relative

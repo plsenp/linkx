@@ -1,14 +1,23 @@
-.PHONY: proto test build bench
+.PHONY: proto sqlc gen test build bench
 
-PROTO_FILES := $(shell find proto -name '*.proto')
-
-# 生成物入库:构建与 CI 不依赖 protoc。
+# proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
+# lint 与 breaking 检查也在同一个工具里。
+#
+#   make proto   -> 改完 .proto 后重新生成 gen/
+#   make sqlc    -> 改完 queries/*.sql 后重新生成 pgstore/sqlcgen/
+#   make gen     -> 两个都跑
 proto:
-	@command -v protoc >/dev/null || { echo "protoc not found"; exit 1; }
-	@command -v protoc-gen-go >/dev/null || { echo "protoc-gen-go not found"; exit 1; }
-	@for f in $(PROTO_FILES); do mkdir -p gen/$$(dirname $$f | sed 's|^proto/||'); done
-	protoc -I proto --go_out=gen --go_opt=paths=source_relative $(PROTO_FILES)
+	@command -v buf >/dev/null || { echo "buf not found: https://buf.build/docs/installation"; exit 1; }
+	@command -v protoc-gen-go >/dev/null || { echo "protoc-gen-go not found: go install google.golang.org/protobuf/cmd/protoc-gen-go@latest"; exit 1; }
+	cd proto && buf lint && buf generate
 	@echo "generated: $$(find gen -name '*.pb.go' | tr '\n' ' ')"
+
+sqlc:
+	@command -v sqlc >/dev/null || { echo "sqlc not found: https://docs.sqlc.dev/en/latest/overview/install.html"; exit 1; }
+	sqlc generate
+	@echo "generated: $$(find sequencer/adapter/pgstore/sqlcgen -name '*.go' | tr '\n' ' ')"
+
+gen: proto sqlc
 
 test:
 	go test -race ./...

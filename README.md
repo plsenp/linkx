@@ -22,7 +22,7 @@ gateway ──── raw topic (key = conv_id, 64 分区) ────> sequence
 | `gateway/` | 长连接接入:认证、上行投递、ack、心跳 | 可用,无下行推送 |
 | `ingress/` | 写 raw topic + 等 sequencer 的 seq 回复 | 可用,缺端到端测试 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用,`cmd/` 待补 |
-| `proto/` | 协议定义的唯一来源(protobuf) | 可用 |
+| `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `gen/` | proto 生成物,入库 | 可用 |
 | `migrations/` | sequencer 的 PG 表结构与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程入口 | 可用 |
@@ -62,6 +62,19 @@ payload 是 protobuf,message 类型由帧头 Cmd 决定。
 协议定义在 [`proto/linkx/gateway/v1/gateway.proto`](proto/linkx/gateway/v1/gateway.proto),
 生成物在 `gen/` 并入库;改完跑 `make proto`。命令、错误码、协议版本见
 [`gateway/README.md`](gateway/README.md)。
+
+## 代码生成
+
+```bash
+make gen     # proto + sqlc 都跑
+make proto   # .proto → gen/(buf)
+make sqlc    # queries/*.sql → sequencer/adapter/pgstore/sqlcgen/
+```
+
+生成物全部入库,构建与 CI 不依赖 buf / protoc / sqlc。改了定义必须重跑并提交。
+
+数据库访问的分工:**静态语句走 sqlc**(`queries/seq.sql`),参数形状无法被
+sqlc 推导的语句直接走驱动(`store.go` 里的 `upsertConvSeq`)。
 
 ## 测试
 

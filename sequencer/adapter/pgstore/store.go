@@ -1,4 +1,10 @@
 // Package pgstore 用 PostgreSQL(pgx v5)实现 seq.Store。
+//
+// 静态语句走 sqlc 生成的 sqlcgen.Queries(定义在 queries/seq.sql);
+// 参数形状无法被 sqlc 推导的语句直接走 pgx.Tx —— 目前只有 Snapshot 里的
+// 批量 upsert 一条,见 upsertConvSeq 的注释。
+//
+// 改 SQL 后跑 `make sqlc`,生成物入库。
 package pgstore
 
 import (
@@ -9,69 +15,62 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	seq "github.com/plsenp/linkx/sequencer"
+	"github.com/plsenp/linkx/sequencer/adapter/pgstore/sqlcgen"
 )
+
+// upsertConvSeq 是唯一手写的语句:sqlc 无法把两个切片绑定到
+// unnest($1::text[], $2::bigint[])。SQL 本身是静态的,只是参数形状不在
+// sqlc 的推导范围内,所以按约定直接走驱动。
+//
+// 不加 "last_seq < EXCLUDED" 之类的保护:epoch 栅栏已经保证单写者,
+// 加了反而会掩盖状态回退这种必须暴露的 bug。
+const upsertConvSeq = `
+INSERT INTO conv_seq (conv_id, last_seq)
+SELECT * FROM unnest($1::text[], $2::bigint[])
+ON CONFLICT (conv_id) DO UPDATE SET last_seq = EXCLUDED.last_seq`
 
 type Store struct {
 	pool *pgxpool.Pool
+	q    *sqlcgen.Queries
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, q: sqlcgen.New(pool)}
+}
 
 // Claim 在单条语句内完成 epoch++ 并读出检查点。
 // 此后旧 owner 的快照事务因 epoch 不匹配而被拒绝。
 func (s *Store) Claim(ctx context.Context, partition int32) (seq.Claim, error) {
-	var c seq.Claim
-	err := s.pool.QueryRow(ctx,
-		`UPDATE seq_ckpt SET epoch = epoch + 1
-		 WHERE partition = $1
-		 RETURNING epoch, raw_offset, raw_ts`, partition).
-		Scan(&c.Epoch, &c.RawOffset, &c.RawTs)
+	row, err := s.q.ClaimPartition(ctx, partition)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return c, fmt.Errorf("partition %d is not seeded in seq_ckpt", partition)
+		return seq.Claim{}, fmt.Errorf("partition %d is not seeded in seq_ckpt", partition)
 	}
-	return c, err
+	if err != nil {
+		return seq.Claim{}, err
+	}
+	return seq.Claim{Epoch: row.Epoch, RawOffset: row.RawOffset, RawTs: row.RawTs}, nil
 }
 
 func (s *Store) LoadConvSeq(ctx context.Context, ids []string) (map[string]int64, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT conv_id, last_seq FROM conv_seq WHERE conv_id = ANY($1)`, ids)
+	rows, err := s.q.LoadConvSeq(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make(map[string]int64, len(ids))
-	for rows.Next() {
-		var id string
-		var last int64
-		if err := rows.Scan(&id, &last); err != nil {
-			return nil, err
-		}
-		out[id] = last
+	out := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		out[r.ConvID] = r.LastSeq
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) LoadDedupSegs(ctx context.Context, partition int32, sinceTs int64) ([][]byte, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT entries FROM seq_dedup_seg
-		 WHERE partition = $1 AND max_ts >= $2
-		 ORDER BY end_offset`, partition, sinceTs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out [][]byte
-	for rows.Next() {
-		var b []byte
-		if err := rows.Scan(&b); err != nil {
-			return nil, err
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
+	return s.q.LoadDedupSegs(ctx, sqlcgen.LoadDedupSegsParams{
+		Partition: partition,
+		SinceTs:   sinceTs,
+	})
 }
 
-// Snapshot 是整个设计的"栅栏":第一条语句带 epoch 条件推进检查点,
+// Snapshot 是整个设计的"栅栏":AdvanceCheckpoint 带 epoch 条件推进检查点,
 // 0 行受影响说明已有更新的 owner,整个事务回滚并返回 ErrFenced。
 // 同一 epoch 内只有本实例写入且 offset 单调,所以条件用 <= 以便重试幂等。
 func (s *Store) Snapshot(ctx context.Context, snap seq.Snapshot) (err error) {
@@ -85,14 +84,17 @@ func (s *Store) Snapshot(ctx context.Context, snap seq.Snapshot) (err error) {
 		}
 	}()
 
-	ct, err := tx.Exec(ctx,
-		`UPDATE seq_ckpt SET raw_offset = $3, raw_ts = $4
-		 WHERE partition = $1 AND epoch = $2 AND raw_offset <= $3`,
-		snap.Partition, snap.Epoch, snap.RawOffset, snap.RawTs)
+	q := s.q.WithTx(tx)
+	n, err := q.AdvanceCheckpoint(ctx, sqlcgen.AdvanceCheckpointParams{
+		Partition: snap.Partition,
+		Epoch:     snap.Epoch,
+		RawOffset: snap.RawOffset,
+		RawTs:     snap.RawTs,
+	})
 	if err != nil {
 		return err
 	}
-	if ct.RowsAffected() == 0 {
+	if n == 0 {
 		return seq.ErrFenced
 	}
 
@@ -102,31 +104,28 @@ func (s *Store) Snapshot(ctx context.Context, snap seq.Snapshot) (err error) {
 		for i, c := range snap.Convs {
 			ids[i], lasts[i] = c.ID, c.Last
 		}
-		// 不加 "last_seq < EXCLUDED" 之类的保护:epoch 栅栏已经保证单写者,
-		// 加了反而会掩盖状态回退这种必须暴露的 bug。
-		if _, err = tx.Exec(ctx,
-			`INSERT INTO conv_seq (conv_id, last_seq)
-			 SELECT * FROM unnest($1::text[], $2::bigint[])
-			 ON CONFLICT (conv_id) DO UPDATE SET last_seq = EXCLUDED.last_seq`,
-			ids, lasts); err != nil {
+		if _, err = tx.Exec(ctx, upsertConvSeq, ids, lasts); err != nil {
 			return err
 		}
 	}
 
 	if len(snap.DedupSeg) > 0 {
-		if _, err = tx.Exec(ctx,
-			`INSERT INTO seq_dedup_seg (partition, end_offset, max_ts, entries)
-			 VALUES ($1, $2, $3, $4)
-			 ON CONFLICT DO NOTHING`,
-			snap.Partition, snap.RawOffset, snap.DedupMaxTs, snap.DedupSeg); err != nil {
+		if err = q.InsertDedupSeg(ctx, sqlcgen.InsertDedupSegParams{
+			Partition: snap.Partition,
+			EndOffset: snap.RawOffset,
+			MaxTs:     snap.DedupMaxTs,
+			Entries:   snap.DedupSeg,
+		}); err != nil {
 			return err
 		}
 	}
 
-	if _, err = tx.Exec(ctx,
-		`DELETE FROM seq_dedup_seg WHERE partition = $1 AND max_ts < $2`,
-		snap.Partition, snap.PruneBefore); err != nil {
+	if err = q.PruneDedupSegs(ctx, sqlcgen.PruneDedupSegsParams{
+		Partition: snap.Partition,
+		BeforeTs:  snap.PruneBefore,
+	}); err != nil {
 		return err
 	}
+
 	return tx.Commit(ctx)
 }

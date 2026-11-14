@@ -6,7 +6,7 @@ raw topic → 去重 + 会话内 seq 分配 → kafka-seq。每个 raw 分区一
 
 ```
 sequencer/          核心逻辑,只依赖标准库,含单元测试
-adapter/pgstore     seq.Store 的 PG 实现(pgx v5)
+adapter/pgstore     seq.Store 的 PG 实现;查询在 queries/,sqlc 生成物在 sqlcgen/
 adapter/natsreply   回复 ingress 的 NATS 适配
 adapter/kafkarun    franz-go 接入:分区归属、Claim 钩子、poller、producer
 migrations/         PG 表结构与分区 seed
@@ -19,6 +19,11 @@ cmd/sequencer       启动入口(尚未实现)
 - 模块已加入父目录 `/Users/shen/plsenp/go.work` 的 `use` 列表,在仓库根目录直接
   跑 `go` 命令即可,不再需要 `GOWORK=off`。`github.com/plsenp/gwx` 由 workspace
   的 `replace` 解析到本地 `../gwx`。
+- `migrations/` 在 postgres:17-alpine 上实测;`pgstore` 有一组集成测试
+  (`store_integration_test.go`),覆盖 Claim / LoadConvSeq / Snapshot /
+  epoch 栅栏 / 幂等重试 / prune / 段窗口过滤 / 未 seed 分区报错。
+  没有 `PG_TEST_DSN` 时自动跳过,所以无数据库的机器上 `go test ./...` 仍然可跑:
+  `PG_TEST_DSN='postgres://...' go test ./sequencer/adapter/pgstore/ -v`。
 - `migrations/` 在 postgres:17-alpine 上实测:建表、seed,以及 pgstore 的
   `Claim` / `LoadConvSeq` / `Snapshot` / `LoadDedupSegs` / epoch 栅栏 /
   同 epoch 幂等重试 / prune 删段 / 未 seed 分区报错全部分支通过。

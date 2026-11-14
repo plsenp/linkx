@@ -1,0 +1,19 @@
+version: "2"
+
+sql:
+  - engine: "postgresql"
+    # schema 只列 DDL。seed / backfill 这类 DML 不能进(0002 是 INSERT,
+    # 加进来 sqlc 会解析失败)。新增 migration 时按顺序追加到这里。
+    schema:
+      - "migrations/0001_init.sql"
+    queries:
+      - "sequencer/adapter/pgstore/queries"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "sequencer/adapter/pgstore/sqlcgen"
+        sql_package: "pgx/v5"
+        # :many 返回空 slice 而不是 nil,调用方不用再判空。
+        emit_empty_slices: true
+        # 表列全是 NOT NULL,不生成 pgtype 包装。
+        emit_pointers_for_null_types: false

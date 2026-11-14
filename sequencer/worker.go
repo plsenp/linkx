@@ -173,6 +173,14 @@ func (w *Worker) Run(ctx context.Context) error {
 				return err
 			}
 		case batch := <-w.in:
+			// ctx 已取消时立刻退出,不再消费队列。revoke 期间 channel 里可能积压
+			// 上百批,逐批处理会把 revoke 回调拖过 rebalance 超时(ShutdownTimeout
+			// 只约束最终快照,不约束这个循环)。这些批次的 offset 不在快照里,
+			// 新 owner 会从检查点重读,丢弃是安全的。
+			if ctx.Err() != nil {
+				w.shutdown()
+				return nil
+			}
 			if err := w.handleBatch(ctx, batch); err != nil {
 				return w.exit(ctx, err)
 			}

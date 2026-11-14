@@ -7,7 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 // 典型 IM 文本消息:130 字节正文,约 13 字符的会话 ID。
@@ -57,7 +57,7 @@ func BenchmarkPayloadProtoEncode(b *testing.B) {
 	req := benchReq()
 	b.ReportAllocs()
 	b.SetBytes(int64(len(req.Body)))
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := proto.Marshal(req); err != nil {
 			b.Fatal(err)
 		}
@@ -71,8 +71,7 @@ func BenchmarkPayloadProtoDecode(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.SetBytes(int64(len(raw)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var req gatewayv1.SendRequest
 		if err := proto.Unmarshal(raw, &req); err != nil {
 			b.Fatal(err)
@@ -89,8 +88,7 @@ func BenchmarkPayloadProtoDecodeReuse(b *testing.B) {
 	var req gatewayv1.SendRequest
 	b.ReportAllocs()
 	b.SetBytes(int64(len(raw)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		req.Reset()
 		if err := proto.Unmarshal(raw, &req); err != nil {
 			b.Fatal(err)
@@ -102,7 +100,7 @@ func BenchmarkPayloadCompactEncode(b *testing.B) {
 	req := benchReq()
 	b.ReportAllocs()
 	b.SetBytes(int64(len(req.Body)))
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = encodeCompact(req)
 	}
 }

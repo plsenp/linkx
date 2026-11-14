@@ -13,7 +13,7 @@ import (
 	"github.com/plsenp/gwx"
 	"google.golang.org/protobuf/proto"
 
-	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 // sidOf 把 128 位会话 ID 转成十六进制串,只用于日志关联。
@@ -61,11 +61,11 @@ type HandlerConfig struct {
 type Handler struct {
 	gwx.BaseHandler
 
-	ctx    context.Context // 进程级,Send 的父 ctx
-	auth   Authenticator
-	sender Sender
+	ctx     context.Context // 进程级,Send 的父 ctx
+	auth    Authenticator
+	sender  Sender
 	timeout time.Duration
-	log    *slog.Logger
+	log     *slog.Logger
 
 	authed, sent, failed atomic.Int64
 }

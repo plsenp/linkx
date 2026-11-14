@@ -13,7 +13,7 @@ syntax = "proto3";
 
 package linkx.gateway.v1;
 
-option go_package = "github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1";
+option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
 
 // Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
 // 所以取值上限 255。0 保留给"未指定",不能用作真实命令。

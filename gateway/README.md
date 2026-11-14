@@ -31,7 +31,7 @@
 **内层**是 protobuf,message 类型由 Cmd 决定,不额外带类型标记。
 
 定义在 [`proto/linkx/gateway/v1/gateway.proto`](../proto/linkx/gateway/v1/gateway.proto),
-生成物在 `gen/` 下并入库。改协议后跑 `make proto`。
+`.pb.go` 就地生成在同目录并入库。改协议后跑 `make proto`。
 
 ## 命令
 

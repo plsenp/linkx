@@ -23,7 +23,6 @@ gateway ──── raw topic (key = conv_id, 64 分区) ────> sequence
 | `ingress/` | 写 raw topic + 等 sequencer 的 seq 回复 | 可用,缺端到端测试 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用,`cmd/` 待补 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
-| `gen/` | proto 生成物,入库 | 可用 |
 | `migrations/` | sequencer 的 PG 表结构与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程入口 | 可用 |
 | `cmd/sequencer/` | 定序进程入口 | **未实现** |
@@ -60,14 +59,14 @@ go run . -config gateway.json
 payload 是 protobuf,message 类型由帧头 Cmd 决定。
 
 协议定义在 [`proto/linkx/gateway/v1/gateway.proto`](proto/linkx/gateway/v1/gateway.proto),
-生成物在 `gen/` 并入库;改完跑 `make proto`。命令、错误码、协议版本见
+`.pb.go` 就地生成在同目录并入库;改完跑 `make proto`。命令、错误码、协议版本见
 [`gateway/README.md`](gateway/README.md)。
 
 ## 代码生成
 
 ```bash
 make gen     # proto + sqlc 都跑
-make proto   # .proto → gen/(buf)
+make proto   # .proto → 同目录 .pb.go(buf)
 make sqlc    # queries/*.sql → sequencer/adapter/pgstore/sqlcgen/
 ```
 
@@ -88,6 +87,7 @@ go test -race ./...
 
 ## 文档
 
+- [`STYLE.md`](STYLE.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
 - [`sequencer/HANDOVER.md`](sequencer/HANDOVER.md):定序模块的心智模型、易踩点、运维手册。
 - [`sequencer/README.md`](sequencer/README.md):九条不变量与代码位置对照。
 - [`gateway/README.md`](gateway/README.md):接入协议与装配。

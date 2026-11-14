@@ -625,7 +625,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x12ERROR_CODE_TIMEOUT\x10\x04\x12\x17\n" +
 	"\x13ERROR_CODE_INTERNAL\x10\x05\x12\x15\n" +
 	"\x11ERROR_CODE_KICKED\x10\x06\x12 \n" +
-	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\aB8Z6github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\aB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once

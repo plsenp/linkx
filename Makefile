@@ -10,7 +10,7 @@ proto:
 	@command -v buf >/dev/null || { echo "buf not found: https://buf.build/docs/installation"; exit 1; }
 	@command -v protoc-gen-go >/dev/null || { echo "protoc-gen-go not found: go install google.golang.org/protobuf/cmd/protoc-gen-go@latest"; exit 1; }
 	cd proto && buf lint && buf generate
-	@echo "generated: $$(find gen -name '*.pb.go' | tr '\n' ' ')"
+	@echo "generated: $$(find proto -name '*.pb.go' | tr '\n' ' ')"
 
 sqlc:
 	@command -v sqlc >/dev/null || { echo "sqlc not found: https://docs.sqlc.dev/en/latest/overview/install.html"; exit 1; }

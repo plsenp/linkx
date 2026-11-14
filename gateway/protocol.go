@@ -11,7 +11,7 @@ package gateway
 import (
 	"google.golang.org/protobuf/proto"
 
-	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 // 命令字别名。数值定义在 proto,这里只做宽度转换(帧头 Cmd 是 uint16)。

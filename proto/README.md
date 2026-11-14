@@ -1,15 +1,17 @@
 # proto
 
-协议定义的唯一来源,用 [buf](https://buf.build) 管理。生成物在仓库根的 `gen/`
-下,一并入库——构建与 CI 不依赖 buf 或 protoc。
+协议定义的唯一来源,用 [buf](https://buf.build) 管理。`.pb.go` **就地生成**在
+同目录,一并入库——构建与 CI 不依赖 buf 或 protoc。
 
 ## 目录
 
 ```
 proto/
-  buf.yaml                            模块根、lint 与 breaking 规则
-  buf.gen.yaml                        生成配置
-  linkx/gateway/v1/gateway.proto      →  gen/linkx/gateway/v1/gateway.pb.go
+  buf.yaml                    模块根、lint 与 breaking 规则
+  buf.gen.yaml                生成配置
+  linkx/gateway/v1/
+    gateway.proto
+    gateway.pb.go             ← make proto 生成,入库
 ```
 
 路径刻意做成 `<org>/<service>/<version>` 的形状:以后要把 proto 拆到独立仓库
@@ -31,10 +33,21 @@ make proto
 cd proto && buf lint && buf generate
 ```
 
-`buf.gen.yaml` 里的 `out: ../gen` 相对本目录,`paths=source_relative` 保留
-`linkx/gateway/v1/` 结构,与 `go_package` 的 module 路径拼起来就是完整 import path。
+`buf.gen.yaml` 的 `out: .` 相对本目录,所以 `.pb.go` 与 `.proto` 同目录;
+`paths=source_relative` 保留 `linkx/gateway/v1/` 结构,与 `go_package` 的
+module 路径拼起来就是 import path:
+
+```
+github.com/plsenp/linkx/proto/linkx/gateway/v1
+```
 
 需要 `buf` 与 `protoc-gen-go`(本仓库用 buf 1.71.0 / protoc-gen-go v1.36.12 验证)。
+
+## 迁移到独立仓库
+
+`.proto` + `buf.yaml` + `buf.gen.yaml` 是自包含的,整体搬走即可。要改的只有两处:
+`buf.gen.yaml` 的 `out` 和 proto 里的 `go_package`;调用方的 import 跟着换。
+`.pb.go` 不用带过去,新仓库重新生成。
 
 ## 为什么用 buf 而不是直接 protoc
 

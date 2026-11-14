@@ -13,7 +13,7 @@ import (
 	"github.com/plsenp/gwx/gatewaytest"
 	"google.golang.org/protobuf/proto"
 
-	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 // ---------- fakes ----------

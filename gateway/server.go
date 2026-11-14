@@ -13,7 +13,7 @@ import (
 	"github.com/plsenp/gwx/transport/std"
 	"github.com/plsenp/gwx/transport/wsstream"
 
-	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 // Config 是接入层的装配参数。Auth 与 Sender 是必填的业务依赖,

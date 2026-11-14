@@ -110,6 +110,9 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 	if cfg.SessionTimeout <= 0 {
 		cfg.SessionTimeout = 10 * time.Second
 	}
+	if log == nil {
+		log = slog.Default()
+	}
 	r := &Runner{
 		cfg: cfg, log: log, store: store, rep: rep,
 		claims: make(map[int32]*claimEntry),
@@ -192,8 +195,10 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 		wc.Partition = p
 		w := seq.NewWorker(wc, c, r.store, &sink{cl: r.prod, topic: r.cfg.SeqTopic}, r.rep)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		h := &handle{w: w, cancel: cancel, done: make(chan struct{})}
+		// 用独立的 ctx,不继承 franz-go 的 session ctx:worker 的生命周期由
+		// revoke/lost 回调通过 cancel 控制,而 session ctx 在 rebalance 时会先取消。
+		wctx, wcancel := context.WithCancel(context.Background())
+		h := &handle{w: w, cancel: wcancel, done: make(chan struct{})}
 		r.mu.Lock()
 		r.hs[p] = h
 		r.mu.Unlock()
@@ -209,7 +214,7 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 				r.mu.Unlock()
 				close(h.done)
 			}()
-			if err := w.Run(ctx); err != nil {
+			if err := w.Run(wctx); err != nil {
 				r.fatal(fmt.Errorf("partition %d worker: %w", p, err))
 			}
 		}(p)
@@ -256,13 +261,18 @@ func (r *Runner) fatal(err error) {
 	r.OnFatal(err)
 }
 
-// Run 是 poll 循环,阻塞到 ctx 取消。
+// Run 是 poll 循环,阻塞到 ctx 取消或 client 被 Close。两种情况都返回 nil:
+// 退出原因不影响调用方 —— 分区归属由消费组决定,消费起点由 PG 检查点决定。
 func (r *Runner) Run(ctx context.Context) error {
-	go r.resumeLoop(ctx)
+	// 用子 ctx 管 resumeLoop:Run 无论是 ctx 取消还是 client 关闭退出,
+	// defer stop 都能让它停下来,不留孤儿 goroutine。
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go r.resumeLoop(runCtx)
 	for {
 		fetches := r.cons.PollFetches(ctx)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
-			return ctx.Err()
+			return nil
 		}
 		fetches.EachError(func(topic string, p int32, err error) {
 			r.log.Error("fetch error", "topic", topic, "partition", p, "err", err)
@@ -353,6 +363,11 @@ func (r *Runner) Close() {
 
 // ---------- 记录转换 ----------
 
+// convert 不拷贝 Value:Body 直接指向 franz-go 的 fetch 响应缓冲区。
+//
+// 一个批次里的记录共享同一份响应 buffer(上限 FetchMaxPartitionBytes,4MB),
+// 只要批次里还有一条记录被引用,整个 buffer 都不会被回收。QueueBatches 决定
+// 最多积压多少批,调整时要按「批数 × 4MB」估算常驻内存。
 func convert(recs []*kgo.Record) []seq.RawRecord {
 	out := make([]seq.RawRecord, len(recs))
 	for i, rec := range recs {

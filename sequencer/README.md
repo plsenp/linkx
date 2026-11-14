@@ -5,21 +5,26 @@ raw topic → 去重 + 会话内 seq 分配 → kafka-seq。每个 raw 分区一
 ## 目录
 
 ```
-seq/                核心逻辑,只依赖标准库,含单元测试
+sequencer/          核心逻辑,只依赖标准库,含单元测试
 adapter/pgstore     seq.Store 的 PG 实现(pgx v5)
 adapter/natsreply   回复 ingress 的 NATS 适配
 adapter/kafkarun    franz-go 接入:分区归属、Claim 钩子、poller、producer
-cmd/sequencer       启动入口
 migrations/         PG 表结构与分区 seed
+cmd/sequencer       启动入口(尚未实现)
 ```
 
 ## 验证状态
 
-- 本代码在没有 Go 工具链的环境中编写,**尚未编译、尚未运行**。
-- 先执行 `go mod tidy && go vet ./... && go test -race -count=20 ./seq/...`。
-  `seq` 包不依赖任何外部库,测试用内存 fake 覆盖崩溃重放、僵尸隔离、produce 失败、去重窗口。
-- `adapter/*` 依赖 franz-go / pgx / nats.go,option 名称与回调签名按 v1.x 写成,首次编译请对照实际版本核对,
-  重点是 `AdjustFetchOffsetsFn`、`PauseFetchPartitions`、`OnPartitionsLost` 与静态成员(`InstanceID`)的行为。
+- `go build` / `go vet` 通过;`go test -race -count=20 ./sequencer/` 稳定通过。
+- 模块不在父目录 `go.work` 的 `use` 列表里,直接跑 `go` 命令会报
+  `directory prefix . does not contain modules`。当前需要 `GOWORK=off` 前缀,
+  或把本模块加入 `go.work`。
+- `migrations/` 在 postgres:17-alpine 上实测:建表、seed,以及 pgstore 的
+  `Claim` / `LoadConvSeq` / `Snapshot` / `LoadDedupSegs` / epoch 栅栏 /
+  同 epoch 幂等重试 / prune 删段 / 未 seed 分区报错全部分支通过。
+- `adapter/kafkarun` 只做到编译通过。`AdjustFetchOffsetsFn`、`PauseFetchPartitions`、
+  `OnPartitionsLost` 与静态成员(`InstanceID`) 的真实行为必须靠集成环境验证,
+  升级 franz-go 时请对照 `consumer_group.go` 重新核对调用顺序。
 
 ## 不变量与代码位置
 
@@ -64,8 +69,9 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 - raw:64 分区,`message.timestamp.type=LogAppendTime`,`cleanup.policy=delete`,保留 ≥72h,`min.insync.replicas=2`。
 - kafka-seq:分区数必须与 raw 相同(64),`min.insync.replicas=2`。分区数不一致时 produce 会失败,worker 会立刻放弃。
 - 为 `seq_ckpt` 的 raw_offset 设置告警:停滞时间超过 1 分钟、或与 raw 末尾的差超过保留期的一半。
-- 监控:每分区的 raw consumer lag(同时作为 ingress 限流信号)、快照失败次数与距上次成功快照的时间、
-  `Stats().Duplicates` 比例、去重表大小、`nInflight`。
+- 监控:每分区的 raw consumer lag(同时作为 ingress 限流信号)、`Stats().SnapshotFailures`
+  与距上次成功快照的时间、`Stats().Duplicates` 比例、`Stats().DedupEntries`、
+  `Stats().Inflight`。
 - raw 里记录的 header 契约:`sender`、`cmid`、`reply`;key = conv_id。ingress 必须写全。
 - 去重窗口 ≥ max(客户端最后一次重试距首发的时间 + ingress deadline,2×produce 交付超时)。
   当前取 5 分钟(客户端重试 3s / 15s / 60s);`DeliveryTimeout` 默认 30s,所以下界是 60s。

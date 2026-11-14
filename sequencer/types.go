@@ -1,4 +1,4 @@
-// Package seq 是 sequencer 的核心:对单个 raw 分区做去重 + 会话内 seq 分配。
+// Package sequencer 是 sequencer 的核心:对单个 raw 分区做去重 + 会话内 seq 分配。
 //
 // 本包只依赖标准库。Kafka / PG / NATS 通过下面的接口注入,
 // 因此崩溃重放、僵尸隔离等关键性质都可以用内存 fake 做单元测试。

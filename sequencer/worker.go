@@ -69,6 +69,8 @@ type Stats struct {
 	Invalid          int64
 	Snapshots        int64
 	SnapshotFailures int64
+	DedupEntries     int   // 去重表当前条目数,正常应在窗口内的消息量级
+	Inflight         int   // 已 emit 但未被 kafka-seq 确认的记录数
 }
 
 type conv struct {
@@ -171,12 +173,18 @@ func (w *Worker) In() chan<- []RawRecord { return w.in }
 func (w *Worker) SkipFinalSnapshot() { w.skipFinal.Store(true) }
 
 func (w *Worker) Stats() Stats {
+	// 去重表与在途数需要锁;监控侧按秒级采样,这个开销无所谓。
+	w.mu.Lock()
+	dedupEntries, inflight := len(w.dedup.m), w.nInflight
+	w.mu.Unlock()
 	return Stats{
 		Processed:        w.processed.Load(),
 		Duplicates:       w.duplicates.Load(),
 		Invalid:          w.invalid.Load(),
 		Snapshots:        w.snaps.Load(),
 		SnapshotFailures: w.snapFails.Load(),
+		DedupEntries:     dedupEntries,
+		Inflight:         inflight,
 	}
 }
 
@@ -560,6 +568,10 @@ func (w *Worker) shutdown() {
 }
 
 // evictConvs 只淘汰"干净且已持久化"的会话,这样缓存未命中时 PG 的值一定是最新的。
+//
+// 单次最多扫描 8192 个候选,所以 MaxConvs 是软上限:如果大量会话同时处于 dirty
+// (PG 慢、快照积压),内存会短暂超过配置值,等快照落地后下一批继续淘汰。
+// 硬上限需要拒绝新会话,那是另一种取舍,当前不做。
 func (w *Worker) evictConvs() {
 	if len(w.convs) <= w.cfg.MaxConvs {
 		return

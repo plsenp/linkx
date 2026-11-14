@@ -49,7 +49,11 @@ type Runner struct {
 	prod  *kgo.Client
 
 	// OnFatal 在任何 Worker 因必须放弃分区的错误退出时调用。
-	// 默认策略是 fail-fast(进程退出,由编排系统重启);见 README 的取舍说明。
+	//
+	// 未设置时 fatal 直接 panic。这是有意的,不是占位:Worker 退出后该分区的
+	// 内存状态已不可信,但本实例仍然持有分区,后续批次只会被静默丢弃
+	// (offset 不进检查点,而本进程不会再读)。只打日志等于把数据丢失伪装成
+	// 正常运行。如果设置自定义处理,必须保证进程随后退出。
 	OnFatal func(error)
 
 	mu     sync.Mutex
@@ -191,7 +195,17 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 		r.hs[p] = h
 		r.mu.Unlock()
 		go func(p int32) {
-			defer close(h.done)
+			defer func() {
+				// 先摘 handle 再关 done:摘掉之后 dispatch 从 r.hs 里根本拿不到它,
+				// 已经拿到的调用方会因为 done 关闭而退出。不摘的话,已退出的 worker
+				// 会继续被投递,批次被丢弃而本进程仍持有分区、永远不会重读。
+				r.mu.Lock()
+				if r.hs[p] == h {
+					delete(r.hs, p)
+				}
+				r.mu.Unlock()
+				close(h.done)
+			}()
 			if err := w.Run(ctx); err != nil {
 				r.fatal(fmt.Errorf("partition %d worker: %w", p, err))
 			}
@@ -232,9 +246,11 @@ func (r *Runner) stop(ps []int32, lost bool) {
 
 func (r *Runner) fatal(err error) {
 	r.log.Error("fatal sequencer error, abandoning", "err", err)
-	if r.OnFatal != nil {
-		r.OnFatal(err)
+	if r.OnFatal == nil {
+		// 见 OnFatal 字段的注释:没有兜底处理时必须让进程死掉。
+		panic(fmt.Sprintf("sequencer: partition abandoned with no OnFatal handler: %v", err))
 	}
+	r.OnFatal(err)
 }
 
 // Run 是 poll 循环,阻塞到 ctx 取消。
@@ -266,6 +282,14 @@ func (r *Runner) Run(ctx context.Context) error {
 // dispatch 把批次放入该分区 worker 的有界队列。队列过高时暂停该分区的拉取。
 // 所有批次都经过同一个 channel,所以无论 Pause 的语义如何,批间顺序都不会乱。
 func (r *Runner) dispatch(h *handle, p int32, batch []seq.RawRecord) {
+	// 先探一次 done:worker 可能刚退出但 handle 还没被摘掉。
+	// 下面的 select 在两个 case 同时就绪时是随机选的,不先探一次就可能把
+	// 一个永远不会被消费的批次写进 channel,并据此把分区暂停掉。
+	select {
+	case <-h.done:
+		return
+	default:
+	}
 	in := h.w.In()
 	select {
 	case in <- batch:

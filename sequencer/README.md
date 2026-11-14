@@ -16,9 +16,9 @@ cmd/sequencer       启动入口(尚未实现)
 ## 验证状态
 
 - `go build` / `go vet` 通过;`go test -race -count=20 ./sequencer/` 稳定通过。
-- 模块不在父目录 `go.work` 的 `use` 列表里,直接跑 `go` 命令会报
-  `directory prefix . does not contain modules`。当前需要 `GOWORK=off` 前缀,
-  或把本模块加入 `go.work`。
+- 模块已加入父目录 `/Users/shen/plsenp/go.work` 的 `use` 列表,在仓库根目录直接
+  跑 `go` 命令即可,不再需要 `GOWORK=off`。`github.com/plsenp/gwx` 由 workspace
+  的 `replace` 解析到本地 `../gwx`。
 - `migrations/` 在 postgres:17-alpine 上实测:建表、seed,以及 pgstore 的
   `Claim` / `LoadConvSeq` / `Snapshot` / `LoadDedupSegs` / epoch 栅栏 /
   同 epoch 幂等重试 / prune 删段 / 未 seed 分区报错全部分支通过。

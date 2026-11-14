@@ -1,0 +1,217 @@
+package gateway
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/plsenp/gwx"
+)
+
+// sidOf 把 128 位会话 ID 转成十六进制串,只用于日志关联。
+func sidOf(c gwx.Conn) string {
+	id := c.SessionID()
+	return hex.EncodeToString(id[:])
+}
+
+// Sender 把一条上行消息交给 ingress 并等待 seq。
+//
+// 返回 (Result, nil) 表示 sequencer 已经给出确定的 seq;返回 error 表示
+// 无法确定这条记录是否已被分配 seq(超时、produce 失败、下游不可用)。
+// 后者不能当成"失败"处理:它可能已经成功,客户端重发会命中去重。
+type Sender interface {
+	Send(ctx context.Context, m Outbound) (Result, error)
+}
+
+// Outbound 是一条待排序的上行消息。
+type Outbound struct {
+	Conv   string
+	Sender string // 十进制 uid
+	Cmid   string
+	Body   []byte
+}
+
+// Result 是 sequencer 的答复。
+type Result struct {
+	Seq     int64
+	Dup     bool
+	Invalid bool // sequencer 判定记录畸形(缺字段);正常情况下不会出现
+}
+
+// HandlerConfig 是 Handler 的依赖。
+type HandlerConfig struct {
+	Auth        Authenticator
+	Sender      Sender
+	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
+	Logger      *slog.Logger
+}
+
+// Handler 实现 gwx.Handler 的上行链路。
+//
+// 认证走 gwx 的 Bind:它负责同 uid 同 device 的顶号、Registry 登记、
+// OnAuthed 链,以及 reaper 的鉴权超时。这里不重复实现。
+type Handler struct {
+	gwx.BaseHandler
+
+	ctx    context.Context // 进程级,Send 的父 ctx
+	auth   Authenticator
+	sender Sender
+	timeout time.Duration
+	log    *slog.Logger
+
+	authed, sent, failed atomic.Int64
+}
+
+// NewHandler 构造 Handler。ctx 应当在整个进程生命周期内有效:它被取消时,
+// 所有在途的 Send 会立即返回,而不是等各自的超时。
+func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
+	if cfg.SendTimeout <= 0 {
+		cfg.SendTimeout = 5 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Handler{
+		ctx:     ctx,
+		auth:    cfg.Auth,
+		sender:  cfg.Sender,
+		timeout: cfg.SendTimeout,
+		log:     cfg.Logger,
+	}
+}
+
+// Stats 返回累计计数,供监控采集。
+func (h *Handler) Stats() (authed, sent, failed int64) {
+	return h.authed.Load(), h.sent.Load(), h.failed.Load()
+}
+
+func (h *Handler) OnConnect(c gwx.Conn) error {
+	h.log.Debug("connect", "id", c.ID(), "sid", sidOf(c), "remote", c.RemoteAddr())
+	return nil
+}
+
+func (h *Handler) OnAuthed(c gwx.Conn) error {
+	h.authed.Add(1)
+	h.log.Info("authed", "uid", c.UID(), "device", c.Device(), "sid", sidOf(c))
+	return nil
+}
+
+func (h *Handler) OnDeauthed(c gwx.Conn) {
+	h.log.Info("deauthed", "uid", c.UID(), "sid", sidOf(c))
+}
+
+func (h *Handler) OnClose(c gwx.Conn, cause error) {
+	h.log.Info("close", "uid", c.UID(), "sid", sidOf(c), "cause", cause)
+}
+
+func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
+	if c.UID() == 0 {
+		return h.handleUnauthed(c, f)
+	}
+	switch f.Cmd {
+	case CmdSend:
+		return h.handleSend(c, f)
+	case CmdPing:
+		h.reply(c, f.Seq, CmdPong, nil)
+		return nil
+	case CmdAuth:
+		h.replyError(c, f.Seq, CodeBadRequest, "already authenticated")
+		return nil
+	default:
+		h.replyError(c, f.Seq, CodeBadRequest, "unknown command")
+		return nil
+	}
+}
+
+func (h *Handler) handleUnauthed(c gwx.Conn, f *gwx.Frame) error {
+	if f.Cmd != CmdAuth {
+		// 不断连:客户端可能把 Auth 排在别的帧后面,或者先发了个探活。
+		h.replyError(c, f.Seq, CodeUnauthed, "authenticate first")
+		return nil
+	}
+	var req authRequest
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed auth payload")
+		return nil
+	}
+	uid, err := h.auth.Authenticate(h.ctx, req.Token)
+	if err != nil {
+		// 不断连:允许客户端换 token 重试,也避免把"密码错误"变成断线风暴。
+		// reaper 的 AuthTimeout 负责兜住一直不认证的连接。
+		h.log.Info("auth rejected", "sid", sidOf(c), "remote", c.RemoteAddr())
+		h.replyError(c, f.Seq, CodeAuthFailed, "invalid token")
+		return nil
+	}
+	if req.Device == "" {
+		req.Device = "unknown"
+	}
+	if err := c.Bind(uid, req.Device); err != nil {
+		// Bind 失败时会话已被踢(拒绝原因在 Kick reason 里),不能再 Send。
+		h.log.Warn("bind failed", "uid", uid, "sid", sidOf(c), "err", err)
+		return nil
+	}
+	h.reply(c, f.Seq, CmdAuthOK, nil)
+	return nil
+}
+
+func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
+	var req sendRequest
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed send payload")
+		return nil
+	}
+	if req.Conv == "" || req.Cmid == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, "conv and cmid are required")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.timeout)
+	defer cancel()
+	res, err := h.sender.Send(ctx, Outbound{
+		Conv:   req.Conv,
+		Sender: strconv.FormatInt(c.UID(), 10),
+		Cmid:   req.Cmid,
+		Body:   req.Body,
+	})
+	if err != nil {
+		h.failed.Add(1)
+		code := CodeTimeout
+		if errors.Is(err, context.Canceled) {
+			code = CodeInternal // 进程在关闭,不要诱导客户端立刻重试
+		}
+		h.replyError(c, f.Seq, code, "sequence not assigned")
+		// 必须返回 error 让核心排空关闭:这条记录可能已经进了 raw,
+		// 继续处理后续帧会让客户端看到的确认顺序与实际 seq 顺序错位。
+		// 客户端重连后重发同一条,会命中去重拿回原 seq。
+		return fmt.Errorf("send conv=%s cmid=%s: %w", req.Conv, req.Cmid, err)
+	}
+	if res.Invalid {
+		// sequencer 明确拒绝,说明记录畸形。这不是连接级错误,回错误帧即可。
+		h.replyError(c, f.Seq, CodeBadRequest, "record rejected by sequencer")
+		return nil
+	}
+	h.sent.Add(1)
+	h.reply(c, f.Seq, CmdSendAck, sendAck{Cmid: req.Cmid, Seq: res.Seq, Dup: res.Dup})
+	return nil
+}
+
+func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, v any) {
+	var payload []byte
+	if v != nil {
+		payload = marshal(v)
+	}
+	if err := c.Send(&gwx.Frame{Cmd: cmd, Seq: seq, Payload: payload}); err != nil {
+		// 下行是尽力而为:上行已经处理完,帧丢了由客户端超时重发兜底。
+		h.log.Debug("send frame failed", "cmd", cmd, "sid", sidOf(c), "err", err)
+	}
+}
+
+func (h *Handler) replyError(c gwx.Conn, seq uint32, code, msg string) {
+	h.reply(c, seq, CmdError, errorFrame{Code: code, Msg: msg})
+}

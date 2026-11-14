@@ -1,0 +1,150 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/plsenp/gwx"
+	"github.com/plsenp/gwx/transport/codec"
+	"github.com/plsenp/gwx/transport/mux"
+	"github.com/plsenp/gwx/transport/std"
+	"github.com/plsenp/gwx/transport/wsstream"
+)
+
+// Config 是接入层的装配参数。Auth 与 Sender 是必填的业务依赖,
+// 其余为零值时取下面的默认值。
+type Config struct {
+	Listen string
+	Auth   Authenticator
+	Sender Sender
+
+	MaxPayload     int           // 单帧 payload 上限,默认 64KB
+	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
+	AuthTimeout    time.Duration // 接入后必须完成认证的时限,默认 10s
+	MaxUnauth      int           // 全进程未认证连接上限,默认 10000
+	MaxUnauthPerIP int           // 每 IP 未认证连接上限,默认 200
+	Logger         *slog.Logger
+}
+
+func (c *Config) setDefaults() {
+	if c.Listen == "" {
+		c.Listen = ":8080"
+	}
+	if c.MaxPayload <= 0 {
+		c.MaxPayload = 64 << 10
+	}
+	if c.SendTimeout <= 0 {
+		c.SendTimeout = 5 * time.Second
+	}
+	if c.AuthTimeout <= 0 {
+		c.AuthTimeout = 10 * time.Second
+	}
+	if c.MaxUnauth <= 0 {
+		c.MaxUnauth = 10_000
+	}
+	if c.MaxUnauthPerIP <= 0 {
+		c.MaxUnauthPerIP = 200
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+}
+
+// Server 把 gwx 的传输栈、编解码与 Handler 组装成一个可运行的接入层。
+//
+// 协议栈:
+//
+//	std(单端口监听) → mux(按首字节嗅探) → wsstream(WS 握手,可选) → LengthField 分帧
+//
+// 裸 TCP 帧与 WebSocket 共用同一个端口和同一套 Frame 语义:前者首字节是长度字段,
+// 后者走 HTTP Upgrade,由 mux 分流。
+type Server struct {
+	h   *Handler
+	srv *gwx.Server
+	log *slog.Logger
+}
+
+func New(ctx context.Context, cfg Config) (*Server, error) {
+	if cfg.Auth == nil {
+		return nil, errors.New("gateway: Auth is required")
+	}
+	if cfg.Sender == nil {
+		return nil, errors.New("gateway: Sender is required")
+	}
+	cfg.setDefaults()
+
+	cd, err := codec.NewLengthField(codec.LengthFieldConfig{
+		MaxPayload: cfg.MaxPayload,
+		CmdSize:    1, // Cmd 上限 255,够用且省一个字节
+		SeqSize:    4, // 连接内请求关联号;2 字节会在高 QPS 下绕得过快
+	})
+	if err != nil {
+		return nil, fmt.Errorf("gateway: build codec: %w", err)
+	}
+
+	tr := std.New(cfg.Listen, std.WithConnUpgrade(mux.Handler(mux.Config{
+		WS: wsstream.UpgradeConn,
+	})))
+
+	h := NewHandler(ctx, HandlerConfig{
+		Auth:        cfg.Auth,
+		Sender:      cfg.Sender,
+		SendTimeout: cfg.SendTimeout,
+		Logger:      cfg.Logger,
+	})
+
+	opts := append([]gwx.Option{gwx.WithTransport(tr, cd)}, serverOptions(h, cfg)...)
+	srv, err := gwx.New(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: build server: %w", err)
+	}
+
+	return &Server{h: h, srv: srv, log: cfg.Logger}, nil
+}
+
+// serverOptions 是除 transport 之外的 gwx 装配项。单独拆出来是为了让测试
+// 能用 gatewaytest 的内存引擎驱动同一套选项(顶号通知、优先级、reaper),
+// 而不是在测试里重抄一遍配置。
+func serverOptions(h gwx.Handler, cfg Config) []gwx.Option {
+	return []gwx.Option{
+		gwx.WithHandler(h),
+		gwx.WithReaper(gwx.ReaperConfig{
+			AuthTimeout:    cfg.AuthTimeout,
+			MaxUnauth:      cfg.MaxUnauth,
+			MaxUnauthPerIP: cfg.MaxUnauthPerIP,
+		}),
+		gwx.WithDuplicateLoginNotice(func() *gwx.Frame {
+			return &gwx.Frame{Cmd: CmdKick, Payload: marshal(errorFrame{
+				Code: CodeKicked, Msg: "logged in from another connection",
+			})}
+		}),
+		gwx.WithPriority(func(f *gwx.Frame) gwx.Priority {
+			// 心跳应答、错误、踢人通知不能被业务消息的积压拖住。
+			switch f.Cmd {
+			case CmdPong, CmdError, CmdKick:
+				return gwx.PriorityHigh
+			}
+			return gwx.PriorityNormal
+		}),
+	}
+}
+
+// Serve 阻塞到 ctx 取消或全部引擎返回。
+func (s *Server) Serve(ctx context.Context) error {
+	s.log.Info("gateway listening")
+	return s.srv.Serve(ctx)
+}
+
+// Shutdown 优雅关停:停止监听,对全部连接 CloseAfterFlush。
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.srv.Shutdown(ctx)
+}
+
+// Stats 返回接入层的累计计数。
+func (s *Server) Stats() (authed, sent, failed int64) { return s.h.Stats() }
+
+// Online 返回当前连接数(含未认证)。
+func (s *Server) Online() int64 { return s.srv.Online() }

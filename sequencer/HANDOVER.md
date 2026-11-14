@@ -236,14 +236,12 @@ buffer(上限 `FetchMaxPartitionBytes` = 4MB),只要批次里还有一条记录�
 1. **`cmd/sequencer` 不存在。** 目前只有库和测试,没有可执行入口。需要接
    `NewRunner` + `Run` + 信号处理,以及 `Runner.Close` 的顺序(先 stop worker,
    再关 consumer,最后关 producer)。
-2. **`go.work` 没有 include `./linkx`。** 所有 go 命令都得带 `GOWORK=off`。
-   加进 `use` 会影响 flowx/gwx/imx/muxkit/oax 的版本解析,需要人工确认。
-3. **`conv_seq` 没有归档策略。** 会话无限增长,只能在下游确认会话终止后清理。
+2. **`conv_seq` 没有归档策略。** 会话无限增长,只能在下游确认会话终止后清理。
    需要业务侧给规则。
-4. **分区级重启。** 当前是进程级 fail-fast(一个分区放弃 → 整个进程重启)。
+3. **分区级重启。** 当前是进程级 fail-fast(一个分区放弃 → 整个进程重启)。
    README 第 6 条记录了取舍,稳定后可以改成只重启受影响的分区,代价是要在
    已分配分区上重新 seek,franz-go 各版本语义有差异。
-5. **`natsreply` 吞掉 Publish 错误。** NATS 是尽力而为,但至少应该有个计数,
+4. **`natsreply` 吞掉 Publish 错误。** NATS 是尽力而为,但至少应该有个计数,
    否则"客户端一直超时"查不到是 NATS 断了还是别的原因。
 
 ---

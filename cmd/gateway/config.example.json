@@ -1,0 +1,16 @@
+{
+  "listen": ":8080",
+  "kafka_brokers": ["127.0.0.1:9092"],
+  "raw_topic": "raw",
+  "nats_url": "nats://127.0.0.1:4222",
+  "tokens": {
+    "dev-token-alice": 1001,
+    "dev-token-bob": 1002
+  },
+  "send_timeout": "5s",
+  "auth_timeout": "10s",
+  "max_unauth": 10000,
+  "max_unauth_per_ip": 200,
+  "log_level": "info",
+  "shutdown_timeout": "15s"
+}

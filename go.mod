@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/nats-io/nats.go v1.55.0
+	github.com/plsenp/gwx v0.0.0-00010101000000-000000000000
 	github.com/twmb/franz-go v1.22.3
 )
 

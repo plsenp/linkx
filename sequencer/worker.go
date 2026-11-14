@@ -1,0 +1,530 @@
+package sequencer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Config struct {
+	Partition        int32
+	DedupWindow      time.Duration // 默认 5m;必须 ≥ 客户端最后一次重试距首发的时间 + ingress deadline
+	SnapshotInterval time.Duration // 默认 4s
+	ShutdownTimeout  time.Duration // 优雅退出时最终快照的时限,默认 10s
+	PersistTimeout   time.Duration // 单次 PG 快照事务时限,默认 15s
+	MaxConvs         int           // 内存中会话状态上限,默认 1<<20
+	QueueBatches     int           // poller 到 worker 的队列容量(批数),默认 256
+	Logger           *slog.Logger
+}
+
+func (c *Config) setDefaults() {
+	if c.DedupWindow <= 0 {
+		c.DedupWindow = 5 * time.Minute
+	}
+	if c.SnapshotInterval <= 0 {
+		c.SnapshotInterval = 4 * time.Second
+	}
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = 10 * time.Second
+	}
+	if c.PersistTimeout <= 0 {
+		c.PersistTimeout = 15 * time.Second
+	}
+	if c.MaxConvs <= 0 {
+		c.MaxConvs = 1 << 20
+	}
+	if c.QueueBatches <= 0 {
+		c.QueueBatches = 256
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+}
+
+type Stats struct {
+	Processed        int64
+	Duplicates       int64
+	Invalid          int64
+	Snapshots        int64
+	SnapshotFailures int64
+}
+
+type conv struct {
+	id       string
+	last     int64
+	dirty    bool // 有未提交到 PG 的变化
+	inflight bool // 正在被某次快照事务持久化
+}
+
+type pendingSnap struct {
+	offset  int64
+	convs   []*conv
+	entries []dedupEntry
+}
+
+type persistResult struct {
+	p   *pendingSnap
+	err error
+}
+
+// Worker 负责一个 raw 分区。Run 内部是单 goroutine,会话状态无需加锁;
+// 只有 dedup 表、pending 与失败状态会被 produce 回调并发访问,由 mu 保护。
+type Worker struct {
+	cfg      Config
+	log      *slog.Logger
+	st       Store
+	sink     Sink
+	rep      Replier
+	claim    Claim
+	windowMs int64
+	in       chan []RawRecord
+
+	// ---- 仅 Run goroutine 访问 ----
+	nextOff      int64 // 下一条待处理的 raw offset
+	nextTs       int64 // 单调时间包络
+	committedOff int64 // 已确认提交到 PG 的检查点
+	snapOff      int64 // 最近一次已发起快照的 offset
+	persisting   bool
+	convs        map[string]*conv
+	dirty        []*conv
+	dedupNew     []dedupEntry // 自上次快照以来新增的去重条目
+	kbuf         []byte
+	missSet      map[string]struct{}
+	persistDone  chan persistResult
+
+	// ---- 受 mu 保护 ----
+	mu        sync.Mutex
+	cond      *sync.Cond
+	dedup     *dedupTable
+	pending   map[dedupKey][]string // 原消息尚未 ack 时到来的重试,等 ack 后回复
+	nInflight int
+	failErr   error
+	failCh    chan struct{}
+
+	skipFinal                                        atomic.Bool
+	processed, duplicates, invalid, snaps, snapFails atomic.Int64
+}
+
+func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worker {
+	cfg.setDefaults()
+	w := &Worker{
+		cfg:          cfg,
+		log:          cfg.Logger.With("partition", cfg.Partition, "epoch", claim.Epoch),
+		st:           st,
+		sink:         sink,
+		rep:          rep,
+		claim:        claim,
+		windowMs:     cfg.DedupWindow.Milliseconds(),
+		in:           make(chan []RawRecord, cfg.QueueBatches),
+		nextOff:      claim.RawOffset,
+		nextTs:       claim.RawTs,
+		committedOff: claim.RawOffset,
+		snapOff:      claim.RawOffset,
+		convs:        make(map[string]*conv),
+		missSet:      make(map[string]struct{}),
+		persistDone:  make(chan persistResult, 1),
+		dedup:        newDedupTable(),
+		pending:      make(map[dedupKey][]string),
+		failCh:       make(chan struct{}, 1),
+	}
+	w.cond = sync.NewCond(&w.mu)
+	return w
+}
+
+// In 是 poller 投递批次的通道。批内 offset 必须连续,批间必须按序。
+func (w *Worker) In() chan<- []RawRecord { return w.in }
+
+// SkipFinalSnapshot 用于分区丢失(OnPartitionsLost)场景:不再尝试最终快照。
+func (w *Worker) SkipFinalSnapshot() { w.skipFinal.Store(true) }
+
+func (w *Worker) Stats() Stats {
+	return Stats{
+		Processed:        w.processed.Load(),
+		Duplicates:       w.duplicates.Load(),
+		Invalid:          w.invalid.Load(),
+		Snapshots:        w.snaps.Load(),
+		SnapshotFailures: w.snapFails.Load(),
+	}
+}
+
+// Run 阻塞直到 ctx 取消(优雅退出,返回 nil)或发生必须放弃分区的错误。
+// 任何非 nil 返回都意味着:调用方必须丢弃本 Worker 的全部内存状态,
+// 重新 Claim 并从检查点重放,绝不能跳过任何一条。
+func (w *Worker) Run(ctx context.Context) error {
+	if err := w.loadDedup(ctx); err != nil {
+		return err
+	}
+	tick := time.NewTicker(w.cfg.SnapshotInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			w.shutdown()
+			return nil
+		case <-w.failCh:
+			return w.failure() // 放弃:不做快照
+		case res := <-w.persistDone:
+			if err := w.onPersisted(res); err != nil {
+				return err
+			}
+		case batch := <-w.in:
+			if err := w.handleBatch(ctx, batch); err != nil {
+				return w.exit(ctx, err)
+			}
+		case <-tick.C:
+			if err := w.trySnapshot(ctx); err != nil {
+				return w.exit(ctx, err)
+			}
+		}
+	}
+}
+
+func (w *Worker) exit(ctx context.Context, err error) error {
+	if ctx.Err() != nil && !errors.Is(err, ErrFenced) {
+		w.shutdown()
+		return nil
+	}
+	return err
+}
+
+func (w *Worker) loadDedup(ctx context.Context) error {
+	// 时间包络单调不降,所以未来任何记录的命中都只可能落在 ts >= RawTs - window。
+	segs, err := w.st.LoadDedupSegs(ctx, w.cfg.Partition, w.claim.RawTs-w.windowMs)
+	if err != nil {
+		return fmt.Errorf("load dedup segments: %w", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, s := range segs {
+		es, err := decodeEntries(s)
+		if err != nil {
+			return err
+		}
+		for _, e := range es {
+			if e.Ts < w.claim.RawTs-w.windowMs {
+				continue
+			}
+			w.dedup.put(e.Key, dedupVal{seq: e.Seq, ts: e.Ts, acked: true}) // 只有已 ack 的才会被快照
+			n++
+		}
+	}
+	w.log.Info("dedup loaded", "segments", len(segs), "entries", n, "offset", w.claim.RawOffset)
+	return nil
+}
+
+func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
+	if err := w.failure(); err != nil {
+		return err
+	}
+	if err := w.prefetch(ctx, batch); err != nil {
+		return err
+	}
+	for i := range batch {
+		r := &batch[i]
+		if r.Offset != w.nextOff {
+			// raw 被截断(保留期过短)、topic 重建或消费者重置都会走到这里:
+			// 这是数据丢失级别的告警,不能静默继续。
+			return fmt.Errorf("raw offset gap: expected %d, got %d", w.nextOff, r.Offset)
+		}
+		w.nextOff = r.Offset + 1
+		// 时间包络:broker 时钟回拨时不倒退,保证窗口判断单调且可重放。
+		if r.TsMillis > w.nextTs {
+			w.nextTs = r.TsMillis
+		}
+		if err := w.process(r); err != nil {
+			return err
+		}
+	}
+	w.mu.Lock()
+	w.dedup.evict(w.nextTs - w.windowMs)
+	w.mu.Unlock()
+	w.evictConvs()
+	return nil
+}
+
+// prefetch 把批内缓存未命中的会话用一次查询加载进来,避免热路径逐条查 PG。
+// 缓存未命中的会话一定是"干净且已持久化"的,所以 PG 里的值就是最新值。
+func (w *Worker) prefetch(ctx context.Context, batch []RawRecord) error {
+	var miss []string
+	for i := range batch {
+		id := batch[i].Conv
+		if id == "" {
+			continue
+		}
+		if _, ok := w.convs[id]; ok {
+			continue
+		}
+		if _, ok := w.missSet[id]; ok {
+			continue
+		}
+		w.missSet[id] = struct{}{}
+		miss = append(miss, id)
+	}
+	if len(miss) == 0 {
+		return nil
+	}
+	clear(w.missSet)
+	got, err := w.st.LoadConvSeq(ctx, miss)
+	if err != nil {
+		return fmt.Errorf("load conv seq: %w", err)
+	}
+	for _, id := range miss {
+		w.convs[id] = &conv{id: id, last: got[id]} // 不存在即 0
+	}
+	return nil
+}
+
+// process 必须是 raw 记录与当前状态的纯函数:不读墙钟、不用随机数。
+func (w *Worker) process(r *RawRecord) error {
+	if r.Conv == "" || r.Sender == "" || r.ClientMsgID == "" {
+		// 畸形记录:确定性地跳过(不占用 seq,因此不产生空洞)。
+		w.invalid.Add(1)
+		w.rep.Reply(r.Reply, Reply{Status: StatusInvalid})
+		return nil
+	}
+	var k dedupKey
+	k, w.kbuf = makeKey(w.kbuf[:0], r.Conv, r.Sender, r.ClientMsgID)
+	ts := w.nextTs
+
+	w.mu.Lock()
+	if v, ok := w.dedup.get(k, ts, w.windowMs); ok {
+		if !v.acked {
+			// 原消息还没被 kafka-seq 确认:不能先回 seq,挂起等 ack。
+			w.pending[k] = append(w.pending[k], r.Reply)
+			w.mu.Unlock()
+			w.duplicates.Add(1)
+			return nil
+		}
+		w.mu.Unlock()
+		w.duplicates.Add(1)
+		w.rep.Reply(r.Reply, Reply{Status: StatusOK, Seq: v.seq, Duplicate: true})
+		return nil
+	}
+	c := w.convs[r.Conv]
+	if c == nil {
+		w.mu.Unlock()
+		return fmt.Errorf("conv %q not prefetched (bug)", r.Conv)
+	}
+	c.last++
+	if !c.dirty {
+		c.dirty = true
+		w.dirty = append(w.dirty, c)
+	}
+	seq := c.last
+	w.dedup.put(k, dedupVal{seq: seq, ts: ts})
+	w.nInflight++
+	w.mu.Unlock()
+
+	w.dedupNew = append(w.dedupNew, dedupEntry{Key: k, Seq: seq, Ts: ts})
+	w.processed.Add(1)
+
+	reply := r.Reply
+	// Emit 必须在锁外调用:done 可能被同步调用并重新获取 mu。
+	w.sink.Emit(OutRecord{
+		Partition:   w.cfg.Partition,
+		Conv:        r.Conv,
+		Seq:         seq,
+		TsMillis:    ts,
+		RawOffset:   r.Offset,
+		Sender:      r.Sender,
+		ClientMsgID: r.ClientMsgID,
+		Body:        r.Body,
+	}, func(err error) { w.onAck(k, seq, reply, err) })
+	return nil
+}
+
+// onAck 在 produce 回调所在 goroutine 执行。
+func (w *Worker) onAck(k dedupKey, seq int64, reply string, err error) {
+	w.mu.Lock()
+	w.nInflight--
+	if err != nil {
+		w.setFailLocked(fmt.Errorf("produce to kafka-seq failed: %w", err))
+		w.cond.Broadcast()
+		w.mu.Unlock()
+		return
+	}
+	w.dedup.markAcked(k, seq)
+	waiters := w.pending[k]
+	delete(w.pending, k)
+	w.cond.Broadcast()
+	w.mu.Unlock()
+
+	w.rep.Reply(reply, Reply{Status: StatusOK, Seq: seq})
+	for _, s := range waiters {
+		w.rep.Reply(s, Reply{Status: StatusOK, Seq: seq, Duplicate: true})
+	}
+}
+
+func (w *Worker) setFailLocked(err error) {
+	if w.failErr != nil {
+		return
+	}
+	w.failErr = err
+	select {
+	case w.failCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) failure() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failErr
+}
+
+// drain 等待所有已发出的 kafka-seq 记录被确认(只统计本 Worker 的记录,
+// 不受其他分区 worker 的影响),并返回期间记录到的失败。
+func (w *Worker) drain(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		w.mu.Lock()
+		w.cond.Broadcast()
+		w.mu.Unlock()
+	})
+	defer stop()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for w.nInflight > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		w.cond.Wait()
+	}
+	return w.failErr
+}
+
+func (w *Worker) trySnapshot(ctx context.Context) error {
+	if w.persisting || w.nextOff == w.snapOff {
+		return nil
+	}
+	// 快照前必须排空流水线:否则快照 offset 会覆盖尚未 ack 的消息,崩溃后丢失。
+	if err := w.drain(ctx); err != nil {
+		return err
+	}
+	snap, p := w.buildSnapshot()
+	w.persisting = true
+	w.snapOff = snap.RawOffset
+
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.PersistTimeout)
+	go func() {
+		defer cancel()
+		err := w.st.Snapshot(pctx, snap)
+		w.persistDone <- persistResult{p: p, err: err} // 容量 1 且同时只有一个在途
+	}()
+	return nil
+}
+
+// buildSnapshot 只能在 Run goroutine 且 drain 之后调用:
+// 此刻内存状态恰好等于 w.nextOff 处的状态。
+func (w *Worker) buildSnapshot() (Snapshot, *pendingSnap) {
+	convs := make([]ConvSeq, len(w.dirty))
+	for i, c := range w.dirty {
+		convs[i] = ConvSeq{ID: c.id, Last: c.last}
+		c.dirty = false
+		c.inflight = true
+	}
+	p := &pendingSnap{offset: w.nextOff, convs: w.dirty, entries: w.dedupNew}
+	w.dirty = nil
+	w.dedupNew = nil
+
+	s := Snapshot{
+		Partition:   w.cfg.Partition,
+		Epoch:       w.claim.Epoch,
+		RawOffset:   w.nextOff,
+		RawTs:       w.nextTs,
+		Convs:       convs,
+		PruneBefore: w.nextTs - w.windowMs,
+	}
+	if n := len(p.entries); n > 0 {
+		s.DedupSeg = encodeEntries(p.entries)
+		s.DedupMaxTs = p.entries[n-1].Ts
+	}
+	return s, p
+}
+
+func (w *Worker) onPersisted(res persistResult) error {
+	w.persisting = false
+	if res.err == nil {
+		for _, c := range res.p.convs {
+			c.inflight = false
+		}
+		w.committedOff = res.p.offset
+		w.snaps.Add(1)
+		return nil
+	}
+	if errors.Is(res.err, ErrFenced) {
+		return res.err
+	}
+	// 普通失败(PG 抖动):状态放回待持久化队列,下个 tick 重试。
+	// 期间 raw 继续处理;崩溃的代价只是多重放一段。
+	w.snapFails.Add(1)
+	w.log.Warn("snapshot failed, will retry", "err", res.err, "committed_offset", w.committedOff)
+	for _, c := range res.p.convs {
+		c.inflight = false
+		if !c.dirty {
+			c.dirty = true
+			w.dirty = append(w.dirty, c)
+		}
+	}
+	w.dedupNew = append(res.p.entries, w.dedupNew...)
+	w.snapOff = w.committedOff
+	return nil
+}
+
+// shutdown 做尽力而为的最终快照,让下一任 owner 少重放一些。失败不影响正确性。
+func (w *Worker) shutdown() {
+	if w.skipFinal.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
+	defer cancel()
+	if w.persisting {
+		select {
+		case res := <-w.persistDone:
+			if err := w.onPersisted(res); err != nil {
+				w.log.Warn("final snapshot skipped", "err", err)
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+	if w.nextOff == w.committedOff {
+		return
+	}
+	if err := w.drain(ctx); err != nil {
+		w.log.Warn("final snapshot skipped: drain", "err", err)
+		return
+	}
+	snap, _ := w.buildSnapshot()
+	if err := w.st.Snapshot(ctx, snap); err != nil {
+		w.log.Warn("final snapshot failed", "err", err)
+		return
+	}
+	w.log.Info("final snapshot committed", "offset", snap.RawOffset)
+}
+
+// evictConvs 只淘汰"干净且已持久化"的会话,这样缓存未命中时 PG 的值一定是最新的。
+func (w *Worker) evictConvs() {
+	if len(w.convs) <= w.cfg.MaxConvs {
+		return
+	}
+	target := w.cfg.MaxConvs * 9 / 10
+	scanned := 0
+	for id, c := range w.convs {
+		if !c.dirty && !c.inflight {
+			delete(w.convs, id)
+		}
+		if len(w.convs) <= target {
+			return
+		}
+		scanned++
+		if scanned >= 8192 {
+			return
+		}
+	}
+}

@@ -1,0 +1,89 @@
+# sequencer
+
+raw topic → 去重 + 会话内 seq 分配 → kafka-seq。每个 raw 分区一个 Worker(单 goroutine)。
+
+## 目录
+
+```
+seq/                核心逻辑,只依赖标准库,含单元测试
+adapter/pgstore     seq.Store 的 PG 实现(pgx v5)
+adapter/natsreply   回复 ingress 的 NATS 适配
+adapter/kafkarun    franz-go 接入:分区归属、Claim 钩子、poller、producer
+cmd/sequencer       启动入口
+migrations/         PG 表结构与分区 seed
+```
+
+## 验证状态
+
+- 本代码在没有 Go 工具链的环境中编写,**尚未编译、尚未运行**。
+- 先执行 `go mod tidy && go vet ./... && go test -race -count=20 ./seq/...`。
+  `seq` 包不依赖任何外部库,测试用内存 fake 覆盖崩溃重放、僵尸隔离、produce 失败、去重窗口。
+- `adapter/*` 依赖 franz-go / pgx / nats.go,option 名称与回调签名按 v1.x 写成,首次编译请对照实际版本核对,
+  重点是 `AdjustFetchOffsetsFn`、`PauseFetchPartitions`、`OnPartitionsLost` 与静态成员(`InstanceID`)的行为。
+
+## 不变量与代码位置
+
+| # | 不变量 | 位置 |
+|---|---|---|
+| 1 | 产出只依赖 raw 记录,不用 `time.Now()` / 随机数 | `Worker.process`;时间用单调包络 `nextTs` |
+| 2 | produce 报错整体放弃,不跳过 | `onAck` → `setFailLocked` → `Run` 返回错误 |
+| 3 | 快照前排空流水线;未持久化的会话不被淘汰 | `trySnapshot` → `drain`;`conv.dirty/inflight` + `evictConvs` |
+| 4 | 去重命中时等原消息 ack 后才回复 | `process` 中 `acked` 判断与 `pending` |
+| 5 | raw 不 compact、保留 ≥72h、分区数固定 | 运维约束,见下 |
+| 6 | 僵尸实例的快照被拒 | `pgstore.Snapshot` 第一条语句的 epoch CAS |
+| 7 | raw offset 必须连续 | `handleBatch` 的 gap 检查 |
+| 8 | 去重命中规则只依赖记录自身时间戳 | `dedupTable.get`,使重放与首次处理一致 |
+
+## franz-go 回调顺序(已按源码修正)
+
+franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `AdjustFetchOffsetsFn` → 开始消费。
+最初的实现假设 adjust 先于 assigned,会导致首次分配时 `onAssigned` 找不到 claim 而 fatal(无限重启)。
+现在 Claim 是按分区惰性、幂等的(`claimFor`),两个回调谁先到谁创建、另一个复用,拿到的是同一个 epoch。
+`stop()` 无论是否存在 worker 都会丢弃 claim,保证下一次归属重新 `epoch++`。
+如果 adjust 没有覆盖到某个分区,起点会落在重置位置,worker 的 offset 连续性检查会立刻失败而不是静默继续。
+这一行为依赖 franz-go 的内部顺序,升级版本时请重新核对 `consumer_group.go` 中 `setupAssignedAndHeartbeat` / `fetchOffsets`。
+
+## 相对上一版设计的调整(有意为之)
+
+1. **不用 `Flush`,改为按 Worker 统计在途数。** franz-go 的 `Flush` 是全 client 级别,
+   8 个分区共享 producer 时会被其他分区的持续写入拖住。`nInflight` 只统计本 Worker 的记录。
+2. **时间包络。** 记录时间取 `max(LogAppendTime, 上一条的时间)`。broker 时钟回拨时窗口判断仍单调、可重放。
+   代价:回拨期间去重条目不过期,内存暂时偏高。
+3. **去重载入下界 = 检查点 `raw_ts` - 窗口。** 因为包络单调不降,未来任何记录都不会命中更早的条目。
+4. **会话状态按批预取。** 一批内的缓存未命中合并成一次 `ANY($1)` 查询,不在热路径上逐条查 PG。
+5. **快照的 PG 写入是异步的,Flush 等价物(drain)是同步的。** 每个 tick 最多停顿一次在途排空(十几毫秒),
+   PG 事务期间 raw 继续处理。PG 故障时状态保留在内存并重试,代价只是崩溃后多重放一段。
+6. **进程级 fail-fast,而不是分区级重启。** 分区级重启需要在已分配分区上重新 seek,
+   franz-go 各版本在这一点上的语义有差异,先用最稳妥的方式。代价:一个分区放弃会让本实例的全部分区
+   重启一次(约 10~20s 不可定序,期间 ingress 回"已受理")。静态成员保证重启后分区仍归属本实例。
+   稳定后可改成分区级重启。
+
+## 运维前置
+
+- raw:64 分区,`message.timestamp.type=LogAppendTime`,`cleanup.policy=delete`,保留 ≥72h,`min.insync.replicas=2`。
+- kafka-seq:分区数必须与 raw 相同(64),`min.insync.replicas=2`。分区数不一致时 produce 会失败,worker 会立刻放弃。
+- 为 `seq_ckpt` 的 raw_offset 设置告警:停滞时间超过 1 分钟、或与 raw 末尾的差超过保留期的一半。
+- 监控:每分区的 raw consumer lag(同时作为 ingress 限流信号)、快照失败次数与距上次成功快照的时间、
+  `Stats().Duplicates` 比例、去重表大小、`nInflight`。
+- raw 里记录的 header 契约:`sender`、`cmid`、`reply`;key = conv_id。ingress 必须写全。
+- 去重窗口 ≥ 客户端最后一次重试距首发的时间 + ingress deadline;当前取 5 分钟(客户端重试 3s / 15s / 60s)。
+
+## 故障注入清单
+
+| 场景 | 预期 |
+|---|---|
+| 在 "kafka-seq 已 ack、PG 未提交" 之间 kill -9 | 重启后重放,同一 raw offset 得到相同 (conv, seq);下游按 (conv_id, seq) 吸收重复 |
+| 旧实例被 SIGSTOP 后恢复(僵尸) | 它的快照被 epoch 拒绝并退出;它已发出的记录与新 owner 重放结果一致 |
+| PG 不可用 30s 后恢复 | 持续处理;恢复后快照追平;期间崩溃只多重放 |
+| kafka-seq 某 broker 重启 / leader 切换 | 幂等 producer 内部重试;超过 30s 交付超时 → 放弃并重放 |
+| rebalance(实例扩缩容) | revoke 回调内完成最终快照后才交出分区;新 owner Claim 后从检查点继续 |
+| 客户端 A, B, A' 重发 | A' 命中去重,返回 A 的 seq,kafka-seq 中不出现 A' |
+| 原消息未 ack 时重试到达 | 重试挂起,原消息 ack 后一并回复 |
+| raw 被截断到检查点之前 | offset 连续性检查失败并告警,不静默继续 |
+| 超过去重窗口的重发 | 作为新消息处理(由客户端"先查再发"的对账协议兜底) |
+
+## 下游需要的约定
+
+- store:`(conv_id, seq)` 唯一索引,`ON CONFLICT DO NOTHING`;另需 `(conv_id, sender, client_msg_id)` 唯一索引支撑客户端对账查询。
+- push:每会话 `last_pushed_seq`,丢弃 `seq <= last` 的重复;同一会话固定在同一个发布队列。
+- 重放产生的重复副本会出现在 kafka-seq 的同一分区内,值与第一份逐字节相同(`ts` 也是 raw 的时间包络)。

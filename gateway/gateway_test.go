@@ -133,6 +133,15 @@ func kickOf(t *testing.T, f *gwx.Frame) *gatewayv1.Kick {
 	return k
 }
 
+func authOKOf(t *testing.T, f *gwx.Frame) *gatewayv1.AuthOK {
+	t.Helper()
+	a := &gatewayv1.AuthOK{}
+	if err := proto.Unmarshal(f.Payload, a); err != nil {
+		t.Fatalf("decode AuthOK (cmd %d) from %q: %v", f.Cmd, f.Payload, err)
+	}
+	return a
+}
+
 func recv(t *testing.T, p *gatewaytest.Peer) *gwx.Frame {
 	t.Helper()
 	f, err := p.Recv(time.Second)
@@ -153,6 +162,10 @@ func auth(t *testing.T, p *gatewaytest.Peer, token, device string) {
 	f := recv(t, p)
 	if f.Cmd != CmdAuthOK {
 		t.Fatalf("auth reply = cmd %d payload %q, want CmdAuthOK", f.Cmd, f.Payload)
+	}
+	// 必须回 uid:客户端要靠它确认自己以什么身份在线(顶号/多端场景)。
+	if ok := authOKOf(t, f); ok.Uid == 0 {
+		t.Fatal("AuthOK must carry the uid")
 	}
 }
 

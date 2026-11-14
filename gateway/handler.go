@@ -166,7 +166,8 @@ func (h *Handler) handleUnauthed(c gwx.Conn, f *gwx.Frame) error {
 		h.log.Warn("bind failed", "uid", uid, "sid", sidOf(c), "err", err)
 		return nil
 	}
-	h.reply(c, f.Seq, CmdAuthOK, nil)
+	// 回 uid 让客户端确认自己以什么身份在线(顶号/多端场景下这一点很关键)。
+	h.reply(c, f.Seq, CmdAuthOK, &gatewayv1.AuthOK{Uid: uid})
 	return nil
 }
 

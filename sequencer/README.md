@@ -33,6 +33,7 @@ migrations/         PG 表结构与分区 seed
 | 6 | 僵尸实例的快照被拒 | `pgstore.Snapshot` 第一条语句的 epoch CAS |
 | 7 | raw offset 必须连续 | `handleBatch` 的 gap 检查 |
 | 8 | 去重命中规则只依赖记录自身时间戳 | `dedupTable.get`,使重放与首次处理一致 |
+| 9 | 去重窗口覆盖 produce 交付预算 | `Config.setDefaults`:`DedupWindow ≥ 2×DeliveryTimeout` |
 
 ## franz-go 回调顺序(已按源码修正)
 
@@ -66,7 +67,10 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 - 监控:每分区的 raw consumer lag(同时作为 ingress 限流信号)、快照失败次数与距上次成功快照的时间、
   `Stats().Duplicates` 比例、去重表大小、`nInflight`。
 - raw 里记录的 header 契约:`sender`、`cmid`、`reply`;key = conv_id。ingress 必须写全。
-- 去重窗口 ≥ 客户端最后一次重试距首发的时间 + ingress deadline;当前取 5 分钟(客户端重试 3s / 15s / 60s)。
+- 去重窗口 ≥ max(客户端最后一次重试距首发的时间 + ingress deadline,2×produce 交付超时)。
+  当前取 5 分钟(客户端重试 3s / 15s / 60s);`DeliveryTimeout` 默认 30s,所以下界是 60s。
+  配置小于下界时 `Config.setDefaults` 会抬升并打 Warn —— 这条关系不能靠运维记住:
+  未 ack 的去重条目一旦被窗口淘汰,`markAcked` 就找不到它,同一 cmid 会拿到第二个 seq。
 
 ## 故障注入清单
 

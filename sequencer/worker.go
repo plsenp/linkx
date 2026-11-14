@@ -10,20 +10,41 @@ import (
 	"time"
 )
 
+// DefaultDeliveryTimeout 是 kafka-seq produce 的交付上限默认值,与
+// kgo.RecordDeliveryTimeout 配对使用。见 Config.DedupWindow 的下界约束。
+const DefaultDeliveryTimeout = 30 * time.Second
+
 type Config struct {
 	Partition        int32
-	DedupWindow      time.Duration // 默认 5m;必须 ≥ 客户端最后一次重试距首发的时间 + ingress deadline
+	DedupWindow      time.Duration // 默认 5m;下界见 setDefaults
 	SnapshotInterval time.Duration // 默认 4s
 	ShutdownTimeout  time.Duration // 优雅退出时最终快照的时限,默认 10s
 	PersistTimeout   time.Duration // 单次 PG 快照事务时限,默认 15s
 	MaxConvs         int           // 内存中会话状态上限,默认 1<<20
 	QueueBatches     int           // poller 到 worker 的队列容量(批数),默认 256
-	Logger           *slog.Logger
+	// DeliveryTimeout 是 produce 的交付上限(kgo.RecordDeliveryTimeout),默认 30s。
+	//
+	// 它约束 DedupWindow 的下界:未 ack 的去重条目一旦被窗口淘汰,onAck 里的
+	// markAcked 就找不到它,同一 cmid 的重试会被当成新消息、拿到第二个 seq。
+	// DedupWindow 必须覆盖「produce 从发出到回调」的最长耗时,当前取 2x 余量。
+	DeliveryTimeout time.Duration
+	Logger          *slog.Logger
 }
 
 func (c *Config) setDefaults() {
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	if c.DeliveryTimeout <= 0 {
+		c.DeliveryTimeout = DefaultDeliveryTimeout
+	}
 	if c.DedupWindow <= 0 {
 		c.DedupWindow = 5 * time.Minute
+	}
+	if min := 2 * c.DeliveryTimeout; c.DedupWindow < min {
+		c.Logger.Warn("dedup window is shorter than produce delivery budget, raising it",
+			"configured", c.DedupWindow, "raised_to", min, "delivery_timeout", c.DeliveryTimeout)
+		c.DedupWindow = min
 	}
 	if c.SnapshotInterval <= 0 {
 		c.SnapshotInterval = 4 * time.Second
@@ -39,9 +60,6 @@ func (c *Config) setDefaults() {
 	}
 	if c.QueueBatches <= 0 {
 		c.QueueBatches = 256
-	}
-	if c.Logger == nil {
-		c.Logger = slog.Default()
 	}
 }
 

@@ -125,12 +125,15 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		kgo.ProducerLinger(2*time.Millisecond),
 		kgo.ProducerBatchMaxBytes(1<<20),
 		kgo.ProducerBatchCompression(kgo.Lz4Compression()),
-		kgo.RecordDeliveryTimeout(30*time.Second),
+		kgo.RecordDeliveryTimeout(seq.DefaultDeliveryTimeout),
 		kgo.MaxBufferedRecords(100_000),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("new producer: %w", err)
 	}
+	// 告诉 Worker 这个交付上限:它决定 DedupWindow 的下界。未 ack 的去重条目
+	// 必须活到回调到达,否则 markAcked 找不到条目,同一 cmid 会拿到第二个 seq。
+	r.cfg.Worker.DeliveryTimeout = seq.DefaultDeliveryTimeout
 
 	cons, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),

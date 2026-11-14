@@ -240,7 +240,10 @@ func newTestWorker(st *fakeStore, sink Sink, rep Replier, window time.Duration) 
 func newTestWorkerCfg(st *fakeStore, sink Sink, rep Replier, window, interval time.Duration) *Worker {
 	claim, _ := st.Claim(context.Background(), 0)
 	return NewWorker(Config{
-		Partition:        0,
+		Partition: 0,
+		// 显式给一个小的交付预算,否则 setDefaults 会把短窗口抬到 2xDeliveryTimeout,
+		// 测窗口语义的用例(如 1s 窗口)就测不到边界了。
+		DeliveryTimeout:  100 * time.Millisecond,
 		DedupWindow:      window,
 		SnapshotInterval: interval,
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -693,6 +696,23 @@ func TestDedupSurvivesRestart(t *testing.T) {
 	r, _ := rep2.get("r1")
 	if r.Seq != 1 || !r.Duplicate {
 		t.Fatalf("retry after restart = %+v, want seq 1 duplicate", r)
+	}
+}
+
+// DedupWindow 必须覆盖 produce 的交付预算:未 ack 的条目被窗口淘汰后,
+// markAcked 找不到它,同一 cmid 的重试会拿到第二个 seq。配置过小时自动抬升。
+func TestDedupWindowRaisedAboveDeliveryTimeout(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	claim, _ := st.Claim(context.Background(), 0)
+	w := NewWorker(Config{
+		Partition:       0,
+		DedupWindow:     time.Second, // 远小于交付预算
+		DeliveryTimeout: 30 * time.Second,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, claim, st, &fakeSink{}, rep)
+
+	if w.windowMs != 60_000 {
+		t.Fatalf("windowMs = %d, want 60000 (2x delivery timeout)", w.windowMs)
 	}
 }
 

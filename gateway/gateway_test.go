@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -12,6 +11,9 @@ import (
 
 	"github.com/plsenp/gwx"
 	"github.com/plsenp/gwx/gatewaytest"
+	"google.golang.org/protobuf/proto"
+
+	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
 )
 
 // ---------- fakes ----------
@@ -95,22 +97,40 @@ func connect(t *testing.T, tr *gatewaytest.Transport, remote string) *gatewaytes
 	return p
 }
 
-func mustPayload(t *testing.T, v any) []byte {
+func mustEncode(t *testing.T, m proto.Message) []byte {
 	t.Helper()
-	b, err := json.Marshal(v)
+	b, err := proto.Marshal(m)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	return b
 }
 
-func decode[T any](t *testing.T, f *gwx.Frame) T {
+func errorOf(t *testing.T, f *gwx.Frame) *gatewayv1.Error {
 	t.Helper()
-	var v T
-	if err := json.Unmarshal(f.Payload, &v); err != nil {
-		t.Fatalf("decode %d payload %q: %v", f.Cmd, f.Payload, err)
+	e := &gatewayv1.Error{}
+	if err := proto.Unmarshal(f.Payload, e); err != nil {
+		t.Fatalf("decode Error (cmd %d) from %q: %v", f.Cmd, f.Payload, err)
 	}
-	return v
+	return e
+}
+
+func ackOf(t *testing.T, f *gwx.Frame) *gatewayv1.SendAck {
+	t.Helper()
+	a := &gatewayv1.SendAck{}
+	if err := proto.Unmarshal(f.Payload, a); err != nil {
+		t.Fatalf("decode SendAck (cmd %d) from %q: %v", f.Cmd, f.Payload, err)
+	}
+	return a
+}
+
+func kickOf(t *testing.T, f *gwx.Frame) *gatewayv1.Kick {
+	t.Helper()
+	k := &gatewayv1.Kick{}
+	if err := proto.Unmarshal(f.Payload, k); err != nil {
+		t.Fatalf("decode Kick (cmd %d) from %q: %v", f.Cmd, f.Payload, err)
+	}
+	return k
 }
 
 func recv(t *testing.T, p *gatewaytest.Peer) *gwx.Frame {
@@ -126,7 +146,7 @@ func auth(t *testing.T, p *gatewaytest.Peer, token, device string) {
 	t.Helper()
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdAuth, Seq: 1,
-		Payload: mustPayload(t, authRequest{Token: token, Device: device}),
+		Payload: mustEncode(t, &gatewayv1.AuthRequest{Token: token, Device: device}),
 	}); err != nil {
 		t.Fatalf("send auth: %v", err)
 	}
@@ -145,7 +165,7 @@ func TestSendBeforeAuthIsRejected(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 9,
-		Payload: mustPayload(t, sendRequest{Conv: "c1", Cmid: "m1", Body: []byte("hi")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "c1", Cmid: "m1", Body: []byte("hi")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -157,7 +177,7 @@ func TestSendBeforeAuthIsRejected(t *testing.T) {
 	if f.Seq != 9 {
 		t.Fatalf("seq = %d, want 9 (回显请求的关联号)", f.Seq)
 	}
-	if e := decode[errorFrame](t, f); e.Code != CodeUnauthed {
+	if e := errorOf(t, f); e.Code != CodeUnauthed {
 		t.Fatalf("code = %q, want %q", e.Code, CodeUnauthed)
 	}
 	if n := sender.count(); n != 0 {
@@ -178,7 +198,7 @@ func TestAuthFailureKeepsConnectionAlive(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdAuth, Seq: 3,
-		Payload: mustPayload(t, authRequest{Token: "wrong", Device: "ios"}),
+		Payload: mustEncode(t, &gatewayv1.AuthRequest{Token: "wrong", Device: "ios"}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -186,7 +206,7 @@ func TestAuthFailureKeepsConnectionAlive(t *testing.T) {
 	if f.Cmd != CmdError {
 		t.Fatalf("cmd = %d, want CmdError", f.Cmd)
 	}
-	if e := decode[errorFrame](t, f); e.Code != CodeAuthFailed {
+	if e := errorOf(t, f); e.Code != CodeAuthFailed {
 		t.Fatalf("code = %q, want %q", e.Code, CodeAuthFailed)
 	}
 
@@ -203,7 +223,7 @@ func TestAuthThenSendGetsSeq(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 100,
-		Payload: mustPayload(t, sendRequest{Conv: "conv-a", Cmid: "cmid-1", Body: []byte("hello")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "conv-a", Cmid: "cmid-1", Body: []byte("hello")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -214,7 +234,7 @@ func TestAuthThenSendGetsSeq(t *testing.T) {
 	if f.Seq != 100 {
 		t.Fatalf("seq = %d, want 100", f.Seq)
 	}
-	ack := decode[sendAck](t, f)
+	ack := ackOf(t, f)
 	if ack.Seq != 42 || ack.Dup || ack.Cmid != "cmid-1" {
 		t.Fatalf("ack = %+v", ack)
 	}
@@ -240,11 +260,11 @@ func TestDuplicateAckCarriesDupFlag(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 5,
-		Payload: mustPayload(t, sendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	ack := decode[sendAck](t, recv(t, p))
+	ack := ackOf(t, recv(t, p))
 	if ack.Seq != 42 || !ack.Dup {
 		t.Fatalf("ack = %+v, want seq 42 dup true", ack)
 	}
@@ -258,7 +278,7 @@ func TestSendTimeoutClosesConnection(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 7,
-		Payload: mustPayload(t, sendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -266,7 +286,7 @@ func TestSendTimeoutClosesConnection(t *testing.T) {
 	if f.Cmd != CmdError {
 		t.Fatalf("cmd = %d, want CmdError", f.Cmd)
 	}
-	if e := decode[errorFrame](t, f); e.Code != CodeTimeout {
+	if e := errorOf(t, f); e.Code != CodeTimeout {
 		t.Fatalf("code = %q, want %q", e.Code, CodeTimeout)
 	}
 	// 无法确定这条是否已分配 seq,必须收口而不是继续处理下一帧。
@@ -284,17 +304,17 @@ func TestBadPayloadDoesNotKillConnection(t *testing.T) {
 	if err := p.Send(&gwx.Frame{Cmd: CmdSend, Seq: 1, Payload: []byte("{not json")}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if e := decode[errorFrame](t, recv(t, p)); e.Code != CodeBadRequest {
+	if e := errorOf(t, recv(t, p)); e.Code != CodeBadRequest {
 		t.Fatalf("code = %q, want %q", e.Code, CodeBadRequest)
 	}
 
 	// 缺 conv
 	if err := p.Send(&gwx.Frame{
-		Cmd: CmdSend, Seq: 2, Payload: mustPayload(t, sendRequest{Cmid: "m"}),
+		Cmd: CmdSend, Seq: 2, Payload: mustEncode(t, &gatewayv1.SendRequest{Cmid: "m"}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if e := decode[errorFrame](t, recv(t, p)); e.Code != CodeBadRequest {
+	if e := errorOf(t, recv(t, p)); e.Code != CodeBadRequest {
 		t.Fatalf("code = %q, want %q", e.Code, CodeBadRequest)
 	}
 
@@ -333,8 +353,8 @@ func TestSameDeviceLoginKicksOldSession(t *testing.T) {
 	if f.Cmd != CmdKick {
 		t.Fatalf("old session got cmd %d, want CmdKick", f.Cmd)
 	}
-	if e := decode[errorFrame](t, f); e.Code != CodeKicked {
-		t.Fatalf("code = %q, want %q", e.Code, CodeKicked)
+	if k := kickOf(t, f); k.Reason == "" {
+		t.Fatal("Kick must carry a reason")
 	}
 	if err := old.WaitClosed(t, time.Second); err == nil {
 		t.Fatal("old session must be closed after being displaced")
@@ -376,11 +396,11 @@ func TestInvalidFromSequencer(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 1,
-		Payload: mustPayload(t, sendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if e := decode[errorFrame](t, recv(t, p)); e.Code != CodeBadRequest {
+	if e := errorOf(t, recv(t, p)); e.Code != CodeBadRequest {
 		t.Fatalf("code = %q, want %q", e.Code, CodeBadRequest)
 	}
 	// 被 sequencer 拒绝是单条消息的问题,不是连接的问题。
@@ -399,14 +419,40 @@ func TestReauthIsRejected(t *testing.T) {
 
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdAuth, Seq: 2,
-		Payload: mustPayload(t, authRequest{Token: "tk-2", Device: "ios"}),
+		Payload: mustEncode(t, &gatewayv1.AuthRequest{Token: "tk-2", Device: "ios"}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	// 已认证的连接不能靠重发 Auth 改身份:那等于绕过顶号与配额。
-	if e := decode[errorFrame](t, recv(t, p)); e.Code != CodeBadRequest {
+	if e := errorOf(t, recv(t, p)); e.Code != CodeBadRequest {
 		t.Fatalf("code = %q, want %q", e.Code, CodeBadRequest)
 	}
+}
+
+func TestUnsupportedProtocolVersion(t *testing.T) {
+	_, tr := start(t, testConfig(), &fakeSender{})
+	p := connect(t, tr, "10.0.0.15:1000")
+
+	if err := p.Send(&gwx.Frame{
+		Cmd: CmdAuth, Seq: 1,
+		Payload: mustEncode(t, &gatewayv1.AuthRequest{
+			Token: "tk-1", Device: "web", Proto: maxProtocolVersion + 1,
+		}),
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// 版本不兼容是客户端的问题,且必须能和其他错误区分开:客户端要提示升级,
+	// 而不是重试。连接不断,由 reaper 的 AuthTimeout 兜底收掉。
+	if e := errorOf(t, recv(t, p)); e.Code != CodeUnsupportedProto {
+		t.Fatalf("code = %v, want %v", e.Code, CodeUnsupportedProto)
+	}
+}
+
+func TestZeroProtoIsTreatedAsV1(t *testing.T) {
+	_, tr := start(t, testConfig(), &fakeSender{})
+	p := connect(t, tr, "10.0.0.16:1000")
+	// 老客户端不会填 proto,必须按 1 处理而不是判成 0 号非法版本。
+	auth(t, p, "tk-1", "web")
 }
 
 func TestStatsCounts(t *testing.T) {
@@ -417,7 +463,7 @@ func TestStatsCounts(t *testing.T) {
 	auth(t, p, "tk-1", "web")
 	if err := p.Send(&gwx.Frame{
 		Cmd: CmdSend, Seq: 1,
-		Payload: mustPayload(t, sendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
+		Payload: mustEncode(t, &gatewayv1.SendRequest{Conv: "c", Cmid: "m", Body: []byte("x")}),
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}

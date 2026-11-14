@@ -3,70 +3,65 @@
 //
 // 本包不 import Kafka / NATS,只依赖 Sender 接口;transport 与 codec 的装配在
 // server.go,进程入口在 cmd/gateway。这样 Handler 的全部行为都能用内存 fake 测。
+//
+// 协议定义在 proto/linkx/gateway/v1/gateway.proto,生成物在 gen/ 下。
+// 帧头(Cmd / Seq)由 gwx 的 LengthField Codec 编解码,payload 是 protobuf。
 package gateway
 
-import "encoding/json"
+import (
+	"google.golang.org/protobuf/proto"
 
-// 命令字。线上宽度 1 字节(见 LengthFieldConfig.CmdSize),所以上限 255;
-// 一旦发布就不能改数值,新增只能追加。
-const (
-	CmdAuth    uint16 = 1 // C→S {"token","device"}
-	CmdAuthOK  uint16 = 2 // S→C 空
-	CmdSend    uint16 = 3 // C→S {"conv","cmid","body"}
-	CmdSendAck uint16 = 4 // S→C {"cmid","seq","dup"}
-	CmdPing    uint16 = 5 // C→S 空
-	CmdPong    uint16 = 6 // S→C 空
-	CmdError   uint16 = 7 // S→C {"code","msg"}
-	CmdPush    uint16 = 8 // S→C 预留:pusher 下行
-	CmdKick    uint16 = 9 // S→C 顶号通知,随后连接被排空关闭
+	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
 )
 
-// 错误码。客户端按 code 决定是否重试:auth-failed / bad-request 重试无用,
-// timeout 应重发同一条(会命中去重拿回原 seq)。
+// 命令字别名。数值定义在 proto,这里只做宽度转换(帧头 Cmd 是 uint16)。
+// 新增命令必须先在 proto 里追加,不能在代码里直接造数字。
 const (
-	CodeUnauthed   = "unauthed"    // 未认证就发了非 Auth 命令
-	CodeAuthFailed = "auth-failed" // token 无效
-	CodeBadRequest = "bad-request" // payload 解析失败或缺字段
-	CodeTimeout    = "timeout"     // 等 seq 回复超时;重发安全
-	CodeInternal   = "internal"    // 下游故障
-	CodeKicked     = "kicked"      // 同 uid 同 device 的新连接顶掉了本连接
+	CmdAuth    = uint16(gatewayv1.Cmd_CMD_AUTH)     // C→S AuthRequest
+	CmdAuthOK  = uint16(gatewayv1.Cmd_CMD_AUTH_OK)  // S→C AuthOK
+	CmdSend    = uint16(gatewayv1.Cmd_CMD_SEND)     // C→S SendRequest
+	CmdSendAck = uint16(gatewayv1.Cmd_CMD_SEND_ACK) // S→C SendAck
+	CmdPing    = uint16(gatewayv1.Cmd_CMD_PING)     // C→S 空
+	CmdPong    = uint16(gatewayv1.Cmd_CMD_PONG)     // S→C 空
+	CmdError   = uint16(gatewayv1.Cmd_CMD_ERROR)    // S→C Error
+	CmdPush    = uint16(gatewayv1.Cmd_CMD_PUSH)     // S→C Push,留给 pusher
+	CmdKick    = uint16(gatewayv1.Cmd_CMD_KICK)     // S→C Kick,随后关闭
 )
 
-// authRequest 是 CmdAuth 的 payload。
+// 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。
+const (
+	CodeUnauthed   = gatewayv1.ErrorCode_ERROR_CODE_UNAUTHED
+	CodeAuthFailed = gatewayv1.ErrorCode_ERROR_CODE_AUTH_FAILED
+	CodeBadRequest = gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST
+	CodeTimeout    = gatewayv1.ErrorCode_ERROR_CODE_TIMEOUT
+	CodeInternal   = gatewayv1.ErrorCode_ERROR_CODE_INTERNAL
+	CodeKicked     = gatewayv1.ErrorCode_ERROR_CODE_KICKED
+	// CodeUnsupportedProto 只出现在认证阶段:客户端声明的 proto 超出服务端上限。
+	// 客户端应按它提示"请升级 App",而不是重试。
+	CodeUnsupportedProto = gatewayv1.ErrorCode_ERROR_CODE_UNSUPPORTED_PROTO
+)
+
+// maxProtocolVersion 是服务端能安全解释的协议版本上限。
 //
-// 不接收客户端自报的 uid:uid 只由 token 决定,否则任何人都能冒充。
-// device 由客户端声明,只用于同 uid 同 device 的顶号,不承担安全语义。
-type authRequest struct {
-	Token  string `json:"token"`
-	Device string `json:"device"`
-}
+// AuthRequest.proto 超过它的客户端在认证阶段就被拒:老服务端遇到新客户端的帧
+// 只能靠"未知字段被忽略"碰运气,早拒能换来确定的行为和明确的错误。
+// 0 视为 1(字段是后加的,老客户端不会填)。
+const maxProtocolVersion = 1
 
-// sendRequest 是 CmdSend 的 payload。Body 是原始字节(JSON 里走 base64),
-// 网关不解释内容。
-type sendRequest struct {
-	Conv string `json:"conv"`
-	Cmid string `json:"cmid"`
-	Body []byte `json:"body"`
-}
-
-// sendAck 回显 cmid,客户端不必依赖帧头 Seq 就能关联(Seq 是连接内的,
-// 重连后归零,不适合做业务关联键)。
-type sendAck struct {
-	Cmid string `json:"cmid"`
-	Seq  int64  `json:"seq"`
-	Dup  bool   `json:"dup"`
-}
-
-type errorFrame struct {
-	Code string `json:"code"`
-	Msg  string `json:"msg"`
-}
-
-func marshal(v any) []byte {
-	b, err := json.Marshal(v)
+// encode 序列化。生成的 message 在 proto3 下没有 required 字段,序列化不会失败;
+// 真失败也只可能是代码 bug,不是运行时状况,所以不把它做成可返回的错误。
+func encode(m proto.Message) []byte {
+	b, err := proto.Marshal(m)
 	if err != nil {
-		// 这里的类型全是本文件定义的结构体,不可能失败;真失败也只剩内部错误可回。
-		return []byte(`{"code":"internal","msg":"marshal"}`)
+		return nil
 	}
 	return b
+}
+
+// protoVersion 把客户端声明的版本归一化。
+func protoVersion(v uint32) uint32 {
+	if v == 0 {
+		return 1
+	}
+	return v
 }

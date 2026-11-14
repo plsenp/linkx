@@ -12,6 +12,8 @@ import (
 	"github.com/plsenp/gwx/transport/mux"
 	"github.com/plsenp/gwx/transport/std"
 	"github.com/plsenp/gwx/transport/wsstream"
+
+	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
 )
 
 // Config 是接入层的装配参数。Auth 与 Sender 是必填的业务依赖,
@@ -117,8 +119,8 @@ func serverOptions(h gwx.Handler, cfg Config) []gwx.Option {
 			MaxUnauthPerIP: cfg.MaxUnauthPerIP,
 		}),
 		gwx.WithDuplicateLoginNotice(func() *gwx.Frame {
-			return &gwx.Frame{Cmd: CmdKick, Payload: marshal(errorFrame{
-				Code: CodeKicked, Msg: "logged in from another connection",
+			return &gwx.Frame{Cmd: CmdKick, Payload: encode(&gatewayv1.Kick{
+				Reason: "logged in from another connection",
 			})}
 		}),
 		gwx.WithPriority(func(f *gwx.Frame) gwx.Priority {

@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+// gateway 的上行/下行协议。
+//
+// 帧的外层格式由 gwx 的 LengthField Codec 决定(4B 总长 | 1B ver | 1B cmd |
+// 4B seq | 1B extLen | ext | payload);本文件只定义 payload 与命令字。
+//
+// 约定:
+//   - 帧头 Cmd 的取值来自 Cmd enum;payload 的具体类型由 Cmd 决定,不额外带类型标记。
+//   - 帧头 Seq 是**连接内**的请求关联号(重连归零),不是消息身份。
+//     业务关联键永远是 cmid,消息身份是 (conv, seq)。
+//   - 枚举数值一经发布不可更改;新增只能追加,且客户端必须忽略未知 Cmd。
+
+package linkx.gateway.v1;
+
+option go_package = "github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1";
+
+// Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
+// 所以取值上限 255。0 保留给"未指定",不能用作真实命令。
+enum Cmd {
+  CMD_UNSPECIFIED = 0;
+  CMD_AUTH = 1;      // C→S AuthRequest
+  CMD_AUTH_OK = 2;   // S→C AuthOK
+  CMD_SEND = 3;      // C→S SendRequest
+  CMD_SEND_ACK = 4;  // S→C SendAck
+  CMD_PING = 5;      // C→S 空 payload
+  CMD_PONG = 6;      // S→C 空 payload
+  CMD_ERROR = 7;     // S→C Error
+  CMD_PUSH = 8;      // S→C Push(留给 pusher)
+  CMD_KICK = 9;      // S→C Kick,随后连接被排空关闭
+}
+
+// ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
+// 按值分支而不是匹配字符串。Error.msg 只用于人读日志。
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNAUTHED = 1;     // 未认证就发了非 Auth 命令
+  ERROR_CODE_AUTH_FAILED = 2;  // token 无效
+  ERROR_CODE_BAD_REQUEST = 3;  // payload 解析失败/缺字段/被 sequencer 拒绝
+  ERROR_CODE_TIMEOUT = 4;      // 等 seq 超时;原样重发安全
+  ERROR_CODE_INTERNAL = 5;     // 下游故障
+  ERROR_CODE_KICKED = 6;       // 同 uid 同 device 顶号
+  ERROR_CODE_UNSUPPORTED_PROTO = 7; // AuthRequest.proto 超出服务端支持范围
+}
+
+// AuthRequest 必须是连接上的第一帧。
+message AuthRequest {
+  // token 换成 uid。uid 绝不能由客户端自报。
+  string token = 1;
+  // device 只用于同 uid 同 device 的顶号判定,不承担安全语义。
+  string device = 2;
+  // proto 是客户端实现的协议版本;0 表示未声明,按 1 处理。
+  uint32 proto = 3;
+}
+
+message AuthOK {
+  int64 uid = 1;
+}
+
+message SendRequest {
+  string conv = 1;
+  // cmid 是客户端生成的幂等键,同一会话内唯一。
+  string cmid = 2;
+  bytes body = 3;
+}
+
+message SendAck {
+  // cmid 回显,客户端不必依赖帧头 Seq 关联。
+  string cmid = 1;
+  int64 seq = 2;
+  // dup 为 true 表示这条命中了去重,seq 是首次分配的值,消息不会再次入库。
+  bool dup = 3;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string msg = 2;
+}
+
+// Push 是 pusher 的下行消息,当前未实现。
+message Push {
+  string conv = 1;
+  // seq 是会话内序号,客户端按它去重与排序。
+  int64 seq = 2;
+  bytes body = 3;
+  string sender = 4;
+  // ts 是服务端的单调时间包络(毫秒),不是墙钟。
+  int64 ts = 5;
+}
+
+message Kick {
+  string reason = 1;
+}

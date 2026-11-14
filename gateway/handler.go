@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +11,9 @@ import (
 	"time"
 
 	"github.com/plsenp/gwx"
+	"google.golang.org/protobuf/proto"
+
+	gatewayv1 "github.com/plsenp/linkx/gen/linkx/gateway/v1"
 )
 
 // sidOf 把 128 位会话 ID 转成十六进制串,只用于日志关联。
@@ -135,9 +137,17 @@ func (h *Handler) handleUnauthed(c gwx.Conn, f *gwx.Frame) error {
 		h.replyError(c, f.Seq, CodeUnauthed, "authenticate first")
 		return nil
 	}
-	var req authRequest
-	if err := json.Unmarshal(f.Payload, &req); err != nil {
+	var req gatewayv1.AuthRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
 		h.replyError(c, f.Seq, CodeBadRequest, "malformed auth payload")
+		return nil
+	}
+	// 版本先验:不兼容的客户端无论 token 对不对都不能用,没必要白做一次认证。
+	if v := protoVersion(req.Proto); v > maxProtocolVersion {
+		h.log.Warn("unsupported protocol version",
+			"client_proto", v, "max", maxProtocolVersion, "sid", sidOf(c))
+		h.replyError(c, f.Seq, CodeUnsupportedProto,
+			fmt.Sprintf("protocol version %d not supported (max %d)", v, maxProtocolVersion))
 		return nil
 	}
 	uid, err := h.auth.Authenticate(h.ctx, req.Token)
@@ -161,8 +171,8 @@ func (h *Handler) handleUnauthed(c gwx.Conn, f *gwx.Frame) error {
 }
 
 func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
-	var req sendRequest
-	if err := json.Unmarshal(f.Payload, &req); err != nil {
+	var req gatewayv1.SendRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
 		h.replyError(c, f.Seq, CodeBadRequest, "malformed send payload")
 		return nil
 	}
@@ -197,14 +207,14 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 		return nil
 	}
 	h.sent.Add(1)
-	h.reply(c, f.Seq, CmdSendAck, sendAck{Cmid: req.Cmid, Seq: res.Seq, Dup: res.Dup})
+	h.reply(c, f.Seq, CmdSendAck, &gatewayv1.SendAck{Cmid: req.Cmid, Seq: res.Seq, Dup: res.Dup})
 	return nil
 }
 
-func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, v any) {
+func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, m proto.Message) {
 	var payload []byte
-	if v != nil {
-		payload = marshal(v)
+	if m != nil {
+		payload = encode(m)
 	}
 	if err := c.Send(&gwx.Frame{Cmd: cmd, Seq: seq, Payload: payload}); err != nil {
 		// 下行是尽力而为:上行已经处理完,帧丢了由客户端超时重发兜底。
@@ -212,6 +222,6 @@ func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, v any) {
 	}
 }
 
-func (h *Handler) replyError(c gwx.Conn, seq uint32, code, msg string) {
-	h.reply(c, seq, CmdError, errorFrame{Code: code, Msg: msg})
+func (h *Handler) replyError(c gwx.Conn, seq uint32, code gatewayv1.ErrorCode, msg string) {
+	h.reply(c, seq, CmdError, &gatewayv1.Error{Code: code, Msg: msg})
 }

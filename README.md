@@ -22,6 +22,8 @@ gateway ──── raw topic (key = conv_id, 64 分区) ────> sequence
 | `gateway/` | 长连接接入:认证、上行投递、ack、心跳 | 可用,无下行推送 |
 | `ingress/` | 写 raw topic + 等 sequencer 的 seq 回复 | 可用,缺端到端测试 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用,`cmd/` 待补 |
+| `proto/` | 协议定义的唯一来源(protobuf) | 可用 |
+| `gen/` | proto 生成物,入库 | 可用 |
 | `migrations/` | sequencer 的 PG 表结构与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程入口 | 可用 |
 | `cmd/sequencer/` | 定序进程入口 | **未实现** |
@@ -53,8 +55,13 @@ go run . -config gateway.json
 
 ## 协议
 
-客户端走 WebSocket 或裸 TCP,帧格式由 LengthField codec 定义,payload 是 JSON。
-命令与错误码见 [`gateway/README.md`](gateway/README.md)。
+客户端走 WebSocket 或裸 TCP。外层帧由 gwx 的 LengthField codec 定义
+(4B 总长 + 1B ver + 1B cmd + 4B seq + 1B extLen + ext + payload),
+payload 是 protobuf,message 类型由帧头 Cmd 决定。
+
+协议定义在 [`proto/linkx/gateway/v1/gateway.proto`](proto/linkx/gateway/v1/gateway.proto),
+生成物在 `gen/` 并入库;改完跑 `make proto`。命令、错误码、协议版本见
+[`gateway/README.md`](gateway/README.md)。
 
 ## 测试
 

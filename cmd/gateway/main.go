@@ -116,17 +116,17 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 }
 
 type config struct {
-	Listen       string           `json:"listen"`
-	KafkaBrokers []string         `json:"kafka_brokers"`
-	RawTopic     string           `json:"raw_topic"`
-	NATSURL      string           `json:"nats_url"`
-	Tokens       map[string]int64 `json:"tokens"`
-	SendTimeout  duration         `json:"send_timeout"`
-	AuthTimeout  duration         `json:"auth_timeout"`
-	MaxUnauth    int              `json:"max_unauth"`
-	MaxUnauthPerIP int            `json:"max_unauth_per_ip"`
-	LogLevel       string         `json:"log_level"`
-	ShutdownTimeout duration      `json:"shutdown_timeout"`
+	Listen          string           `json:"listen"`
+	KafkaBrokers    []string         `json:"kafka_brokers"`
+	RawTopic        string           `json:"raw_topic"`
+	NATSURL         string           `json:"nats_url"`
+	Tokens          map[string]int64 `json:"tokens"`
+	SendTimeout     duration         `json:"send_timeout"`
+	AuthTimeout     duration         `json:"auth_timeout"`
+	MaxUnauth       int              `json:"max_unauth"`
+	MaxUnauthPerIP  int              `json:"max_unauth_per_ip"`
+	LogLevel        string           `json:"log_level"`
+	ShutdownTimeout duration         `json:"shutdown_timeout"`
 }
 
 func loadConfig(path string) (config, error) {

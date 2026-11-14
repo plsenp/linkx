@@ -92,7 +92,7 @@ func (f *fakeStore) Snapshot(_ context.Context, s Snapshot) error {
 	return nil
 }
 
-func (f *fakeStore) ckpt() int64 { f.mu.Lock(); defer f.mu.Unlock(); return f.ckptOff }
+func (f *fakeStore) ckpt() int64    { f.mu.Lock(); defer f.mu.Unlock(); return f.ckptOff }
 func (f *fakeStore) snapCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.snaps }
 func (f *fakeStore) convLast(id string) int64 {
 	f.mu.Lock()

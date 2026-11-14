@@ -106,8 +106,8 @@ func TestStoreSnapshotFenceAndPrune(t *testing.T) {
 	seg[0] = 0xAA
 	err = st.Snapshot(ctx, seq.Snapshot{
 		Partition: 0, Epoch: 1, RawOffset: 5, RawTs: 1000,
-		Convs:     []seq.ConvSeq{{ID: "a", Last: 3}, {ID: "b", Last: 1}},
-		DedupSeg:  seg, DedupMaxTs: 1000, PruneBefore: 0,
+		Convs:    []seq.ConvSeq{{ID: "a", Last: 3}, {ID: "b", Last: 1}},
+		DedupSeg: seg, DedupMaxTs: 1000, PruneBefore: 0,
 	})
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)

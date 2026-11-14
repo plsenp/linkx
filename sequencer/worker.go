@@ -69,8 +69,8 @@ type Stats struct {
 	Invalid          int64
 	Snapshots        int64
 	SnapshotFailures int64
-	DedupEntries     int   // 去重表当前条目数,正常应在窗口内的消息量级
-	Inflight         int   // 已 emit 但未被 kafka-seq 确认的记录数
+	DedupEntries     int // 去重表当前条目数,正常应在窗口内的消息量级
+	Inflight         int // 已 emit 但未被 kafka-seq 确认的记录数
 }
 
 type conv struct {

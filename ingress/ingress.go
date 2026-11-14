@@ -40,12 +40,12 @@ type Config struct {
 }
 
 type Ingress struct {
-	prod   *kgo.Client
-	nc     *nats.Conn
-	sub    *nats.Subscription
-	prefix string
+	prod    *kgo.Client
+	nc      *nats.Conn
+	sub     *nats.Subscription
+	prefix  string
 	timeout time.Duration
-	log    *slog.Logger
+	log     *slog.Logger
 
 	mu      sync.Mutex
 	waiters map[string]chan gateway.Result

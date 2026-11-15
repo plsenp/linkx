@@ -227,6 +227,92 @@ func (s *Service) MuteMember(ctx context.Context, req *convv1.MuteMemberRequest)
 	return &convv1.MuteMemberResponse{}, nil
 }
 
+// SetRole 设置或撤销管理员。
+//
+// 只有群主能调:管理员之间是同级,不能互相授予或撤销 —— 否则一个管理员
+// 可以把另一个降级,群里的权力结构会变成先下手为强。
+func (s *Service) SetRole(ctx context.Context, req *convv1.SetRoleRequest) (*convv1.SetRoleResponse, error) {
+	convID, actor, uid := req.GetConvId(), req.GetActorUid(), req.GetUid()
+	if convID == "" || actor <= 0 || uid <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "conv_id, actor_uid and uid are required")
+	}
+
+	role, ok := roleFromProto(req.GetRole())
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "role is required")
+	}
+	if role == RoleOwner {
+		// 设群主要同时降一个人,是原子的两步,只能走 TransferOwner。
+		return nil, status.Error(codes.InvalidArgument,
+			"cannot set OWNER here: use TransferOwner, which demotes the current owner atomically")
+	}
+
+	av, err := s.st.LoadMemberView(ctx, convID, actor)
+	if err != nil {
+		return nil, mapStoreErr("load actor", err)
+	}
+	if av.ConvState != ConvNormal {
+		return nil, status.Error(codes.FailedPrecondition, "conversation is dissolved")
+	}
+	if !av.Active() || av.Role != RoleOwner {
+		return nil, status.Error(codes.PermissionDenied, "only the owner can change roles")
+	}
+
+	tv, err := s.st.LoadMemberView(ctx, convID, uid)
+	if err != nil {
+		return nil, mapStoreErr("load target", err)
+	}
+	if !tv.Active() {
+		return nil, status.Error(codes.FailedPrecondition, "target is not a member of this conversation")
+	}
+	if tv.Role == RoleOwner {
+		return nil, status.Error(codes.FailedPrecondition,
+			"cannot change the owner's role: use TransferOwner")
+	}
+
+	// 角色没变时 Store 返回 false,不写事件。对调用方仍然是成功。
+	if _, err := s.st.SetRole(ctx, convID, actor, uid, role); err != nil {
+		return nil, mapStoreErr("set role", err)
+	}
+	return &convv1.SetRoleResponse{}, nil
+}
+
+// TransferOwner 把群主转给另一个成员。原群主降为普通成员。
+func (s *Service) TransferOwner(ctx context.Context, req *convv1.TransferOwnerRequest) (*convv1.TransferOwnerResponse, error) {
+	convID, actor, uid := req.GetConvId(), req.GetActorUid(), req.GetUid()
+	if convID == "" || actor <= 0 || uid <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "conv_id, actor_uid and uid are required")
+	}
+	if actor == uid {
+		return nil, status.Error(codes.InvalidArgument, "cannot transfer ownership to yourself")
+	}
+
+	av, err := s.st.LoadMemberView(ctx, convID, actor)
+	if err != nil {
+		return nil, mapStoreErr("load actor", err)
+	}
+	if av.ConvState != ConvNormal {
+		return nil, status.Error(codes.FailedPrecondition, "conversation is dissolved")
+	}
+	// 只有群主能转让。管理员不能:那等于让他自己决定谁来当群主。
+	if !av.Active() || av.Role != RoleOwner {
+		return nil, status.Error(codes.PermissionDenied, "only the owner can transfer ownership")
+	}
+
+	tv, err := s.st.LoadMemberView(ctx, convID, uid)
+	if err != nil {
+		return nil, mapStoreErr("load target", err)
+	}
+	if !tv.Active() {
+		return nil, status.Error(codes.FailedPrecondition, "target is not a member of this conversation")
+	}
+
+	if err := s.st.TransferOwner(ctx, convID, actor, uid); err != nil {
+		return nil, mapStoreErr("transfer owner", err)
+	}
+	return &convv1.TransferOwnerResponse{}, nil
+}
+
 func (s *Service) BanUser(ctx context.Context, req *convv1.BanUserRequest) (*convv1.BanUserResponse, error) {
 	if req.GetUid() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "uid must be positive")
@@ -269,6 +355,8 @@ func mapStoreErr(op string, err error) error {
 		return status.Error(codes.AlreadyExists, "conversation already exists")
 	case errors.Is(err, ErrNotActive):
 		return status.Error(codes.FailedPrecondition, "user is not an active member")
+	case errors.Is(err, ErrNotOwner):
+		return status.Error(codes.PermissionDenied, "actor is not the owner")
 	default:
 		return status.Errorf(codes.Unavailable, "%s: %v", op, err)
 	}

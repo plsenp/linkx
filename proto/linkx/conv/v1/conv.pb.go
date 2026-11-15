@@ -36,13 +36,15 @@ const (
 type ConvEventType int32
 
 const (
-	ConvEventType_CONV_EVENT_TYPE_UNSPECIFIED    ConvEventType = 0
-	ConvEventType_CONV_EVENT_TYPE_DISSOLVED      ConvEventType = 1 // 群解散
-	ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED  ConvEventType = 2 // 有人入群
-	ConvEventType_CONV_EVENT_TYPE_MEMBER_LEFT    ConvEventType = 3 // 有人主动退群
-	ConvEventType_CONV_EVENT_TYPE_MEMBER_KICKED  ConvEventType = 4 // 有人被移出
-	ConvEventType_CONV_EVENT_TYPE_MEMBER_MUTED   ConvEventType = 5 // 有人被禁言
-	ConvEventType_CONV_EVENT_TYPE_MEMBER_UNMUTED ConvEventType = 6 // 有人被解除禁言
+	ConvEventType_CONV_EVENT_TYPE_UNSPECIFIED         ConvEventType = 0
+	ConvEventType_CONV_EVENT_TYPE_DISSOLVED           ConvEventType = 1 // 群解散
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED       ConvEventType = 2 // 有人入群
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_LEFT         ConvEventType = 3 // 有人主动退群
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_KICKED       ConvEventType = 4 // 有人被移出
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_MUTED        ConvEventType = 5 // 有人被禁言
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_UNMUTED      ConvEventType = 6 // 有人被解除禁言
+	ConvEventType_CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED ConvEventType = 7 // 管理员被设置或撤销
+	ConvEventType_CONV_EVENT_TYPE_OWNER_TRANSFERRED   ConvEventType = 8 // 群主转让
 )
 
 // Enum value maps for ConvEventType.
@@ -55,15 +57,19 @@ var (
 		4: "CONV_EVENT_TYPE_MEMBER_KICKED",
 		5: "CONV_EVENT_TYPE_MEMBER_MUTED",
 		6: "CONV_EVENT_TYPE_MEMBER_UNMUTED",
+		7: "CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED",
+		8: "CONV_EVENT_TYPE_OWNER_TRANSFERRED",
 	}
 	ConvEventType_value = map[string]int32{
-		"CONV_EVENT_TYPE_UNSPECIFIED":    0,
-		"CONV_EVENT_TYPE_DISSOLVED":      1,
-		"CONV_EVENT_TYPE_MEMBER_JOINED":  2,
-		"CONV_EVENT_TYPE_MEMBER_LEFT":    3,
-		"CONV_EVENT_TYPE_MEMBER_KICKED":  4,
-		"CONV_EVENT_TYPE_MEMBER_MUTED":   5,
-		"CONV_EVENT_TYPE_MEMBER_UNMUTED": 6,
+		"CONV_EVENT_TYPE_UNSPECIFIED":         0,
+		"CONV_EVENT_TYPE_DISSOLVED":           1,
+		"CONV_EVENT_TYPE_MEMBER_JOINED":       2,
+		"CONV_EVENT_TYPE_MEMBER_LEFT":         3,
+		"CONV_EVENT_TYPE_MEMBER_KICKED":       4,
+		"CONV_EVENT_TYPE_MEMBER_MUTED":        5,
+		"CONV_EVENT_TYPE_MEMBER_UNMUTED":      6,
+		"CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED": 7,
+		"CONV_EVENT_TYPE_OWNER_TRANSFERRED":   8,
 	}
 )
 
@@ -94,6 +100,65 @@ func (ConvEventType) EnumDescriptor() ([]byte, []int) {
 	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{0}
 }
 
+// ConvRole 是成员在会话里的角色。
+//
+// 与数据库的映射不是一一对应(库里 0=成员 1=管理员 2=群主,这里从 1 起),
+// 因为 proto3 的零值必须是 UNSPECIFIED。转换只在 conv 包的边界做一次。
+//
+// OWNER 不能通过 SetRole 设置 —— 转让群主要同时降一个人、升一个人,
+// 必须是原子的,所以单独一个 TransferOwner。
+type ConvRole int32
+
+const (
+	ConvRole_CONV_ROLE_UNSPECIFIED ConvRole = 0
+	ConvRole_CONV_ROLE_MEMBER      ConvRole = 1
+	ConvRole_CONV_ROLE_ADMIN       ConvRole = 2
+	ConvRole_CONV_ROLE_OWNER       ConvRole = 3
+)
+
+// Enum value maps for ConvRole.
+var (
+	ConvRole_name = map[int32]string{
+		0: "CONV_ROLE_UNSPECIFIED",
+		1: "CONV_ROLE_MEMBER",
+		2: "CONV_ROLE_ADMIN",
+		3: "CONV_ROLE_OWNER",
+	}
+	ConvRole_value = map[string]int32{
+		"CONV_ROLE_UNSPECIFIED": 0,
+		"CONV_ROLE_MEMBER":      1,
+		"CONV_ROLE_ADMIN":       2,
+		"CONV_ROLE_OWNER":       3,
+	}
+)
+
+func (x ConvRole) Enum() *ConvRole {
+	p := new(ConvRole)
+	*p = x
+	return p
+}
+
+func (x ConvRole) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ConvRole) Descriptor() protoreflect.EnumDescriptor {
+	return file_linkx_conv_v1_conv_proto_enumTypes[1].Descriptor()
+}
+
+func (ConvRole) Type() protoreflect.EnumType {
+	return &file_linkx_conv_v1_conv_proto_enumTypes[1]
+}
+
+func (x ConvRole) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ConvRole.Descriptor instead.
+func (ConvRole) EnumDescriptor() ([]byte, []int) {
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{1}
+}
+
 // ConvEvent 是状态变更在消息流里的投影。
 //
 // 它被序列化后作为 raw 的 body 投递,sequencer 照常分配 seq,store 落库。
@@ -114,7 +179,10 @@ type ConvEvent struct {
 	// until_ms 只在禁言时有意义,是解禁的毫秒时间戳。
 	UntilMs int64 `protobuf:"varint,6,opt,name=until_ms,json=untilMs,proto3" json:"until_ms,omitempty"`
 	// reason 是给用户看的短文案,不参与判定。
-	Reason        string `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason string `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	// role 只在 MEMBER_ROLE_CHANGED / OWNER_TRANSFERRED 时有意义:
+	// 前者是 target 的新角色,后者是 actor(原群主)降级后的角色。
+	Role          ConvRole `protobuf:"varint,8,opt,name=role,proto3,enum=linkx.conv.v1.ConvRole" json:"role,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -196,6 +264,13 @@ func (x *ConvEvent) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *ConvEvent) GetRole() ConvRole {
+	if x != nil {
+		return x.Role
+	}
+	return ConvRole_CONV_ROLE_UNSPECIFIED
 }
 
 type CreateConvRequest struct {
@@ -681,6 +756,209 @@ func (*MuteMemberResponse) Descriptor() ([]byte, []int) {
 	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{10}
 }
 
+type SetRoleRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ConvId   string                 `protobuf:"bytes,1,opt,name=conv_id,json=convId,proto3" json:"conv_id,omitempty"`
+	ActorUid int64                  `protobuf:"varint,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
+	Uid      int64                  `protobuf:"varint,3,opt,name=uid,proto3" json:"uid,omitempty"`
+	// 只能是 MEMBER 或 ADMIN。要设群主用 TransferOwner。
+	Role          ConvRole `protobuf:"varint,4,opt,name=role,proto3,enum=linkx.conv.v1.ConvRole" json:"role,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetRoleRequest) Reset() {
+	*x = SetRoleRequest{}
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetRoleRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetRoleRequest) ProtoMessage() {}
+
+func (x *SetRoleRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetRoleRequest.ProtoReflect.Descriptor instead.
+func (*SetRoleRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *SetRoleRequest) GetConvId() string {
+	if x != nil {
+		return x.ConvId
+	}
+	return ""
+}
+
+func (x *SetRoleRequest) GetActorUid() int64 {
+	if x != nil {
+		return x.ActorUid
+	}
+	return 0
+}
+
+func (x *SetRoleRequest) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+func (x *SetRoleRequest) GetRole() ConvRole {
+	if x != nil {
+		return x.Role
+	}
+	return ConvRole_CONV_ROLE_UNSPECIFIED
+}
+
+type SetRoleResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetRoleResponse) Reset() {
+	*x = SetRoleResponse{}
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetRoleResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetRoleResponse) ProtoMessage() {}
+
+func (x *SetRoleResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetRoleResponse.ProtoReflect.Descriptor instead.
+func (*SetRoleResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{12}
+}
+
+type TransferOwnerRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	ConvId string                 `protobuf:"bytes,1,opt,name=conv_id,json=convId,proto3" json:"conv_id,omitempty"`
+	// actor_uid 必须是当前群主。
+	ActorUid int64 `protobuf:"varint,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
+	// uid 是新群主,必须是在群成员且不是 actor 自己。
+	Uid           int64 `protobuf:"varint,3,opt,name=uid,proto3" json:"uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TransferOwnerRequest) Reset() {
+	*x = TransferOwnerRequest{}
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransferOwnerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransferOwnerRequest) ProtoMessage() {}
+
+func (x *TransferOwnerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransferOwnerRequest.ProtoReflect.Descriptor instead.
+func (*TransferOwnerRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *TransferOwnerRequest) GetConvId() string {
+	if x != nil {
+		return x.ConvId
+	}
+	return ""
+}
+
+func (x *TransferOwnerRequest) GetActorUid() int64 {
+	if x != nil {
+		return x.ActorUid
+	}
+	return 0
+}
+
+func (x *TransferOwnerRequest) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+type TransferOwnerResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TransferOwnerResponse) Reset() {
+	*x = TransferOwnerResponse{}
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransferOwnerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransferOwnerResponse) ProtoMessage() {}
+
+func (x *TransferOwnerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransferOwnerResponse.ProtoReflect.Descriptor instead.
+func (*TransferOwnerResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{14}
+}
+
 type BanUserRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Uid   int64                  `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
@@ -693,7 +971,7 @@ type BanUserRequest struct {
 
 func (x *BanUserRequest) Reset() {
 	*x = BanUserRequest{}
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[11]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -705,7 +983,7 @@ func (x *BanUserRequest) String() string {
 func (*BanUserRequest) ProtoMessage() {}
 
 func (x *BanUserRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[11]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -718,7 +996,7 @@ func (x *BanUserRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BanUserRequest.ProtoReflect.Descriptor instead.
 func (*BanUserRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{11}
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *BanUserRequest) GetUid() int64 {
@@ -750,7 +1028,7 @@ type BanUserResponse struct {
 
 func (x *BanUserResponse) Reset() {
 	*x = BanUserResponse{}
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[12]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -762,7 +1040,7 @@ func (x *BanUserResponse) String() string {
 func (*BanUserResponse) ProtoMessage() {}
 
 func (x *BanUserResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[12]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -775,7 +1053,7 @@ func (x *BanUserResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BanUserResponse.ProtoReflect.Descriptor instead.
 func (*BanUserResponse) Descriptor() ([]byte, []int) {
-	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{12}
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{16}
 }
 
 type UnbanUserRequest struct {
@@ -787,7 +1065,7 @@ type UnbanUserRequest struct {
 
 func (x *UnbanUserRequest) Reset() {
 	*x = UnbanUserRequest{}
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[13]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -799,7 +1077,7 @@ func (x *UnbanUserRequest) String() string {
 func (*UnbanUserRequest) ProtoMessage() {}
 
 func (x *UnbanUserRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[13]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -812,7 +1090,7 @@ func (x *UnbanUserRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbanUserRequest.ProtoReflect.Descriptor instead.
 func (*UnbanUserRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{13}
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *UnbanUserRequest) GetUid() int64 {
@@ -830,7 +1108,7 @@ type UnbanUserResponse struct {
 
 func (x *UnbanUserResponse) Reset() {
 	*x = UnbanUserResponse{}
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[14]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -842,7 +1120,7 @@ func (x *UnbanUserResponse) String() string {
 func (*UnbanUserResponse) ProtoMessage() {}
 
 func (x *UnbanUserResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_conv_v1_conv_proto_msgTypes[14]
+	mi := &file_linkx_conv_v1_conv_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -855,14 +1133,14 @@ func (x *UnbanUserResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbanUserResponse.ProtoReflect.Descriptor instead.
 func (*UnbanUserResponse) Descriptor() ([]byte, []int) {
-	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{14}
+	return file_linkx_conv_v1_conv_proto_rawDescGZIP(), []int{18}
 }
 
 var File_linkx_conv_v1_conv_proto protoreflect.FileDescriptor
 
 const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"\n" +
-	"\x18linkx/conv/v1/conv.proto\x12\rlinkx.conv.v1\"\xda\x01\n" +
+	"\x18linkx/conv/v1/conv.proto\x12\rlinkx.conv.v1\"\x87\x02\n" +
 	"\tConvEvent\x120\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1c.linkx.conv.v1.ConvEventTypeR\x04type\x12\x17\n" +
 	"\aconv_id\x18\x02 \x01(\tR\x06convId\x12\x1b\n" +
@@ -871,7 +1149,8 @@ const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"target_uid\x18\x04 \x01(\x03R\ttargetUid\x12\x13\n" +
 	"\x05at_ms\x18\x05 \x01(\x03R\x04atMs\x12\x19\n" +
 	"\buntil_ms\x18\x06 \x01(\x03R\auntilMs\x12\x16\n" +
-	"\x06reason\x18\a \x01(\tR\x06reason\"I\n" +
+	"\x06reason\x18\a \x01(\tR\x06reason\x12+\n" +
+	"\x04role\x18\b \x01(\x0e2\x17.linkx.conv.v1.ConvRoleR\x04role\"I\n" +
 	"\x11CreateConvRequest\x12\x17\n" +
 	"\aconv_id\x18\x01 \x01(\tR\x06convId\x12\x1b\n" +
 	"\towner_uid\x18\x02 \x01(\x03R\bownerUid\"\x14\n" +
@@ -896,7 +1175,18 @@ const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"\x03uid\x18\x03 \x01(\x03R\x03uid\x12\x19\n" +
 	"\buntil_ms\x18\x04 \x01(\x03R\auntilMs\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\"\x14\n" +
-	"\x12MuteMemberResponse\"U\n" +
+	"\x12MuteMemberResponse\"\x85\x01\n" +
+	"\x0eSetRoleRequest\x12\x17\n" +
+	"\aconv_id\x18\x01 \x01(\tR\x06convId\x12\x1b\n" +
+	"\tactor_uid\x18\x02 \x01(\x03R\bactorUid\x12\x10\n" +
+	"\x03uid\x18\x03 \x01(\x03R\x03uid\x12+\n" +
+	"\x04role\x18\x04 \x01(\x0e2\x17.linkx.conv.v1.ConvRoleR\x04role\"\x11\n" +
+	"\x0fSetRoleResponse\"^\n" +
+	"\x14TransferOwnerRequest\x12\x17\n" +
+	"\aconv_id\x18\x01 \x01(\tR\x06convId\x12\x1b\n" +
+	"\tactor_uid\x18\x02 \x01(\x03R\bactorUid\x12\x10\n" +
+	"\x03uid\x18\x03 \x01(\x03R\x03uid\"\x17\n" +
+	"\x15TransferOwnerResponse\"U\n" +
 	"\x0eBanUserRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x19\n" +
 	"\buntil_ms\x18\x02 \x01(\x03R\auntilMs\x12\x16\n" +
@@ -904,7 +1194,7 @@ const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"\x0fBanUserResponse\"$\n" +
 	"\x10UnbanUserRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\"\x13\n" +
-	"\x11UnbanUserResponse*\xfc\x01\n" +
+	"\x11UnbanUserResponse*\xcc\x02\n" +
 	"\rConvEventType\x12\x1f\n" +
 	"\x1bCONV_EVENT_TYPE_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19CONV_EVENT_TYPE_DISSOLVED\x10\x01\x12!\n" +
@@ -912,7 +1202,14 @@ const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"\x1bCONV_EVENT_TYPE_MEMBER_LEFT\x10\x03\x12!\n" +
 	"\x1dCONV_EVENT_TYPE_MEMBER_KICKED\x10\x04\x12 \n" +
 	"\x1cCONV_EVENT_TYPE_MEMBER_MUTED\x10\x05\x12\"\n" +
-	"\x1eCONV_EVENT_TYPE_MEMBER_UNMUTED\x10\x062\xcf\x04\n" +
+	"\x1eCONV_EVENT_TYPE_MEMBER_UNMUTED\x10\x06\x12'\n" +
+	"#CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED\x10\a\x12%\n" +
+	"!CONV_EVENT_TYPE_OWNER_TRANSFERRED\x10\b*e\n" +
+	"\bConvRole\x12\x19\n" +
+	"\x15CONV_ROLE_UNSPECIFIED\x10\x00\x12\x14\n" +
+	"\x10CONV_ROLE_MEMBER\x10\x01\x12\x13\n" +
+	"\x0fCONV_ROLE_ADMIN\x10\x02\x12\x13\n" +
+	"\x0fCONV_ROLE_OWNER\x10\x032\xf5\x05\n" +
 	"\vConvService\x12Q\n" +
 	"\n" +
 	"CreateConv\x12 .linkx.conv.v1.CreateConvRequest\x1a!.linkx.conv.v1.CreateConvResponse\x12W\n" +
@@ -921,6 +1218,8 @@ const file_linkx_conv_v1_conv_proto_rawDesc = "" +
 	"\fRemoveMember\x12\".linkx.conv.v1.RemoveMemberRequest\x1a#.linkx.conv.v1.RemoveMemberResponse\x12Q\n" +
 	"\n" +
 	"MuteMember\x12 .linkx.conv.v1.MuteMemberRequest\x1a!.linkx.conv.v1.MuteMemberResponse\x12H\n" +
+	"\aSetRole\x12\x1d.linkx.conv.v1.SetRoleRequest\x1a\x1e.linkx.conv.v1.SetRoleResponse\x12Z\n" +
+	"\rTransferOwner\x12#.linkx.conv.v1.TransferOwnerRequest\x1a$.linkx.conv.v1.TransferOwnerResponse\x12H\n" +
 	"\aBanUser\x12\x1d.linkx.conv.v1.BanUserRequest\x1a\x1e.linkx.conv.v1.BanUserResponse\x12N\n" +
 	"\tUnbanUser\x12\x1f.linkx.conv.v1.UnbanUserRequest\x1a .linkx.conv.v1.UnbanUserResponseB4Z2github.com/plsenp/linkx/proto/linkx/conv/v1;convv1b\x06proto3"
 
@@ -936,47 +1235,58 @@ func file_linkx_conv_v1_conv_proto_rawDescGZIP() []byte {
 	return file_linkx_conv_v1_conv_proto_rawDescData
 }
 
-var file_linkx_conv_v1_conv_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_linkx_conv_v1_conv_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_linkx_conv_v1_conv_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_linkx_conv_v1_conv_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_linkx_conv_v1_conv_proto_goTypes = []any{
-	(ConvEventType)(0),           // 0: linkx.conv.v1.ConvEventType
-	(*ConvEvent)(nil),            // 1: linkx.conv.v1.ConvEvent
-	(*CreateConvRequest)(nil),    // 2: linkx.conv.v1.CreateConvRequest
-	(*CreateConvResponse)(nil),   // 3: linkx.conv.v1.CreateConvResponse
-	(*DissolveConvRequest)(nil),  // 4: linkx.conv.v1.DissolveConvRequest
-	(*DissolveConvResponse)(nil), // 5: linkx.conv.v1.DissolveConvResponse
-	(*AddMemberRequest)(nil),     // 6: linkx.conv.v1.AddMemberRequest
-	(*AddMemberResponse)(nil),    // 7: linkx.conv.v1.AddMemberResponse
-	(*RemoveMemberRequest)(nil),  // 8: linkx.conv.v1.RemoveMemberRequest
-	(*RemoveMemberResponse)(nil), // 9: linkx.conv.v1.RemoveMemberResponse
-	(*MuteMemberRequest)(nil),    // 10: linkx.conv.v1.MuteMemberRequest
-	(*MuteMemberResponse)(nil),   // 11: linkx.conv.v1.MuteMemberResponse
-	(*BanUserRequest)(nil),       // 12: linkx.conv.v1.BanUserRequest
-	(*BanUserResponse)(nil),      // 13: linkx.conv.v1.BanUserResponse
-	(*UnbanUserRequest)(nil),     // 14: linkx.conv.v1.UnbanUserRequest
-	(*UnbanUserResponse)(nil),    // 15: linkx.conv.v1.UnbanUserResponse
+	(ConvEventType)(0),            // 0: linkx.conv.v1.ConvEventType
+	(ConvRole)(0),                 // 1: linkx.conv.v1.ConvRole
+	(*ConvEvent)(nil),             // 2: linkx.conv.v1.ConvEvent
+	(*CreateConvRequest)(nil),     // 3: linkx.conv.v1.CreateConvRequest
+	(*CreateConvResponse)(nil),    // 4: linkx.conv.v1.CreateConvResponse
+	(*DissolveConvRequest)(nil),   // 5: linkx.conv.v1.DissolveConvRequest
+	(*DissolveConvResponse)(nil),  // 6: linkx.conv.v1.DissolveConvResponse
+	(*AddMemberRequest)(nil),      // 7: linkx.conv.v1.AddMemberRequest
+	(*AddMemberResponse)(nil),     // 8: linkx.conv.v1.AddMemberResponse
+	(*RemoveMemberRequest)(nil),   // 9: linkx.conv.v1.RemoveMemberRequest
+	(*RemoveMemberResponse)(nil),  // 10: linkx.conv.v1.RemoveMemberResponse
+	(*MuteMemberRequest)(nil),     // 11: linkx.conv.v1.MuteMemberRequest
+	(*MuteMemberResponse)(nil),    // 12: linkx.conv.v1.MuteMemberResponse
+	(*SetRoleRequest)(nil),        // 13: linkx.conv.v1.SetRoleRequest
+	(*SetRoleResponse)(nil),       // 14: linkx.conv.v1.SetRoleResponse
+	(*TransferOwnerRequest)(nil),  // 15: linkx.conv.v1.TransferOwnerRequest
+	(*TransferOwnerResponse)(nil), // 16: linkx.conv.v1.TransferOwnerResponse
+	(*BanUserRequest)(nil),        // 17: linkx.conv.v1.BanUserRequest
+	(*BanUserResponse)(nil),       // 18: linkx.conv.v1.BanUserResponse
+	(*UnbanUserRequest)(nil),      // 19: linkx.conv.v1.UnbanUserRequest
+	(*UnbanUserResponse)(nil),     // 20: linkx.conv.v1.UnbanUserResponse
 }
 var file_linkx_conv_v1_conv_proto_depIdxs = []int32{
 	0,  // 0: linkx.conv.v1.ConvEvent.type:type_name -> linkx.conv.v1.ConvEventType
-	2,  // 1: linkx.conv.v1.ConvService.CreateConv:input_type -> linkx.conv.v1.CreateConvRequest
-	4,  // 2: linkx.conv.v1.ConvService.DissolveConv:input_type -> linkx.conv.v1.DissolveConvRequest
-	6,  // 3: linkx.conv.v1.ConvService.AddMember:input_type -> linkx.conv.v1.AddMemberRequest
-	8,  // 4: linkx.conv.v1.ConvService.RemoveMember:input_type -> linkx.conv.v1.RemoveMemberRequest
-	10, // 5: linkx.conv.v1.ConvService.MuteMember:input_type -> linkx.conv.v1.MuteMemberRequest
-	12, // 6: linkx.conv.v1.ConvService.BanUser:input_type -> linkx.conv.v1.BanUserRequest
-	14, // 7: linkx.conv.v1.ConvService.UnbanUser:input_type -> linkx.conv.v1.UnbanUserRequest
-	3,  // 8: linkx.conv.v1.ConvService.CreateConv:output_type -> linkx.conv.v1.CreateConvResponse
-	5,  // 9: linkx.conv.v1.ConvService.DissolveConv:output_type -> linkx.conv.v1.DissolveConvResponse
-	7,  // 10: linkx.conv.v1.ConvService.AddMember:output_type -> linkx.conv.v1.AddMemberResponse
-	9,  // 11: linkx.conv.v1.ConvService.RemoveMember:output_type -> linkx.conv.v1.RemoveMemberResponse
-	11, // 12: linkx.conv.v1.ConvService.MuteMember:output_type -> linkx.conv.v1.MuteMemberResponse
-	13, // 13: linkx.conv.v1.ConvService.BanUser:output_type -> linkx.conv.v1.BanUserResponse
-	15, // 14: linkx.conv.v1.ConvService.UnbanUser:output_type -> linkx.conv.v1.UnbanUserResponse
-	8,  // [8:15] is the sub-list for method output_type
-	1,  // [1:8] is the sub-list for method input_type
-	1,  // [1:1] is the sub-list for extension type_name
-	1,  // [1:1] is the sub-list for extension extendee
-	0,  // [0:1] is the sub-list for field type_name
+	1,  // 1: linkx.conv.v1.ConvEvent.role:type_name -> linkx.conv.v1.ConvRole
+	1,  // 2: linkx.conv.v1.SetRoleRequest.role:type_name -> linkx.conv.v1.ConvRole
+	3,  // 3: linkx.conv.v1.ConvService.CreateConv:input_type -> linkx.conv.v1.CreateConvRequest
+	5,  // 4: linkx.conv.v1.ConvService.DissolveConv:input_type -> linkx.conv.v1.DissolveConvRequest
+	7,  // 5: linkx.conv.v1.ConvService.AddMember:input_type -> linkx.conv.v1.AddMemberRequest
+	9,  // 6: linkx.conv.v1.ConvService.RemoveMember:input_type -> linkx.conv.v1.RemoveMemberRequest
+	11, // 7: linkx.conv.v1.ConvService.MuteMember:input_type -> linkx.conv.v1.MuteMemberRequest
+	13, // 8: linkx.conv.v1.ConvService.SetRole:input_type -> linkx.conv.v1.SetRoleRequest
+	15, // 9: linkx.conv.v1.ConvService.TransferOwner:input_type -> linkx.conv.v1.TransferOwnerRequest
+	17, // 10: linkx.conv.v1.ConvService.BanUser:input_type -> linkx.conv.v1.BanUserRequest
+	19, // 11: linkx.conv.v1.ConvService.UnbanUser:input_type -> linkx.conv.v1.UnbanUserRequest
+	4,  // 12: linkx.conv.v1.ConvService.CreateConv:output_type -> linkx.conv.v1.CreateConvResponse
+	6,  // 13: linkx.conv.v1.ConvService.DissolveConv:output_type -> linkx.conv.v1.DissolveConvResponse
+	8,  // 14: linkx.conv.v1.ConvService.AddMember:output_type -> linkx.conv.v1.AddMemberResponse
+	10, // 15: linkx.conv.v1.ConvService.RemoveMember:output_type -> linkx.conv.v1.RemoveMemberResponse
+	12, // 16: linkx.conv.v1.ConvService.MuteMember:output_type -> linkx.conv.v1.MuteMemberResponse
+	14, // 17: linkx.conv.v1.ConvService.SetRole:output_type -> linkx.conv.v1.SetRoleResponse
+	16, // 18: linkx.conv.v1.ConvService.TransferOwner:output_type -> linkx.conv.v1.TransferOwnerResponse
+	18, // 19: linkx.conv.v1.ConvService.BanUser:output_type -> linkx.conv.v1.BanUserResponse
+	20, // 20: linkx.conv.v1.ConvService.UnbanUser:output_type -> linkx.conv.v1.UnbanUserResponse
+	12, // [12:21] is the sub-list for method output_type
+	3,  // [3:12] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_linkx_conv_v1_conv_proto_init() }
@@ -989,8 +1299,8 @@ func file_linkx_conv_v1_conv_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_conv_v1_conv_proto_rawDesc), len(file_linkx_conv_v1_conv_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   15,
+			NumEnums:      2,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

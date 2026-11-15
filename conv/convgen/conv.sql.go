@@ -65,20 +65,19 @@ func (q *Queries) BanUser(ctx context.Context, arg BanUserParams) error {
 }
 
 const createConv = `-- name: CreateConv :execrows
-INSERT INTO conv (conv_id, state, owner_uid, created_ts)
-VALUES ($1, 1, $2, $3)
+INSERT INTO conv (conv_id, state, created_ts)
+VALUES ($1, 1, $2)
 ON CONFLICT (conv_id) DO NOTHING
 `
 
 type CreateConvParams struct {
 	ConvID    string
-	OwnerUid  int64
 	CreatedTs int64
 }
 
 // 已存在时不覆盖:重复建群返回 0 行,由调用方决定报错还是忽略。
 func (q *Queries) CreateConv(ctx context.Context, arg CreateConvParams) (int64, error) {
-	result, err := q.db.Exec(ctx, createConv, arg.ConvID, arg.OwnerUid, arg.CreatedTs)
+	result, err := q.db.Exec(ctx, createConv, arg.ConvID, arg.CreatedTs)
 	if err != nil {
 		return 0, err
 	}
@@ -188,6 +187,34 @@ type RemoveMemberParams struct {
 // state: 2=主动退群 3=被踢。只对「当前在群」的行生效,重复退群返回 0 行。
 func (q *Queries) RemoveMember(ctx context.Context, arg RemoveMemberParams) (int64, error) {
 	result, err := q.db.Exec(ctx, removeMember, arg.State, arg.ConvID, arg.Uid)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setMemberRole = `-- name: SetMemberRole :execrows
+UPDATE conv_member
+SET role = $1
+WHERE conv_id = $2
+  AND uid = $3
+  AND state = 1
+  AND role <> $1
+`
+
+type SetMemberRoleParams struct {
+	Role   int16
+	ConvID string
+	Uid    int64
+}
+
+// role <> $3 让「设成当前角色」返回 0 行:天然幂等,也不会在时间线上
+// 刷出「X 成为管理员」这种什么都没变的通知。
+//
+// TransferOwner 用同一条语句两次:先把原群主降为成员,再把目标升为群主。
+// 顺序不能反 —— 库里有「每群最多一个在群群主」的部分唯一索引。
+func (q *Queries) SetMemberRole(ctx context.Context, arg SetMemberRoleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setMemberRole, arg.Role, arg.ConvID, arg.Uid)
 	if err != nil {
 		return 0, err
 	}

@@ -8,7 +8,6 @@ type Conv struct {
 	ConvID string
 	// 1=正常 2=已解散。解散后不接受新消息,但历史仍然可读
 	State     int16
-	OwnerUid  int64
 	CreatedTs int64
 }
 

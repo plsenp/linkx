@@ -69,7 +69,6 @@ func (s *Store) CreateConv(ctx context.Context, convID string, ownerUID int64) e
 	return s.inTx(ctx, func(q *convgen.Queries) error {
 		n, err := q.CreateConv(ctx, convgen.CreateConvParams{
 			ConvID:    convID,
-			OwnerUid:  ownerUID,
 			CreatedTs: now,
 		})
 		if err != nil {
@@ -228,6 +227,86 @@ func (s *Store) SetMute(ctx context.Context, convID string, actorUID, uid int64,
 		})
 	})
 	return changed, err
+}
+
+// SetRole 设置成员角色。只允许「成员 ↔ 管理员」;群主走 TransferOwner。
+//
+// 返回 false 表示角色本来就是它 —— 不写事件,时间线上不会出现
+// 「X 成为管理员」这种什么都没变的通知。
+func (s *Store) SetRole(ctx context.Context, convID string, actorUID, uid int64, role int16) (bool, error) {
+	now := time.Now().UnixMilli()
+	var changed bool
+	err := s.inTx(ctx, func(q *convgen.Queries) error {
+		n, err := q.SetMemberRole(ctx, convgen.SetMemberRoleParams{
+			Role:   role,
+			ConvID: convID,
+			Uid:    uid,
+		})
+		if err != nil {
+			return fmt.Errorf("conv: set role %d in %s: %w", uid, convID, err)
+		}
+		if n == 0 {
+			return nil
+		}
+		changed = true
+		return insertEvent(ctx, q, &convv1.ConvEvent{
+			Type:      convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED,
+			ConvId:    convID,
+			ActorUid:  actorUID,
+			TargetUid: uid,
+			AtMs:      now,
+			Role:      roleToProto(role),
+		})
+	})
+	return changed, err
+}
+
+// TransferOwner 把群主转给 uid,原群主降为普通成员。
+//
+// 两步必须在同一个事务里,而且顺序固定:先降后升。库里有「每群最多一个
+// 在群群主」的部分唯一索引,反过来的话第二条语句会撞上约束。
+//
+// 原群主降为成员而不是管理员:多留一个管理员不是转让的语义,新群主需要
+// 的话可以自己 SetRole。
+func (s *Store) TransferOwner(ctx context.Context, convID string, actorUID, uid int64) error {
+	now := time.Now().UnixMilli()
+	return s.inTx(ctx, func(q *convgen.Queries) error {
+		n, err := q.SetMemberRole(ctx, convgen.SetMemberRoleParams{
+			Role:   RoleMember,
+			ConvID: convID,
+			Uid:    actorUID,
+		})
+		if err != nil {
+			return fmt.Errorf("conv: demote owner %d in %s: %w", actorUID, convID, err)
+		}
+		if n == 0 {
+			// 操作者本来就不是群主(或者是,但不在群)。
+			return ErrNotOwner
+		}
+
+		n, err = q.SetMemberRole(ctx, convgen.SetMemberRoleParams{
+			Role:   RoleOwner,
+			ConvID: convID,
+			Uid:    uid,
+		})
+		if err != nil {
+			return fmt.Errorf("conv: promote %d in %s: %w", uid, convID, err)
+		}
+		if n == 0 {
+			// 目标不在群,或者已经是群主(不可能,上面刚把它降掉)。
+			return ErrNotActive
+		}
+
+		return insertEvent(ctx, q, &convv1.ConvEvent{
+			Type:      convv1.ConvEventType_CONV_EVENT_TYPE_OWNER_TRANSFERRED,
+			ConvId:    convID,
+			ActorUid:  actorUID,
+			TargetUid: uid,
+			AtMs:      now,
+			// role 是原群主降级后的角色,客户端据此渲染「X 把群主转给了 Y」。
+			Role: roleToProto(RoleMember),
+		})
+	})
 }
 
 // Ban 封禁用户,对所有会话生效。until 为零值表示永久。

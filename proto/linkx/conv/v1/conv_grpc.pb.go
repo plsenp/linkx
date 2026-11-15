@@ -29,13 +29,15 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConvService_CreateConv_FullMethodName   = "/linkx.conv.v1.ConvService/CreateConv"
-	ConvService_DissolveConv_FullMethodName = "/linkx.conv.v1.ConvService/DissolveConv"
-	ConvService_AddMember_FullMethodName    = "/linkx.conv.v1.ConvService/AddMember"
-	ConvService_RemoveMember_FullMethodName = "/linkx.conv.v1.ConvService/RemoveMember"
-	ConvService_MuteMember_FullMethodName   = "/linkx.conv.v1.ConvService/MuteMember"
-	ConvService_BanUser_FullMethodName      = "/linkx.conv.v1.ConvService/BanUser"
-	ConvService_UnbanUser_FullMethodName    = "/linkx.conv.v1.ConvService/UnbanUser"
+	ConvService_CreateConv_FullMethodName    = "/linkx.conv.v1.ConvService/CreateConv"
+	ConvService_DissolveConv_FullMethodName  = "/linkx.conv.v1.ConvService/DissolveConv"
+	ConvService_AddMember_FullMethodName     = "/linkx.conv.v1.ConvService/AddMember"
+	ConvService_RemoveMember_FullMethodName  = "/linkx.conv.v1.ConvService/RemoveMember"
+	ConvService_MuteMember_FullMethodName    = "/linkx.conv.v1.ConvService/MuteMember"
+	ConvService_SetRole_FullMethodName       = "/linkx.conv.v1.ConvService/SetRole"
+	ConvService_TransferOwner_FullMethodName = "/linkx.conv.v1.ConvService/TransferOwner"
+	ConvService_BanUser_FullMethodName       = "/linkx.conv.v1.ConvService/BanUser"
+	ConvService_UnbanUser_FullMethodName     = "/linkx.conv.v1.ConvService/UnbanUser"
 )
 
 // ConvServiceClient is the client API for ConvService service.
@@ -55,6 +57,11 @@ type ConvServiceClient interface {
 	// RemoveMember:actor_uid == uid 是主动退群,否则是踢人(需要管理员)。
 	RemoveMember(ctx context.Context, in *RemoveMemberRequest, opts ...grpc.CallOption) (*RemoveMemberResponse, error)
 	MuteMember(ctx context.Context, in *MuteMemberRequest, opts ...grpc.CallOption) (*MuteMemberResponse, error)
+	// SetRole 设置或撤销管理员。只有群主能调用。
+	SetRole(ctx context.Context, in *SetRoleRequest, opts ...grpc.CallOption) (*SetRoleResponse, error)
+	// TransferOwner 把群主转给另一个成员,原群主降为普通成员。
+	// 两步在同一个事务里:降一个人、升一个人,不能只成功一半。
+	TransferOwner(ctx context.Context, in *TransferOwnerRequest, opts ...grpc.CallOption) (*TransferOwnerResponse, error)
 	BanUser(ctx context.Context, in *BanUserRequest, opts ...grpc.CallOption) (*BanUserResponse, error)
 	UnbanUser(ctx context.Context, in *UnbanUserRequest, opts ...grpc.CallOption) (*UnbanUserResponse, error)
 }
@@ -117,6 +124,26 @@ func (c *convServiceClient) MuteMember(ctx context.Context, in *MuteMemberReques
 	return out, nil
 }
 
+func (c *convServiceClient) SetRole(ctx context.Context, in *SetRoleRequest, opts ...grpc.CallOption) (*SetRoleResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetRoleResponse)
+	err := c.cc.Invoke(ctx, ConvService_SetRole_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *convServiceClient) TransferOwner(ctx context.Context, in *TransferOwnerRequest, opts ...grpc.CallOption) (*TransferOwnerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TransferOwnerResponse)
+	err := c.cc.Invoke(ctx, ConvService_TransferOwner_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *convServiceClient) BanUser(ctx context.Context, in *BanUserRequest, opts ...grpc.CallOption) (*BanUserResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(BanUserResponse)
@@ -154,6 +181,11 @@ type ConvServiceServer interface {
 	// RemoveMember:actor_uid == uid 是主动退群,否则是踢人(需要管理员)。
 	RemoveMember(context.Context, *RemoveMemberRequest) (*RemoveMemberResponse, error)
 	MuteMember(context.Context, *MuteMemberRequest) (*MuteMemberResponse, error)
+	// SetRole 设置或撤销管理员。只有群主能调用。
+	SetRole(context.Context, *SetRoleRequest) (*SetRoleResponse, error)
+	// TransferOwner 把群主转给另一个成员,原群主降为普通成员。
+	// 两步在同一个事务里:降一个人、升一个人,不能只成功一半。
+	TransferOwner(context.Context, *TransferOwnerRequest) (*TransferOwnerResponse, error)
 	BanUser(context.Context, *BanUserRequest) (*BanUserResponse, error)
 	UnbanUser(context.Context, *UnbanUserRequest) (*UnbanUserResponse, error)
 	mustEmbedUnimplementedConvServiceServer()
@@ -180,6 +212,12 @@ func (UnimplementedConvServiceServer) RemoveMember(context.Context, *RemoveMembe
 }
 func (UnimplementedConvServiceServer) MuteMember(context.Context, *MuteMemberRequest) (*MuteMemberResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method MuteMember not implemented")
+}
+func (UnimplementedConvServiceServer) SetRole(context.Context, *SetRoleRequest) (*SetRoleResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetRole not implemented")
+}
+func (UnimplementedConvServiceServer) TransferOwner(context.Context, *TransferOwnerRequest) (*TransferOwnerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TransferOwner not implemented")
 }
 func (UnimplementedConvServiceServer) BanUser(context.Context, *BanUserRequest) (*BanUserResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BanUser not implemented")
@@ -298,6 +336,42 @@ func _ConvService_MuteMember_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConvService_SetRole_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetRoleRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConvServiceServer).SetRole(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConvService_SetRole_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConvServiceServer).SetRole(ctx, req.(*SetRoleRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConvService_TransferOwner_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TransferOwnerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConvServiceServer).TransferOwner(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConvService_TransferOwner_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConvServiceServer).TransferOwner(ctx, req.(*TransferOwnerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ConvService_BanUser_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BanUserRequest)
 	if err := dec(in); err != nil {
@@ -360,6 +434,14 @@ var ConvService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "MuteMember",
 			Handler:    _ConvService_MuteMember_Handler,
+		},
+		{
+			MethodName: "SetRole",
+			Handler:    _ConvService_SetRole_Handler,
+		},
+		{
+			MethodName: "TransferOwner",
+			Handler:    _ConvService_TransferOwner_Handler,
 		},
 		{
 			MethodName: "BanUser",

@@ -29,10 +29,12 @@ import (
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 )
 
-const (
-	schemaDDL = "../migrations/0003_conv.sql"
-	outboxDDL = "../migrations/0004_outbox.sql"
-)
+// 顺序必须与 migrations 的编号一致:0005 依赖 0003 建的表。
+var schemaFiles = []string{
+	"../migrations/0003_conv.sql",
+	"../migrations/0004_outbox.sql",
+	"../migrations/0005_owner_unique.sql",
+}
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
@@ -66,7 +68,14 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 	}
 	defer func() { _ = conn.Close(ctx) }()
 
-	for _, f := range []string{schemaDDL, outboxDDL} {
+	// 用 DROP 而不是 TRUNCATE:TRUNCATE 不动索引,加了新约束的 migration
+	// 会被 CREATE INDEX IF NOT EXISTS 跳过,于是测试跑在旧 schema 上。
+	// 这会让「约束缺失」这类变异检测不出来 —— 实际踩过一次。
+	if _, err := conn.Exec(ctx,
+		"DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox CASCADE"); err != nil {
+		t.Fatalf("drop tables: %v", err)
+	}
+	for _, f := range schemaFiles {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)
@@ -74,9 +83,6 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 		if _, err := conn.Exec(ctx, string(b)); err != nil {
 			t.Fatalf("exec %s: %v\n%s", f, err, b)
 		}
-	}
-	if _, err := conn.Exec(ctx, "TRUNCATE conv, conv_member, user_ban, conv_outbox"); err != nil {
-		t.Fatalf("truncate: %v", err)
 	}
 }
 

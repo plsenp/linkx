@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 )
 
 // 会话与成员的状态值,与 migrations/0003_conv.sql 的 CHECK 约束一一对应。
@@ -52,6 +54,10 @@ var (
 
 	// ErrNotActive 表示目标用户在会话里不在群(从没进过、退群或被踢)。
 	ErrNotActive = errors.New("conv: user is not an active member")
+
+	// ErrNotOwner 表示操作者不是群主。转让群主时会先尝试把操作者降为成员,
+	// 改不动就说明他不是群主。
+	ErrNotOwner = errors.New("conv: actor is not the owner")
 )
 
 // MemberView 是校验一次所需的全部状态,由一次查询取得。
@@ -74,6 +80,36 @@ func (v MemberView) HasRecord() bool { return v.MemberState != memberNone }
 var zeroTime time.Time
 
 func msTime(ms int64) time.Time { return time.UnixMilli(ms) }
+
+// roleFromProto 把协议里的角色转成数据库值。
+//
+// 两边的编号不是一一对应:proto3 的零值必须是 UNSPECIFIED,所以那边从 1 起,
+// 库里从 0 起。转换只在这一处做,别在调用点手写数字。
+func roleFromProto(r convv1.ConvRole) (int16, bool) {
+	switch r {
+	case convv1.ConvRole_CONV_ROLE_MEMBER:
+		return RoleMember, true
+	case convv1.ConvRole_CONV_ROLE_ADMIN:
+		return RoleAdmin, true
+	case convv1.ConvRole_CONV_ROLE_OWNER:
+		return RoleOwner, true
+	default:
+		return 0, false
+	}
+}
+
+func roleToProto(r int16) convv1.ConvRole {
+	switch r {
+	case RoleMember:
+		return convv1.ConvRole_CONV_ROLE_MEMBER
+	case RoleAdmin:
+		return convv1.ConvRole_CONV_ROLE_ADMIN
+	case RoleOwner:
+		return convv1.ConvRole_CONV_ROLE_OWNER
+	default:
+		return convv1.ConvRole_CONV_ROLE_UNSPECIFIED
+	}
+}
 
 // PairPrefix 是单聊 conv_id 的前缀。
 //

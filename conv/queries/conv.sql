@@ -35,8 +35,8 @@ SELECT EXISTS (
 
 -- name: CreateConv :execrows
 -- 已存在时不覆盖:重复建群返回 0 行,由调用方决定报错还是忽略。
-INSERT INTO conv (conv_id, state, owner_uid, created_ts)
-VALUES (sqlc.arg(conv_id), 1, sqlc.arg(owner_uid), sqlc.arg(created_ts))
+INSERT INTO conv (conv_id, state, created_ts)
+VALUES (sqlc.arg(conv_id), 1, sqlc.arg(created_ts))
 ON CONFLICT (conv_id) DO NOTHING;
 
 -- name: DissolveConv :execrows
@@ -67,6 +67,19 @@ WHERE conv_id = sqlc.arg(conv_id) AND uid = sqlc.arg(uid) AND state = 1;
 UPDATE conv_member
 SET muted_until = sqlc.arg(until_ts)
 WHERE conv_id = sqlc.arg(conv_id) AND uid = sqlc.arg(uid) AND state = 1;
+
+-- name: SetMemberRole :execrows
+-- role <> $3 让「设成当前角色」返回 0 行:天然幂等,也不会在时间线上
+-- 刷出「X 成为管理员」这种什么都没变的通知。
+--
+-- TransferOwner 用同一条语句两次:先把原群主降为成员,再把目标升为群主。
+-- 顺序不能反 —— 库里有「每群最多一个在群群主」的部分唯一索引。
+UPDATE conv_member
+SET role = sqlc.arg(role)
+WHERE conv_id = sqlc.arg(conv_id)
+  AND uid = sqlc.arg(uid)
+  AND state = 1
+  AND role <> sqlc.arg(role);
 
 -- name: BanUser :exec
 INSERT INTO user_ban (uid, until_ts, reason, created_ts)

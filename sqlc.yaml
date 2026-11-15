@@ -24,6 +24,7 @@ sql:
     schema:
       - "migrations/0003_conv.sql"
       - "migrations/0004_outbox.sql"
+      - "migrations/0005_owner_unique.sql"
     queries:
       - "conv/queries"
     gen:

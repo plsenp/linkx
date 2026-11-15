@@ -22,8 +22,24 @@ enum ConvEventType {
   CONV_EVENT_TYPE_MEMBER_JOINED = 2;   // 有人入群
   CONV_EVENT_TYPE_MEMBER_LEFT = 3;     // 有人主动退群
   CONV_EVENT_TYPE_MEMBER_KICKED = 4;   // 有人被移出
-  CONV_EVENT_TYPE_MEMBER_MUTED = 5;    // 有人被禁言
-  CONV_EVENT_TYPE_MEMBER_UNMUTED = 6;  // 有人被解除禁言
+  CONV_EVENT_TYPE_MEMBER_MUTED = 5;        // 有人被禁言
+  CONV_EVENT_TYPE_MEMBER_UNMUTED = 6;      // 有人被解除禁言
+  CONV_EVENT_TYPE_MEMBER_ROLE_CHANGED = 7; // 管理员被设置或撤销
+  CONV_EVENT_TYPE_OWNER_TRANSFERRED = 8;   // 群主转让
+}
+
+// ConvRole 是成员在会话里的角色。
+//
+// 与数据库的映射不是一一对应(库里 0=成员 1=管理员 2=群主,这里从 1 起),
+// 因为 proto3 的零值必须是 UNSPECIFIED。转换只在 conv 包的边界做一次。
+//
+// OWNER 不能通过 SetRole 设置 —— 转让群主要同时降一个人、升一个人,
+// 必须是原子的,所以单独一个 TransferOwner。
+enum ConvRole {
+  CONV_ROLE_UNSPECIFIED = 0;
+  CONV_ROLE_MEMBER = 1;
+  CONV_ROLE_ADMIN = 2;
+  CONV_ROLE_OWNER = 3;
 }
 
 // ConvEvent 是状态变更在消息流里的投影。
@@ -46,6 +62,9 @@ message ConvEvent {
   int64 until_ms = 6;
   // reason 是给用户看的短文案,不参与判定。
   string reason = 7;
+  // role 只在 MEMBER_ROLE_CHANGED / OWNER_TRANSFERRED 时有意义:
+  // 前者是 target 的新角色,后者是 actor(原群主)降级后的角色。
+  ConvRole role = 8;
 }
 
 message CreateConvRequest {
@@ -91,6 +110,26 @@ message MuteMemberRequest {
 
 message MuteMemberResponse {}
 
+message SetRoleRequest {
+  string conv_id = 1;
+  int64 actor_uid = 2;
+  int64 uid = 3;
+  // 只能是 MEMBER 或 ADMIN。要设群主用 TransferOwner。
+  ConvRole role = 4;
+}
+
+message SetRoleResponse {}
+
+message TransferOwnerRequest {
+  string conv_id = 1;
+  // actor_uid 必须是当前群主。
+  int64 actor_uid = 2;
+  // uid 是新群主,必须是在群成员且不是 actor 自己。
+  int64 uid = 3;
+}
+
+message TransferOwnerResponse {}
+
 message BanUserRequest {
   int64 uid = 1;
   // until_ms 为零表示永久封禁。
@@ -119,6 +158,11 @@ service ConvService {
   // RemoveMember:actor_uid == uid 是主动退群,否则是踢人(需要管理员)。
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
   rpc MuteMember(MuteMemberRequest) returns (MuteMemberResponse);
+  // SetRole 设置或撤销管理员。只有群主能调用。
+  rpc SetRole(SetRoleRequest) returns (SetRoleResponse);
+  // TransferOwner 把群主转给另一个成员,原群主降为普通成员。
+  // 两步在同一个事务里:降一个人、升一个人,不能只成功一半。
+  rpc TransferOwner(TransferOwnerRequest) returns (TransferOwnerResponse);
   rpc BanUser(BanUserRequest) returns (BanUserResponse);
   rpc UnbanUser(UnbanUserRequest) returns (UnbanUserResponse);
 }

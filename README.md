@@ -68,6 +68,7 @@ psql "$PG_DSN" -f migrations/0001_init.sql
 psql "$PG_DSN" -f migrations/0002_seed_partitions.sql
 psql "$PG_DSN" -f migrations/0003_conv.sql
 psql "$PG_DSN" -f migrations/0004_outbox.sql
+psql "$PG_DSN" -f migrations/0005_owner_unique.sql
 
 # 2. core:先起,把 gRPC 端口准备好
 cd cmd/core
@@ -179,6 +180,30 @@ ConvService.AddMember
 (前一条投递失败、后一条成功,失败的由 relay 补投时排到了后面)。管理操作是
 低频的,而且客户端应以状态为准 —— 接受。
 
+### 角色
+
+| 角色 | 怎么获得 | 能做什么 |
+|---|---|---|
+| 群主 owner | 建群,或由现任群主 `TransferOwner` | 解散、转让、设/撤管理员、踢人、禁言 |
+| 管理员 admin | 群主 `SetRole` | 加人、踢人、禁言(只能对普通成员) |
+| 成员 member | `AddMember` | 发消息、退群 |
+
+两条硬规则:
+
+- **`SetRole` 设不了群主。** 转让要同时降一个人、升一个人,必须是原子的,
+  所以单独一个 `TransferOwner`。用 `SetRole` 设 `OWNER` 返回 `InvalidArgument`。
+- **同级不能互相操作。** 管理员踢不动管理员,也没人能踢群主。判定是
+  `roleRank` 的严格大于,不是「至少管理员就行」—— 否则一个管理员可以把
+  另一个降级,群里的权力结构变成先下手为强。
+
+`conv_member` 上有部分唯一索引 `(conv_id) WHERE role = 2 AND state = 1`,
+保证每个群最多一个在群群主。这条不变量之前只靠代码守,而 `TransferOwner`
+是「先降后升」两步:顺序写反就短暂出现两个群主,中间失败则一个都没有。
+交给数据库守之后,顺序错了直接违反约束(它是非 deferred 的,语句边界就检查)。
+
+原群主转让后降为**普通成员**,不是管理员。多留一个管理员不是转让的语义,
+新群主需要的话可以自己 `SetRole`。
+
 ### 已知限制
 
 - **重试与状态变更的竞态**。消息已拿到 seq 但 ack 丢了,之后用户退群,他重发
@@ -191,8 +216,9 @@ ConvService.AddMember
 - **权限判定的 TOCTOU 窗口**。`ConvService` 先读 actor 的角色再写,两步不在
   一个事务里。检查完到写入之间角色被降级,操作仍然会成功。管理操作低频,
   角色变更接口也少,不值得为此加行锁。
-- **群主不能退群**。退群会让群失去所有者,而「转让群主」还没实现。当前返回
-  `FailedPrecondition`,要求先转让或解散。
+- **群主不能直接退群**。退群会让群失去所有者。现在要先 `TransferOwner` 把群主
+  转给别人,再退;没有「群主退群即自动转让」的隐式行为——那会在无人知情的情况下
+  把管理权交给某个人。
 - **`ConvService` 没有鉴权**。假设内网可信,任何能连上 gRPC 的调用方都能以
   任意 uid 建群、踢人。上生产前要加 mTLS 或调用方身份校验。
 
@@ -229,6 +255,7 @@ go test -race ./...
 - `conv` 的管理接口与 outbox:集成测试,需要 `PG_TEST_DSN`,没配置时 skip。
   权限矩阵逐条验证「被拒绝后状态确实没变」;`TestStateRollsBackWhenOutboxFails`
   把 outbox 表改名制造写入失败,验证状态跟着回滚 —— 这条是 `inTx` 的存在理由。
+  `TestSingleOwnerConstraint` 直接改库制造第二个群主,验证唯一索引真的在拦。
 - `pgstore`:集成测试,同上。
 
 ## 文档

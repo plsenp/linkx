@@ -1,24 +1,23 @@
 // Command gateway 是长连接接入进程的入口。
 //
-// 它只做装配与生命周期:读配置、建 ingress、建 gateway.Server、等信号、优雅关停。
-// 业务逻辑在 gateway 包,投递在 ingress 包。
+// 它只做装配与生命周期:读配置、连消息服务、建 gateway.Server、等信号、优雅关停。
+// 不连 Kafka、不连 NATS —— 那些都在 core 进程里。
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/plsenp/linkx/gateway"
-	"github.com/plsenp/linkx/ingress"
+	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/messageclient"
 )
 
 func main() {
@@ -32,23 +31,22 @@ func main() {
 }
 
 func run(path string) error {
-	cfg, err := loadConfig(path)
-	if err != nil {
+	var cfg config
+	if err := appconfig.Load(path, &cfg); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: parseLevel(cfg.LogLevel)}))
+	if err := cfg.setDefaults(); err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
 	slog.SetDefault(log)
 
-	ing, err := ingress.New(ingress.Config{
-		Brokers: cfg.KafkaBrokers,
-		Topic:   cfg.RawTopic,
-		NATSURL: cfg.NATSURL,
-		Logger:  log,
-	})
+	// 到消息服务的 gRPC 连接。它是长连接复用的,不是每客户端一条。
+	mc, err := messageclient.Dial(cfg.CoreAddr)
 	if err != nil {
 		return err
 	}
-	defer ing.Close()
+	defer mc.Close()
 
 	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
 	rootCtx, cancel := context.WithCancel(context.Background())
@@ -57,9 +55,9 @@ func run(path string) error {
 	srv, err := gateway.New(rootCtx, gateway.Config{
 		Listen:         cfg.Listen,
 		Auth:           gateway.StaticTokens(cfg.Tokens),
-		Sender:         ing,
-		SendTimeout:    time.Duration(cfg.SendTimeout),
-		AuthTimeout:    time.Duration(cfg.AuthTimeout),
+		Sender:         mc,
+		SendTimeout:    cfg.SendTimeout.Std(),
+		AuthTimeout:    cfg.AuthTimeout.Std(),
 		MaxUnauth:      cfg.MaxUnauth,
 		MaxUnauthPerIP: cfg.MaxUnauthPerIP,
 		Logger:         log,
@@ -73,7 +71,7 @@ func run(path string) error {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Info("gateway started", "listen", cfg.Listen)
+	log.Info("gateway started", "listen", cfg.Listen, "core", cfg.CoreAddr)
 
 	select {
 	case err := <-errCh:
@@ -85,7 +83,7 @@ func run(path string) error {
 		log.Info("signal received, draining")
 	}
 
-	shutdownCtx, scancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeout))
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
 	defer scancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete, forcing close", "err", err)
@@ -99,85 +97,44 @@ func run(path string) error {
 	return nil
 }
 
-// duration 让 JSON 里可以写 "5s" 这种可读值,而不是纳秒整数。
-type duration time.Duration
-
-func (d *duration) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return errors.New(`时长必须写成字符串,例如 "5s"`)
-	}
-	v, err := time.ParseDuration(s)
-	if err != nil {
-		return err
-	}
-	*d = duration(v)
-	return nil
-}
+// ---- 配置 ----
 
 type config struct {
-	Listen          string           `json:"listen"`
-	KafkaBrokers    []string         `json:"kafka_brokers"`
-	RawTopic        string           `json:"raw_topic"`
-	NATSURL         string           `json:"nats_url"`
-	Tokens          map[string]int64 `json:"tokens"`
-	SendTimeout     duration         `json:"send_timeout"`
-	AuthTimeout     duration         `json:"auth_timeout"`
-	MaxUnauth       int              `json:"max_unauth"`
-	MaxUnauthPerIP  int              `json:"max_unauth_per_ip"`
-	LogLevel        string           `json:"log_level"`
-	ShutdownTimeout duration         `json:"shutdown_timeout"`
+	Listen string `json:"listen"`
+	// CoreAddr 是消息服务的 gRPC 地址。形态 A 指向 core 进程,形态 B 指向 ingress 服务。
+	CoreAddr string           `json:"core_addr"`
+	Tokens   map[string]int64 `json:"tokens"`
+
+	SendTimeout     appconfig.Duration `json:"send_timeout"`
+	AuthTimeout     appconfig.Duration `json:"auth_timeout"`
+	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
+	MaxUnauth       int                `json:"max_unauth"`
+	MaxUnauthPerIP  int                `json:"max_unauth_per_ip"`
+	LogLevel        string             `json:"log_level"`
 }
 
-func loadConfig(path string) (config, error) {
-	var c config
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return c, fmt.Errorf("read config %s: %w", path, err)
-	}
-	if err := json.Unmarshal(b, &c); err != nil {
-		return c, fmt.Errorf("parse config %s: %w", path, err)
-	}
+func (c *config) setDefaults() error {
 	if c.Listen == "" {
 		c.Listen = ":8080"
 	}
-	if c.RawTopic == "" {
-		c.RawTopic = "raw"
-	}
-	if c.NATSURL == "" {
-		c.NATSURL = "nats://127.0.0.1:4222"
-	}
 	if c.SendTimeout <= 0 {
-		c.SendTimeout = duration(5 * time.Second)
+		c.SendTimeout = appconfig.Duration(5 * time.Second)
 	}
 	if c.AuthTimeout <= 0 {
-		c.AuthTimeout = duration(10 * time.Second)
+		c.AuthTimeout = appconfig.Duration(10 * time.Second)
 	}
 	if c.ShutdownTimeout <= 0 {
-		c.ShutdownTimeout = duration(15 * time.Second)
+		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
-	if len(c.KafkaBrokers) == 0 {
-		return c, errors.New("kafka_brokers 不能为空")
+	if c.CoreAddr == "" {
+		return errors.New("core_addr 不能为空")
 	}
 	if len(c.Tokens) == 0 {
 		// 空 token 表意味着没人能认证成功,起服务没有意义。
-		return c, errors.New("tokens 不能为空")
+		return errors.New("tokens 不能为空")
 	}
-	return c, nil
-}
-
-func parseLevel(s string) slog.Level {
-	switch strings.ToLower(s) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
+	return nil
 }

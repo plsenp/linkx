@@ -23,7 +23,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/plsenp/linkx/gateway"
+	"github.com/plsenp/linkx/deliver"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -48,7 +48,7 @@ type Ingress struct {
 	log     *slog.Logger
 
 	mu      sync.Mutex
-	waiters map[string]chan gateway.Result
+	waiters map[string]chan deliver.Result
 
 	seqID  atomic.Uint64
 	closed atomic.Bool
@@ -101,7 +101,7 @@ func New(cfg Config) (*Ingress, error) {
 		prefix:  nats.NewInbox(),
 		timeout: cfg.ProduceTimeout,
 		log:     cfg.Logger,
-		waiters: make(map[string]chan gateway.Result),
+		waiters: make(map[string]chan deliver.Result),
 	}
 	// 通配订阅:所有回复都形如 <prefix>.<id>。
 	sub, err := nc.Subscribe(i.prefix+".*", i.onReply)
@@ -116,13 +116,13 @@ func New(cfg Config) (*Ingress, error) {
 
 // Send 写 raw 并等 seq。返回 error 表示「无法确定是否已分配 seq」,
 // 调用方不能把它当作「一定失败」——重发同一条会命中去重。
-func (i *Ingress) Send(ctx context.Context, m gateway.Outbound) (gateway.Result, error) {
+func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result, error) {
 	if i.closed.Load() {
-		return gateway.Result{}, errors.New("ingress: closed")
+		return deliver.Result{}, errors.New("ingress: closed")
 	}
 	id := strconv.FormatUint(i.seqID.Add(1), 10)
 	subject := i.prefix + "." + id
-	ch := make(chan gateway.Result, 1)
+	ch := make(chan deliver.Result, 1)
 
 	i.mu.Lock()
 	i.waiters[id] = ch
@@ -143,14 +143,14 @@ func (i *Ingress) Send(ctx context.Context, m gateway.Outbound) (gateway.Result,
 		},
 	}
 	if err := i.prod.ProduceSync(ctx, rec).FirstErr(); err != nil {
-		return gateway.Result{}, fmt.Errorf("ingress: produce: %w", err)
+		return deliver.Result{}, fmt.Errorf("ingress: produce: %w", err)
 	}
 
 	select {
 	case r := <-ch:
 		return r, nil
 	case <-ctx.Done():
-		return gateway.Result{}, ctx.Err()
+		return deliver.Result{}, ctx.Err()
 	}
 }
 
@@ -172,7 +172,7 @@ func (i *Ingress) onReply(msg *nats.Msg) {
 		i.log.Warn("bad reply payload", "subject", msg.Subject, "err", err)
 		return
 	}
-	res := gateway.Result{Seq: r.Seq, Dup: r.Dup, Invalid: r.Status != 0}
+	res := deliver.Result{Seq: r.Seq, Dup: r.Dup, Invalid: r.Status != 0}
 	select {
 	case ch <- res:
 	default: // 已有一份结果,不可能但别阻塞 NATS 回调

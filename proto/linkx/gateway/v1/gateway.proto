@@ -13,7 +13,7 @@ syntax = "proto3";
 
 package linkx.gateway.v1;
 
-option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
+option go_package = "github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1";
 
 // Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
 // 所以取值上限 255。0 保留给"未指定",不能用作真实命令。
@@ -41,6 +41,13 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL = 5;     // 下游故障
   ERROR_CODE_KICKED = 6;       // 同 uid 同 device 顶号
   ERROR_CODE_UNSUPPORTED_PROTO = 7; // AuthRequest.proto 超出服务端支持范围
+
+  // 100 以上是业务拒绝段,由消息服务判定后经网关透传。
+  // 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
+  ERROR_CODE_NOT_IN_GROUP = 100;   // 发送者不在会话里
+  ERROR_CODE_MUTED = 101;          // 被禁言
+  ERROR_CODE_BLOCKED = 102;        // 被拉黑或全局封禁
+  ERROR_CODE_CONV_NOT_FOUND = 103; // 会话不存在或已解散
 }
 
 // AuthRequest 必须是连接上的第一帧。

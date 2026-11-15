@@ -13,6 +13,7 @@ import (
 	"github.com/plsenp/gwx"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/plsenp/linkx/deliver"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
@@ -31,20 +32,13 @@ type Sender interface {
 	Send(ctx context.Context, m Outbound) (Result, error)
 }
 
-// Outbound 是一条待排序的上行消息。
-type Outbound struct {
-	Conv   string
-	Sender string // 十进制 uid
-	Cmid   string
-	Body   []byte
-}
-
-// Result 是 sequencer 的答复。
-type Result struct {
-	Seq     int64
-	Dup     bool
-	Invalid bool // sequencer 判定记录畸形(缺字段);正常情况下不会出现
-}
+// Outbound / Result / BusiError 是投递层的公共数据结构,定义在 deliver 包。
+// 这里保留别名,让 gateway 的调用方不必多 import 一个包。
+type (
+	Outbound  = deliver.Outbound
+	Result    = deliver.Result
+	BusiError = deliver.BusiError
+)
 
 // HandlerConfig 是 Handler 的依赖。
 type HandlerConfig struct {
@@ -205,6 +199,11 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 	if res.Invalid {
 		// sequencer 明确拒绝,说明记录畸形。这不是连接级错误,回错误帧即可。
 		h.replyError(c, f.Seq, CodeBadRequest, "record rejected by sequencer")
+		return nil
+	}
+	if res.Busi != nil {
+		// 业务拒绝:确定没被接收,不要重试,也不需要断开连接。
+		h.replyError(c, f.Seq, gatewayv1.ErrorCode(res.Busi.Code), res.Busi.Msg)
 		return nil
 	}
 	h.sent.Add(1)

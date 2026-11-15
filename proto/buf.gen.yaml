@@ -3,10 +3,13 @@ version: v2
 # 生成物入库,构建不依赖 buf/protoc。改完 proto 跑 `make proto`。
 #
 # 就地生成:out 是 "."(相对本文件所在目录),.pb.go 与 .proto 同目录,
-# import path 为 github.com/plsenp/linkx/proto/linkx/gateway/v1。
-# paths=source_relative 保留 linkx/gateway/v1/ 的目录结构,
+# import path 为 github.com/plsenp/linkx/proto/linkx/<service>/v1。
+# paths=source_relative 保留 linkx/<service>/v1/ 的目录结构,
 # 与 go_package 的 module 路径拼起来就是完整的 import path。
 plugins:
   - local: protoc-gen-go
+    out: .
+    opt: paths=source_relative
+  - local: protoc-gen-go-grpc
     out: .
     opt: paths=source_relative

@@ -1,0 +1,257 @@
+// Command core 是形态 A 的核心进程:ingress + sequencer 打包在一个进程里,
+// 对网关暴露 MessageService。
+//
+// store 与 pusher 还没实现,留了装配位置(见 README 的"两种部署形态")。
+//
+// 启动顺序:sequencer 先起(开始消费 raw),再起 gRPC(开始接单)。
+// 关停顺序反过来:先停 gRPC(不再接新消息),等在途请求完成,再停 sequencer
+// (做最终快照),最后关 ingress 与连接。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	"google.golang.org/grpc"
+
+	"github.com/plsenp/linkx/ingress"
+	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/message"
+	messagev1 "github.com/plsenp/linkx/proto/linkx/message/v1"
+	seq "github.com/plsenp/linkx/sequencer"
+	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
+	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
+	"github.com/plsenp/linkx/sequencer/adapter/pgstore"
+)
+
+func main() {
+	var cfgPath string
+	flag.StringVar(&cfgPath, "config", "core.json", "配置文件路径")
+	flag.Parse()
+	if err := run(cfgPath); err != nil {
+		slog.Error("core stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(path string) error {
+	var cfg config
+	if err := appconfig.Load(path, &cfg); err != nil {
+		return err
+	}
+	if err := cfg.setDefaults(); err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
+	slog.SetDefault(log)
+
+	// 根 ctx 只由关停流程取消;信号不直接取消它,否则引擎会硬停。
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// ---- PG:sequencer 的检查点与去重段 ----
+	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	if err != nil {
+		return fmt.Errorf("pg: %w", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(rootCtx); err != nil {
+		return fmt.Errorf("pg ping: %w", err)
+	}
+
+	// ---- NATS:sequencer 回 seq 给 ingress ----
+	nc, err := nats.Connect(cfg.NATSURL,
+		nats.Name("linkx-core"),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+	)
+	if err != nil {
+		return fmt.Errorf("nats: %w", err)
+	}
+	defer nc.Close()
+
+	// ---- ingress:写 raw + 等 seq ----
+	ing, err := ingress.New(ingress.Config{
+		Brokers: cfg.KafkaBrokers,
+		Topic:   cfg.RawTopic,
+		NATSURL: cfg.NATSURL,
+		Logger:  log,
+	})
+	if err != nil {
+		return err
+	}
+	defer ing.Close()
+
+	// ---- sequencer:每个 raw 分区一个 worker ----
+	runner, err := kafkarun.NewRunner(kafkarun.Config{
+		Brokers:        cfg.KafkaBrokers,
+		Group:          cfg.ConsumerGroup,
+		InstanceID:     cfg.InstanceID,
+		RawTopic:       cfg.RawTopic,
+		SeqTopic:       cfg.SeqTopic,
+		SessionTimeout: cfg.SessionTimeout.Std(),
+		Worker: seq.Config{
+			DedupWindow:      cfg.Sequencer.DedupWindow.Std(),
+			SnapshotInterval: cfg.Sequencer.SnapshotInterval.Std(),
+			ShutdownTimeout:  cfg.Sequencer.ShutdownTimeout.Std(),
+			PersistTimeout:   cfg.Sequencer.PersistTimeout.Std(),
+			MaxConvs:         cfg.Sequencer.MaxConvs,
+			QueueBatches:     cfg.Sequencer.QueueBatches,
+			Logger:           log,
+		},
+	}, pgstore.New(pool), natsreply.New(nc), log)
+	if err != nil {
+		return err
+	}
+
+	// sequencer 放弃分区后内存状态已不可信,必须让整个进程退出。
+	// 这里不 panic(那会跳过所有收尾),而是走正常关停再返回错误。
+	fatalCh := make(chan error, 1)
+	runner.OnFatal = func(err error) {
+		select {
+		case fatalCh <- err:
+		default:
+		}
+	}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- runner.Run(rootCtx) }()
+
+	// ---- gRPC:对网关暴露 MessageService ----
+	lis, err := net.Listen("tcp", cfg.GRPCListen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
+	}
+	gs := grpc.NewServer()
+	messagev1.RegisterMessageServiceServer(gs, message.NewServer(message.Config{
+		Deliverer:   ing,
+		SendTimeout: cfg.SendTimeout.Std(),
+		Logger:      log,
+	}))
+	go func() { errCh <- gs.Serve(lis) }()
+
+	log.Info("core started", "grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic)
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var runErr error
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			runErr = fmt.Errorf("subsystem exited: %w", err)
+		}
+	case err := <-fatalCh:
+		runErr = fmt.Errorf("sequencer abandoned a partition: %w", err)
+		log.Error("fatal sequencer error, shutting down", "err", err)
+	case <-sigCtx.Done():
+		log.Info("signal received, draining")
+	}
+
+	// 关停顺序:先停止接单,再停在途投递,最后停 sequencer。
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
+	defer scancel()
+
+	stopped := make(chan struct{})
+	go func() { gs.GracefulStop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-shutdownCtx.Done():
+		log.Warn("grpc graceful stop timed out, forcing")
+		gs.Stop()
+	}
+
+	runner.Close()
+	cancel()
+	// 等两个子系统确实退出,避免日志先于它们打印。
+	for i := 0; i < 2; i++ {
+		select {
+		case <-errCh:
+		case <-shutdownCtx.Done():
+			return runErr
+		}
+	}
+
+	log.Info("core stopped")
+	return runErr
+}
+
+// ---- 配置 ----
+
+type config struct {
+	GRPCListen string `json:"grpc_listen"`
+	PGDSN      string `json:"pg_dsn"`
+	NATSURL    string `json:"nats_url"`
+	LogLevel   string `json:"log_level"`
+
+	KafkaBrokers  []string `json:"kafka_brokers"`
+	RawTopic      string   `json:"raw_topic"`
+	SeqTopic      string   `json:"seq_topic"`
+	ConsumerGroup string   `json:"consumer_group"`
+	InstanceID    string   `json:"instance_id"`
+
+	SendTimeout     appconfig.Duration `json:"send_timeout"`
+	SessionTimeout  appconfig.Duration `json:"session_timeout"`
+	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
+
+	Sequencer struct {
+		DedupWindow      appconfig.Duration `json:"dedup_window"`
+		SnapshotInterval appconfig.Duration `json:"snapshot_interval"`
+		ShutdownTimeout  appconfig.Duration `json:"shutdown_timeout"`
+		PersistTimeout   appconfig.Duration `json:"persist_timeout"`
+		MaxConvs         int                `json:"max_convs"`
+		QueueBatches     int                `json:"queue_batches"`
+	} `json:"sequencer"`
+}
+
+func (c *config) setDefaults() error {
+	if c.GRPCListen == "" {
+		c.GRPCListen = ":9090"
+	}
+	if c.NATSURL == "" {
+		c.NATSURL = "nats://127.0.0.1:4222"
+	}
+	if c.RawTopic == "" {
+		c.RawTopic = "raw"
+	}
+	if c.SeqTopic == "" {
+		c.SeqTopic = "kafka-seq"
+	}
+	if c.ConsumerGroup == "" {
+		c.ConsumerGroup = "linkx-sequencer"
+	}
+	if c.SendTimeout <= 0 {
+		c.SendTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.SessionTimeout <= 0 {
+		c.SessionTimeout = appconfig.Duration(10 * time.Second)
+	}
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.PGDSN == "" {
+		return errors.New("pg_dsn 不能为空")
+	}
+	if len(c.KafkaBrokers) == 0 {
+		return errors.New("kafka_brokers 不能为空")
+	}
+	if c.InstanceID == "" {
+		// 静态成员 ID:重启后保持分区归属,避免触发 rebalance。
+		// 多实例部署时必须各不相同。
+		return errors.New("instance_id 不能为空")
+	}
+	return nil
+}

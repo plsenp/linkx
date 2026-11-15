@@ -117,19 +117,29 @@ const (
 	ErrorCode_ERROR_CODE_INTERNAL          ErrorCode = 5 // 下游故障
 	ErrorCode_ERROR_CODE_KICKED            ErrorCode = 6 // 同 uid 同 device 顶号
 	ErrorCode_ERROR_CODE_UNSUPPORTED_PROTO ErrorCode = 7 // AuthRequest.proto 超出服务端支持范围
+	// 100 以上是业务拒绝段,由消息服务判定后经网关透传。
+	// 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
+	ErrorCode_ERROR_CODE_NOT_IN_GROUP   ErrorCode = 100 // 发送者不在会话里
+	ErrorCode_ERROR_CODE_MUTED          ErrorCode = 101 // 被禁言
+	ErrorCode_ERROR_CODE_BLOCKED        ErrorCode = 102 // 被拉黑或全局封禁
+	ErrorCode_ERROR_CODE_CONV_NOT_FOUND ErrorCode = 103 // 会话不存在或已解散
 )
 
 // Enum value maps for ErrorCode.
 var (
 	ErrorCode_name = map[int32]string{
-		0: "ERROR_CODE_UNSPECIFIED",
-		1: "ERROR_CODE_UNAUTHED",
-		2: "ERROR_CODE_AUTH_FAILED",
-		3: "ERROR_CODE_BAD_REQUEST",
-		4: "ERROR_CODE_TIMEOUT",
-		5: "ERROR_CODE_INTERNAL",
-		6: "ERROR_CODE_KICKED",
-		7: "ERROR_CODE_UNSUPPORTED_PROTO",
+		0:   "ERROR_CODE_UNSPECIFIED",
+		1:   "ERROR_CODE_UNAUTHED",
+		2:   "ERROR_CODE_AUTH_FAILED",
+		3:   "ERROR_CODE_BAD_REQUEST",
+		4:   "ERROR_CODE_TIMEOUT",
+		5:   "ERROR_CODE_INTERNAL",
+		6:   "ERROR_CODE_KICKED",
+		7:   "ERROR_CODE_UNSUPPORTED_PROTO",
+		100: "ERROR_CODE_NOT_IN_GROUP",
+		101: "ERROR_CODE_MUTED",
+		102: "ERROR_CODE_BLOCKED",
+		103: "ERROR_CODE_CONV_NOT_FOUND",
 	}
 	ErrorCode_value = map[string]int32{
 		"ERROR_CODE_UNSPECIFIED":       0,
@@ -140,6 +150,10 @@ var (
 		"ERROR_CODE_INTERNAL":          5,
 		"ERROR_CODE_KICKED":            6,
 		"ERROR_CODE_UNSUPPORTED_PROTO": 7,
+		"ERROR_CODE_NOT_IN_GROUP":      100,
+		"ERROR_CODE_MUTED":             101,
+		"ERROR_CODE_BLOCKED":           102,
+		"ERROR_CODE_CONV_NOT_FOUND":    103,
 	}
 )
 
@@ -616,7 +630,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\bCMD_PONG\x10\x06\x12\r\n" +
 	"\tCMD_ERROR\x10\a\x12\f\n" +
 	"\bCMD_PUSH\x10\b\x12\f\n" +
-	"\bCMD_KICK\x10\t*\xe2\x01\n" +
+	"\bCMD_KICK\x10\t*\xcc\x02\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -625,7 +639,11 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x12ERROR_CODE_TIMEOUT\x10\x04\x12\x17\n" +
 	"\x13ERROR_CODE_INTERNAL\x10\x05\x12\x15\n" +
 	"\x11ERROR_CODE_KICKED\x10\x06\x12 \n" +
-	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\aB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\a\x12\x1b\n" +
+	"\x17ERROR_CODE_NOT_IN_GROUP\x10d\x12\x14\n" +
+	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
+	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +
+	"\x19ERROR_CODE_CONV_NOT_FOUND\x10gB8Z6github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once

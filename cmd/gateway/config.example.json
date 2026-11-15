@@ -1,8 +1,6 @@
 {
   "listen": ":8080",
-  "kafka_brokers": ["127.0.0.1:9092"],
-  "raw_topic": "raw",
-  "nats_url": "nats://127.0.0.1:4222",
+  "core_addr": "127.0.0.1:9090",
   "tokens": {
     "dev-token-alice": 1001,
     "dev-token-bob": 1002

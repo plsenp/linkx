@@ -384,6 +384,8 @@ func convert(recs []*kgo.Record) []seq.RawRecord {
 				o.ClientMsgID = string(h.Value)
 			case seq.HdrReply:
 				o.Reply = string(h.Value)
+			case seq.HdrKind:
+				o.Kind = string(h.Value)
 			}
 		}
 	}
@@ -415,6 +417,11 @@ func (s *sink) Emit(o seq.OutRecord, done func(error)) {
 			{Key: seq.HdrSender, Value: []byte(o.Sender)},
 			{Key: seq.HdrClientMsgID, Value: []byte(o.ClientMsgID)},
 		},
+	}
+	// kind 原样带到 kafka-seq:下游(store)要靠它区分用户消息与会话事件。
+	// 空值不写,与 raw 侧的约定一致。
+	if o.Kind != "" {
+		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: seq.HdrKind, Value: []byte(o.Kind)})
 	}
 	s.cl.Produce(context.Background(), rec, func(_ *kgo.Record, err error) { done(err) })
 }

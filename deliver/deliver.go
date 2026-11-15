@@ -8,8 +8,19 @@
 // 谁也不依赖谁。
 package deliver
 
+// Kind 的取值。空串表示用户消息。
+const (
+	// KindConvEvent 标记一条由 conv outbox 投递的事件消息。它的 body 是
+	// linkx.conv.v1.ConvEvent,不是用户内容。
+	//
+	// 这个字段只能由进程内调用方设置:gateway 的 SendRequest 没有对应字段,
+	// 客户端无法伪造它往消息流里注入「X 退群了」。
+	KindConvEvent = "conv_event"
+)
+
 // Outbound 是一条待定序的上行消息。
 type Outbound struct {
+	Kind   string // 空 = 用户消息;KindConvEvent = 会话状态事件
 	Conv   string
 	Sender string // 十进制 uid
 	Device string // 发送端设备标识,用于多端策略与风控

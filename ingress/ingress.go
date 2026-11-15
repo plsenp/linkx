@@ -133,14 +133,21 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 		i.mu.Unlock()
 	}()
 
+	headers := []kgo.RecordHeader{
+		{Key: seq.HdrSender, Value: []byte(m.Sender)},
+		{Key: seq.HdrClientMsgID, Value: []byte(m.Cmid)},
+		{Key: seq.HdrReply, Value: []byte(subject)},
+	}
+	// 空值不写:sequencer 不解释 kind,但 store 要靠它区分用户消息与
+	// 会话事件。省略等价于「用户消息」。
+	if m.Kind != "" {
+		headers = append(headers, kgo.RecordHeader{Key: seq.HdrKind, Value: []byte(m.Kind)})
+	}
+
 	rec := &kgo.Record{
-		Key:   []byte(m.Conv),
-		Value: m.Body,
-		Headers: []kgo.RecordHeader{
-			{Key: seq.HdrSender, Value: []byte(m.Sender)},
-			{Key: seq.HdrClientMsgID, Value: []byte(m.Cmid)},
-			{Key: seq.HdrReply, Value: []byte(subject)},
-		},
+		Key:     []byte(m.Conv),
+		Value:   m.Body,
+		Headers: headers,
 	}
 	if err := i.prod.ProduceSync(ctx, rec).FirstErr(); err != nil {
 		return deliver.Result{}, fmt.Errorf("ingress: produce: %w", err)

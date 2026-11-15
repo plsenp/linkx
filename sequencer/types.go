@@ -17,6 +17,7 @@ const (
 	HdrSender      = "sender"  // raw:发送者 uid
 	HdrClientMsgID = "cmid"    // raw:客户端消息 id
 	HdrReply       = "reply"   // raw:NATS reply subject,可空
+	HdrKind        = "kind"    // raw:消息种类,空=用户消息;sequencer 不解释它
 	HdrSeq         = "seq"     // seq:8B 大端
 	HdrTs          = "ts"      // seq:8B 大端,单调时间包络(ms)
 	HdrRawOffset   = "raw_off" // seq:8B 大端,对应 raw offset
@@ -30,6 +31,7 @@ type RawRecord struct {
 	Sender      string
 	ClientMsgID string
 	Reply       string
+	Kind        string // 消息种类,空=用户消息。sequencer 不解释,只透传
 	Body        []byte
 }
 
@@ -42,6 +44,7 @@ type OutRecord struct {
 	RawOffset   int64
 	Sender      string
 	ClientMsgID string
+	Kind        string
 	Body        []byte
 }
 

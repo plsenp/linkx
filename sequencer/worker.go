@@ -390,6 +390,7 @@ func (w *Worker) process(r *RawRecord) error {
 		RawOffset:   r.Offset,
 		Sender:      r.Sender,
 		ClientMsgID: r.ClientMsgID,
+		Kind:        r.Kind,
 		Body:        r.Body,
 	}, func(err error) { w.onAck(k, seq, reply, err) })
 	return nil

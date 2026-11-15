@@ -256,9 +256,9 @@ func TestAuthThenSendGetsSeq(t *testing.T) {
 	if !ok {
 		t.Fatal("sender not called")
 	}
-	// Sender 必须是认证后的 uid,不能是客户端自报的值。
-	if out.Sender != "7" {
-		t.Fatalf("outbound sender = %q, want \"7\"", out.Sender)
+	// Sender 必须是认证后的 uid,不能是客户端自报的值;Device 来自会话绑定。
+	if out.Sender != "7" || out.Device != "web" {
+		t.Fatalf("outbound sender = %q, device = %q, want \"7\", \"web\"", out.Sender, out.Device)
 	}
 	if out.Conv != "conv-a" || out.Cmid != "cmid-1" || string(out.Body) != "hello" {
 		t.Fatalf("outbound = %+v", out)

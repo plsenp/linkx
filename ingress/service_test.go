@@ -44,7 +44,7 @@ func newService(d *fakeDeliverer, v Validator) *Service {
 }
 
 func req() *ingressv1.SendRequest {
-	return &ingressv1.SendRequest{Uid: 1001, Conv: "c1", Cmid: "m1", Body: []byte("hi")}
+	return &ingressv1.SendRequest{Uid: 1001, Device: "ios", Conv: "c1", Cmid: "m1", Body: []byte("hi")}
 }
 
 func TestSendOK(t *testing.T) {
@@ -65,8 +65,8 @@ func TestSendOK(t *testing.T) {
 	if len(d.calls) != 1 {
 		t.Fatalf("deliverer called %d times", len(d.calls))
 	}
-	// uid 必须转成十进制字符串交给 ingress,和 raw header 的约定一致。
-	if got := d.calls[0]; got.Sender != "1001" || got.Conv != "c1" || got.Cmid != "m1" {
+	// uid 必须转成十进制字符串交给 ingress,和 raw header 的约定一致;device 原样传递。
+	if got := d.calls[0]; got.Sender != "1001" || got.Device != "ios" || got.Conv != "c1" || got.Cmid != "m1" {
 		t.Fatalf("outbound = %+v", got)
 	}
 }

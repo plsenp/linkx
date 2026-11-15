@@ -54,10 +54,11 @@ func (c *Client) Send(ctx context.Context, m deliver.Outbound) (deliver.Result, 
 	}
 
 	resp, err := c.svc.Send(ctx, &ingressv1.SendRequest{
-		Uid:  uid,
-		Conv: m.Conv,
-		Cmid: m.Cmid,
-		Body: m.Body,
+		Uid:    uid,
+		Device: m.Device,
+		Conv:   m.Conv,
+		Cmid:   m.Cmid,
+		Body:   m.Body,
 	})
 	if err != nil {
 		return deliver.Result{}, err

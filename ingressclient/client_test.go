@@ -18,11 +18,13 @@ import (
 )
 
 type fakeDeliverer struct {
-	res deliver.Result
-	err error
+	calls []deliver.Outbound
+	res   deliver.Result
+	err   error
 }
 
-func (f *fakeDeliverer) Send(_ context.Context, _ deliver.Outbound) (deliver.Result, error) {
+func (f *fakeDeliverer) Send(_ context.Context, m deliver.Outbound) (deliver.Result, error) {
+	f.calls = append(f.calls, m)
 	return f.res, f.err
 }
 
@@ -54,17 +56,21 @@ func start(t *testing.T, d *fakeDeliverer, v ingress.Validator) *Client {
 }
 
 func outbound() deliver.Outbound {
-	return deliver.Outbound{Conv: "c1", Sender: "1001", Cmid: "m1", Body: []byte("hi")}
+	return deliver.Outbound{Conv: "c1", Sender: "1001", Device: "android", Cmid: "m1", Body: []byte("hi")}
 }
 
 func TestSendOK(t *testing.T) {
-	c := start(t, &fakeDeliverer{res: deliver.Result{Seq: 42, Dup: true}}, nil)
+	d := &fakeDeliverer{res: deliver.Result{Seq: 42, Dup: true}}
+	c := start(t, d, nil)
 	res, err := c.Send(context.Background(), outbound())
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	if res.Seq != 42 || !res.Dup || res.Busi != nil {
 		t.Fatalf("result = %+v, want seq 42 dup", res)
+	}
+	if len(d.calls) != 1 || d.calls[0].Device != "android" {
+		t.Fatalf("calls = %+v, want device android", d.calls)
 	}
 }
 

@@ -105,6 +105,7 @@ func (s *Service) Send(ctx context.Context, req *ingressv1.SendRequest) (*ingres
 	res, err := s.d.Send(ctx, deliver.Outbound{
 		Conv:   req.GetConv(),
 		Sender: strconv.FormatInt(req.GetUid(), 10),
+		Device: req.GetDevice(),
 		Cmid:   req.GetCmid(),
 		Body:   req.GetBody(),
 	})

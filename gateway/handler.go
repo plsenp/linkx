@@ -181,6 +181,7 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 	res, err := h.sender.Send(ctx, Outbound{
 		Conv:   req.Conv,
 		Sender: strconv.FormatInt(c.UID(), 10),
+		Device: c.Device(),
 		Cmid:   req.Cmid,
 		Body:   req.Body,
 	})

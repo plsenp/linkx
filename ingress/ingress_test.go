@@ -7,20 +7,20 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/plsenp/linkx/gateway"
+	"github.com/plsenp/linkx/deliver"
 )
 
 func testIngress() *Ingress {
 	return &Ingress{
 		prefix:  "_INBOX.linkx.test",
 		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		waiters: make(map[string]chan gateway.Result),
+		waiters: make(map[string]chan deliver.Result),
 	}
 }
 
 func TestOnReplyDispatchesByRequestID(t *testing.T) {
 	i := testIngress()
-	ch := make(chan gateway.Result, 1)
+	ch := make(chan deliver.Result, 1)
 	i.waiters["7"] = ch
 
 	i.onReply(&nats.Msg{
@@ -40,7 +40,7 @@ func TestOnReplyDispatchesByRequestID(t *testing.T) {
 
 func TestOnReplyMarksInvalidStatus(t *testing.T) {
 	i := testIngress()
-	ch := make(chan gateway.Result, 1)
+	ch := make(chan deliver.Result, 1)
 	i.waiters["1"] = ch
 
 	i.onReply(&nats.Msg{
@@ -59,7 +59,7 @@ func TestOnReplyIgnoresLateOrUnknown(t *testing.T) {
 	// subject 不在前缀下,直接丢弃。
 	i.onReply(&nats.Msg{Subject: "other.subject", Data: []byte(`{"st":0,"seq":1}`)})
 	// 畸形 payload:记录日志后丢弃。
-	ch := make(chan gateway.Result, 1)
+	ch := make(chan deliver.Result, 1)
 	i.waiters["5"] = ch
 	i.onReply(&nats.Msg{Subject: "_INBOX.linkx.test.5", Data: []byte(`not json`)})
 

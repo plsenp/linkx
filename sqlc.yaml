@@ -17,3 +17,18 @@ sql:
         emit_empty_slices: true
         # 表列全是 NOT NULL,不生成 pgtype 包装。
         emit_pointers_for_null_types: false
+
+  # 会话状态。单独一条是为了生成到自己的包:两套查询混在一个包里,
+  # 会逼着 ingress 的校验代码 import sequencer 的类型。
+  - engine: "postgresql"
+    schema:
+      - "migrations/0003_conv.sql"
+    queries:
+      - "conv/queries"
+    gen:
+      go:
+        package: "convgen"
+        out: "conv/convgen"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        emit_pointers_for_null_types: false

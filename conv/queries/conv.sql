@@ -1,0 +1,80 @@
+-- conv 包的静态查询。
+--
+-- 参数一律用 sqlc.arg 显式命名:不写会生成 dollar_1 / Dollar_2 这种,
+-- 读调用处时对不上语义。
+--
+-- 写接口统一返回受影响行数(:execrows),让调用方能区分
+-- 「改成功了」和「这条记录本来就不在期望的状态」。
+
+-- name: LoadMemberView :one
+-- 一次往返拿到「会话状态 + 我的成员状态」。校验热路径只打这一条。
+--
+-- 用 LEFT JOIN 而不是两次查询:群存在但我不是成员(最常见的一种拒绝)
+-- 也必须一次拿到,否则要多打一次库才能回 NOT_IN_GROUP。
+--
+-- member_state = 0 是哨兵值,表示没有任何成员记录。真实的 state 从 1 起,
+-- 所以不用 pgtype 包装也不会混淆。
+SELECT
+    c.state                              AS conv_state,
+    COALESCE(m.state, 0)::smallint        AS member_state,
+    COALESCE(m.muted_until, 0)::bigint    AS muted_until,
+    COALESCE(m.role, 0)::smallint         AS role
+FROM conv c
+LEFT JOIN conv_member m
+       ON m.conv_id = c.conv_id AND m.uid = sqlc.arg(uid)
+WHERE c.conv_id = sqlc.arg(conv_id);
+
+-- name: IsBanned :one
+-- 封禁判断放在 SQL 里:until_ts = 0 永久,> now 临时未到期。
+-- 已过期的行留着不删,作为历史,所以这里必须带时间条件。
+SELECT EXISTS (
+    SELECT 1 FROM user_ban
+    WHERE uid = sqlc.arg(uid)
+      AND (until_ts = 0 OR until_ts > sqlc.arg(now_ms))
+) AS banned;
+
+-- name: CreateConv :execrows
+-- 已存在时不覆盖:重复建群返回 0 行,由调用方决定报错还是忽略。
+INSERT INTO conv (conv_id, state, owner_uid, created_ts)
+VALUES (sqlc.arg(conv_id), 1, sqlc.arg(owner_uid), sqlc.arg(created_ts))
+ON CONFLICT (conv_id) DO NOTHING;
+
+-- name: DissolveConv :execrows
+-- 只允许从「正常」转「已解散」,重复解散返回 0 行。
+UPDATE conv
+SET state = 2
+WHERE conv_id = sqlc.arg(conv_id) AND state = 1;
+
+-- name: AddMember :exec
+-- 重新入群时把 state 拉回在群、并清掉禁言:禁言是针对「在群期间」的惩罚,
+-- 不该被新一次加入继承。joined_ts 更新为本次入群时间。
+INSERT INTO conv_member (conv_id, uid, role, state, muted_until, joined_ts)
+VALUES (sqlc.arg(conv_id), sqlc.arg(uid), sqlc.arg(role), 1, 0, sqlc.arg(joined_ts))
+ON CONFLICT (conv_id, uid) DO UPDATE
+SET state       = 1,
+    role        = EXCLUDED.role,
+    muted_until = 0,
+    joined_ts   = EXCLUDED.joined_ts;
+
+-- name: RemoveMember :execrows
+-- state: 2=主动退群 3=被踢。只对「当前在群」的行生效,重复退群返回 0 行。
+UPDATE conv_member
+SET state = sqlc.arg(state)
+WHERE conv_id = sqlc.arg(conv_id) AND uid = sqlc.arg(uid) AND state = 1;
+
+-- name: SetMute :execrows
+-- until_ts 是截止时间戳。传 0 等价于解禁,不需要单独的 Unmute 语句。
+UPDATE conv_member
+SET muted_until = sqlc.arg(until_ts)
+WHERE conv_id = sqlc.arg(conv_id) AND uid = sqlc.arg(uid) AND state = 1;
+
+-- name: BanUser :exec
+INSERT INTO user_ban (uid, until_ts, reason, created_ts)
+VALUES (sqlc.arg(uid), sqlc.arg(until_ts), sqlc.arg(reason), sqlc.arg(created_ts))
+ON CONFLICT (uid) DO UPDATE
+SET until_ts   = EXCLUDED.until_ts,
+    reason     = EXCLUDED.reason,
+    created_ts = EXCLUDED.created_ts;
+
+-- name: UnbanUser :execrows
+DELETE FROM user_ban WHERE uid = sqlc.arg(uid);

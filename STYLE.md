@@ -43,7 +43,8 @@ for i := 0; i < b.N; i++ {
 ### 生成代码
 
 - proto 由 buf 生成,**就地**输出到 `proto/` 下(`.pb.go` 与 `.proto` 同目录)。
-- SQL 由 sqlc 生成到 `sequencer/adapter/pgstore/sqlcgen/`。
+- SQL 由 sqlc 生成到各模块自己的子包:`sequencer/adapter/pgstore/sqlcgen`、
+  `conv/convgen`。分开生成是为了让读的一方不被迫 import 写的一方的类型。
 - 生成物全部入库,构建与 CI 不依赖 buf / protoc / sqlc。
 - 改定义必须跑 `make gen` 并提交;生成目录不手改。
 
@@ -59,6 +60,17 @@ for i := 0; i < b.N; i++ {
 - **参数形状无法被 sqlc 推导的走驱动**(`store.go` 里的 `tx.Exec`)。目前只有
   `unnest` 批量 upsert 一条,注释里写明了原因。
 - 事务里两者共存:sqlc 的 `Queries.WithTx(tx)` 与手写 `tx.Exec` 看到同一个事务。
+
+## 业务状态
+
+- **一个状态只有一个写入方。** 会话状态归 `conv`,会话 seq 归 `pgstore`。别处只能读。
+  两个写入方意味着「校验读到的」和「变更提交的」可能不是同一份数据,而这种不一致
+  只会在线上以「退群后还能发消息」的形式出现。
+- **校验要区分「不该做」和「做不了」。** 前者返回业务拒绝(`BusiRejection`,调用方
+  不得重试),后者返回普通 error(调用方退避重试)。混在一种类型里,调用方只能靠猜;
+  猜错的后果是把一次数据库抖动变成用户消息的永久丢失。
+- **拒绝必须早于任何副作用。** 一旦写了 raw 或分配了 seq 再拒绝,会话流里就留下
+  客户端永远等不到的序号。所以校验是 `Send` 的第一步,不是它的回调或补偿。
 
 ## Commit
 

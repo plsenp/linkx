@@ -1,5 +1,5 @@
 // Command core 是形态 A 的核心进程:ingress + sequencer 打包在一个进程里,
-// 对网关暴露 MessageService。
+// 对网关暴露 IngressService。
 //
 // store 与 pusher 还没实现,留了装配位置(见 README 的"两种部署形态")。
 //
@@ -24,6 +24,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/ingress"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
@@ -126,14 +127,25 @@ func run(path string) error {
 	errCh := make(chan error, 2)
 	go func() { errCh <- runner.Run(rootCtx) }()
 
-	// ---- gRPC:对网关暴露 MessageService ----
+	// ---- gRPC:对网关暴露 IngressService ----
 	lis, err := net.Listen("tcp", cfg.GRPCListen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
 	gs := grpc.NewServer()
+	var validator ingress.Validator
+	if cfg.validationOn() {
+		// 校验读的状态与 sequencer 的检查点共用同一个 pool,但是两套表、
+		// 两套查询,没有事务交叉。
+		validator = ingress.NewRules(ingress.RulesConfig{Status: conv.NewStore(pool)})
+	} else {
+		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
+		// 只在本地联调时关,不留成生产的默认值。
+		log.Warn("业务校验已关闭:所有消息跳过成员与封禁检查")
+	}
 	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
 		Deliverer:   ing,
+		Validator:   validator,
 		SendTimeout: cfg.SendTimeout.Std(),
 		Logger:      log,
 	}))
@@ -145,8 +157,10 @@ func run(path string) error {
 	defer stop()
 
 	var runErr error
+	drained := 0
 	select {
 	case err := <-errCh:
+		drained = 1
 		if err != nil && !errors.Is(err, context.Canceled) {
 			runErr = fmt.Errorf("subsystem exited: %w", err)
 		}
@@ -173,9 +187,13 @@ func run(path string) error {
 	runner.Close()
 	cancel()
 	// 等两个子系统确实退出,避免日志先于它们打印。
-	for i := 0; i < 2; i++ {
+	// 如果上面的 select 已经消费过一个子系统的退出事件,这里只等剩下的。
+	for i := 0; i < 2-drained; i++ {
 		select {
-		case <-errCh:
+		case err := <-errCh:
+			if runErr == nil && err != nil && !errors.Is(err, context.Canceled) {
+				runErr = fmt.Errorf("subsystem exited: %w", err)
+			}
 		case <-shutdownCtx.Done():
 			return runErr
 		}
@@ -202,6 +220,12 @@ type config struct {
 	SendTimeout     appconfig.Duration `json:"send_timeout"`
 	SessionTimeout  appconfig.Duration `json:"session_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
+
+	Validation struct {
+		// 用指针区分「没配」和「配了 false」。零值 false 会让忘记配的
+		// 部署静默跳过校验,那是最危险的方向。
+		Enabled *bool `json:"enabled"`
+	} `json:"validation"`
 
 	Sequencer struct {
 		DedupWindow      appconfig.Duration `json:"dedup_window"`
@@ -253,4 +277,9 @@ func (c *config) setDefaults() error {
 		return errors.New("instance_id 不能为空")
 	}
 	return nil
+}
+
+// On 表示是否开启业务校验。默认开启:忘配的部署应该是「严格」而不是「放行」。
+func (c *config) validationOn() bool {
+	return c.Validation.Enabled == nil || *c.Validation.Enabled
 }

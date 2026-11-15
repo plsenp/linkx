@@ -11,6 +11,9 @@
   "session_timeout": "10s",
   "shutdown_timeout": "15s",
   "log_level": "info",
+  "validation": {
+    "enabled": true
+  },
   "sequencer": {
     "dedup_window": "5m",
     "snapshot_interval": "4s",

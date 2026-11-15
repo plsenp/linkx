@@ -15,6 +15,8 @@ package conv_test
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"testing"
 	"time"
@@ -27,7 +29,10 @@ import (
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 )
 
-const schemaDDL = "../migrations/0003_conv.sql"
+const (
+	schemaDDL = "../migrations/0003_conv.sql"
+	outboxDDL = "../migrations/0004_outbox.sql"
+)
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
@@ -61,22 +66,26 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 	}
 	defer func() { _ = conn.Close(ctx) }()
 
-	b, err := os.ReadFile(schemaDDL)
-	if err != nil {
-		t.Fatalf("read %s: %v", schemaDDL, err)
+	for _, f := range []string{schemaDDL, outboxDDL} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		if _, err := conn.Exec(ctx, string(b)); err != nil {
+			t.Fatalf("exec %s: %v\n%s", f, err, b)
+		}
 	}
-	if _, err := conn.Exec(ctx, string(b)); err != nil {
-		t.Fatalf("exec schema: %v\n%s", err, b)
-	}
-	if _, err := conn.Exec(ctx, "TRUNCATE conv, conv_member, user_ban"); err != nil {
+	if _, err := conn.Exec(ctx, "TRUNCATE conv, conv_member, user_ban, conv_outbox"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 }
 
-// harness 把 Store 与 Rules 装在一起:生产里 Service 就是这么接的。
+// harness 把 Store / Rules / Service 装在一起:生产里 core 就是这么接的。
 type harness struct {
-	st *conv.Store
-	r  *ingress.Rules
+	pool *pgxpool.Pool
+	st   *conv.Store
+	r    *ingress.Rules
+	svc  *conv.Service
 }
 
 func newHarness(t *testing.T) harness {
@@ -84,7 +93,15 @@ func newHarness(t *testing.T) harness {
 	pool := testPool(t)
 	resetSchema(t, pool)
 	st := conv.NewStore(pool)
-	return harness{st: st, r: ingress.NewRules(ingress.RulesConfig{Status: st})}
+	return harness{
+		pool: pool,
+		st:   st,
+		r:    ingress.NewRules(ingress.RulesConfig{Status: st}),
+		svc: conv.NewService(conv.ServiceConfig{
+			Store:  st,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}),
+	}
 }
 
 func (h harness) send(t *testing.T, uid int64, convID string) error {
@@ -137,13 +154,13 @@ func TestRulesAgainstStore(t *testing.T) {
 	// 非成员被拒,且理由与「退群」不同。
 	h.wantReject(t, outsider, group, ingressv1.BusiCode_BUSI_CODE_NOT_IN_GROUP)
 
-	if err := h.st.AddMember(ctx, group, member, conv.RoleMember); err != nil {
+	if err := h.st.AddMember(ctx, group, owner, member); err != nil {
 		t.Fatalf("add member: %v", err)
 	}
 	h.wantPass(t, member, group)
 
 	// ---- 退群 ----
-	changed, err := h.st.RemoveMember(ctx, group, member, false)
+	changed, err := h.st.RemoveMember(ctx, group, member, member, false)
 	if err != nil || !changed {
 		t.Fatalf("remove member: changed=%v err=%v", changed, err)
 	}
@@ -152,18 +169,18 @@ func TestRulesAgainstStore(t *testing.T) {
 	h.wantReject(t, member, group, ingressv1.BusiCode_BUSI_CODE_NOT_IN_GROUP)
 
 	// 重复退群返回 false,不是错误。
-	if changed, err := h.st.RemoveMember(ctx, group, member, false); err != nil || changed {
+	if changed, err := h.st.RemoveMember(ctx, group, member, member, false); err != nil || changed {
 		t.Fatalf("second remove: changed=%v err=%v, want false/nil", changed, err)
 	}
 
 	// ---- 重新入群 ----
-	if err := h.st.AddMember(ctx, group, member, conv.RoleMember); err != nil {
+	if err := h.st.AddMember(ctx, group, owner, member); err != nil {
 		t.Fatalf("re-add member: %v", err)
 	}
 	h.wantPass(t, member, group)
 
 	// ---- 禁言 ----
-	if changed, err := h.st.SetMute(ctx, group, member, time.Now().Add(time.Minute)); err != nil || !changed {
+	if changed, err := h.st.SetMute(ctx, group, owner, member, time.Now().Add(time.Minute), ""); err != nil || !changed {
 		t.Fatalf("mute: changed=%v err=%v", changed, err)
 	}
 	h.wantReject(t, member, group, ingressv1.BusiCode_BUSI_CODE_MUTED)
@@ -172,32 +189,32 @@ func TestRulesAgainstStore(t *testing.T) {
 	h.wantPass(t, owner, group)
 
 	// 禁言到期即解除,不需要有人来解禁。
-	if changed, err := h.st.SetMute(ctx, group, member, time.Now().Add(-time.Second)); err != nil || !changed {
+	if changed, err := h.st.SetMute(ctx, group, owner, member, time.Now().Add(-time.Second), ""); err != nil || !changed {
 		t.Fatalf("expire mute: changed=%v err=%v", changed, err)
 	}
 	h.wantPass(t, member, group)
 
 	// 重新入群会清掉禁言:禁言是在群期间的惩罚,不该被新一次加入继承。
-	if changed, err := h.st.SetMute(ctx, group, member, time.Now().Add(time.Minute)); err != nil || !changed {
+	if changed, err := h.st.SetMute(ctx, group, owner, member, time.Now().Add(time.Minute), ""); err != nil || !changed {
 		t.Fatalf("mute again: changed=%v err=%v", changed, err)
 	}
-	if _, err := h.st.RemoveMember(ctx, group, member, true); err != nil {
+	if _, err := h.st.RemoveMember(ctx, group, owner, member, true); err != nil {
 		t.Fatalf("kick: %v", err)
 	}
-	if err := h.st.AddMember(ctx, group, member, conv.RoleMember); err != nil {
+	if err := h.st.AddMember(ctx, group, owner, member); err != nil {
 		t.Fatalf("re-add after kick: %v", err)
 	}
 	h.wantPass(t, member, group)
 
 	// ---- 解散 ----
-	if changed, err := h.st.DissolveConv(ctx, group); err != nil || !changed {
+	if changed, err := h.st.DissolveConv(ctx, group, owner); err != nil || !changed {
 		t.Fatalf("dissolve: changed=%v err=%v", changed, err)
 	}
 	h.wantReject(t, owner, group, ingressv1.BusiCode_BUSI_CODE_CONV_NOT_FOUND)
 	h.wantReject(t, member, group, ingressv1.BusiCode_BUSI_CODE_CONV_NOT_FOUND)
 
 	// 重复解散返回 false。
-	if changed, err := h.st.DissolveConv(ctx, group); err != nil || changed {
+	if changed, err := h.st.DissolveConv(ctx, group, owner); err != nil || changed {
 		t.Fatalf("second dissolve: changed=%v err=%v, want false/nil", changed, err)
 	}
 
@@ -272,7 +289,7 @@ func TestCreateConvConflict(t *testing.T) {
 	}
 	// 已解散的群不能靠 CreateConv 复活:那会让旧成员的状态变得含糊
 	// (行还在,state 却是 2)。要恢复就走明确的入群流程。
-	if changed, err := h.st.DissolveConv(ctx, "g:dup"); err != nil || !changed {
+	if changed, err := h.st.DissolveConv(ctx, "g:dup", 1); err != nil || !changed {
 		t.Fatalf("dissolve: changed=%v err=%v", changed, err)
 	}
 	if err := h.st.CreateConv(ctx, "g:dup", 1); !errors.Is(err, conv.ErrConvExists) {
@@ -288,7 +305,7 @@ func TestMuteRequiresActiveMember(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// 不在群里的人禁言没有意义,返回 false 而不是报错。
-	if changed, err := h.st.SetMute(ctx, "g:m", 999, time.Now().Add(time.Minute)); err != nil || changed {
+	if changed, err := h.st.SetMute(ctx, "g:m", 1, 999, time.Now().Add(time.Minute), ""); err != nil || changed {
 		t.Fatalf("mute non-member: changed=%v err=%v, want false/nil", changed, err)
 	}
 }

@@ -8,6 +8,7 @@
   "consumer_group": "linkx-sequencer",
   "instance_id": "core-1",
   "send_timeout": "5s",
+  "outbox_interval": "1s",
   "session_timeout": "10s",
   "shutdown_timeout": "15s",
   "log_level": "info",

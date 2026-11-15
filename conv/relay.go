@@ -1,0 +1,214 @@
+package conv
+
+import (
+	"context"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/plsenp/linkx/deliver"
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
+)
+
+// Deliverer 是 relay 需要的投递能力。*ingress.Ingress 满足它。
+//
+// 接口定义在这里而不是实现方,和 ingress.Service 的做法一致:
+// conv 不 import ingress,否则状态存储会和 Kafka/NATS 绑死。
+type Deliverer interface {
+	Send(ctx context.Context, m deliver.Outbound) (deliver.Result, error)
+}
+
+// OutboxStore 是 relay 需要的 outbox 能力。*Store 满足它。
+//
+// 定义成接口是为了让 relay 的单测不必拉起 PG:重试与幂等是这段代码最容易
+// 错的地方,而它们的验证只需要一个内存里的队列。
+type OutboxStore interface {
+	LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow, error)
+	MarkOutboxSent(ctx context.Context, id int64, sentMS int64) (bool, error)
+	MarkOutboxFailed(ctx context.Context, id int64, reason string) error
+	PruneOutbox(ctx context.Context, beforeMS int64) (int64, error)
+}
+
+// RelayConfig 是 outbox relay 的依赖。
+type RelayConfig struct {
+	Store   OutboxStore
+	Deliver Deliverer
+	// Interval 是扫描间隔,默认 1s。它是事件通知延迟的上界。
+	Interval time.Duration
+	// Batch 是单次扫描的条数,默认 200。
+	Batch int32
+	// Retain 是已投递记录的保留期,默认 24h。至少要覆盖「最慢的一次补投」,
+	// 否则一条长期失败的记录刚成功就被 prune 掉了。
+	Retain time.Duration
+	Logger *slog.Logger
+}
+
+// Relay 把 outbox 里的事件投递到 raw。
+//
+// 它是事务性 outbox 的消费端:状态变更与事件记录已经在一个事务里提交,
+// 这里只负责把记录搬到 Kafka。搬失败就重试,不会丢 —— 这也是为什么
+// 状态变更可以放心地不等 Kafka。
+//
+// 投递是幂等的:cmid 由 outbox id 派生,同一条记录重投多少次,
+// sequencer 都只会分配一个 seq。所以「投递成功但标记失败」只会导致
+// 一次多余的重投,不会产生两条消息。
+type Relay struct {
+	st       OutboxStore
+	d        Deliverer
+	interval time.Duration
+	batch    int32
+	retain   time.Duration
+	log      *slog.Logger
+}
+
+func NewRelay(cfg RelayConfig) *Relay {
+	if cfg.Interval <= 0 {
+		cfg.Interval = time.Second
+	}
+	if cfg.Batch <= 0 {
+		cfg.Batch = 200
+	}
+	if cfg.Retain <= 0 {
+		cfg.Retain = 24 * time.Hour
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Relay{
+		st:       cfg.Store,
+		d:        cfg.Deliver,
+		interval: cfg.Interval,
+		batch:    cfg.Batch,
+		retain:   cfg.Retain,
+		log:      cfg.Logger,
+	}
+}
+
+// Run 阻塞到 ctx 取消。取消后会做最后一次 drain:让已经在 outbox 里、
+// 但还没投递的事件有一个立刻出去的机会,而不是等下次启动。
+func (r *Relay) Run(ctx context.Context) error {
+	t := time.NewTicker(r.interval)
+	defer t.Stop()
+
+	// prune 不需要每次扫描都做,按时间摊到大约每小时一次。
+	pruneEvery := int(time.Hour / r.interval)
+	if pruneEvery < 1 {
+		pruneEvery = 1
+	}
+	ticks := 0
+
+	for {
+		select {
+		case <-ctx.Done():
+			// ctx 已经取消,最后一次 drain 要用独立 ctx,但要有上界,
+			// 否则关停会卡在投递超时上。
+			dctx, cancel := context.WithTimeout(context.Background(), 3*r.interval)
+			r.drain(dctx, true)
+			cancel()
+			return nil
+		case <-t.C:
+			r.drain(ctx, false)
+			ticks++
+			if ticks%pruneEvery == 0 {
+				r.prune(ctx)
+			}
+		}
+	}
+}
+
+// DrainOnce 投递一轮,返回本轮尝试的条数。
+//
+// 给测试和运维用:出问题时想立刻补投一次,不必等下一个 tick。
+func (r *Relay) DrainOnce(ctx context.Context) int {
+	return r.drain(ctx, true)
+}
+
+// drain 循环取批直到取空或出错。shutdown 为 true 时只投一轮:
+// 关停路径上不值得为了清空积压而无限循环。
+func (r *Relay) drain(ctx context.Context, shutdown bool) int {
+	n := 0
+	for {
+		rows, err := r.st.LoadUnsentOutbox(ctx, r.batch)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Error("outbox scan failed", "err", err)
+			}
+			return n
+		}
+		if len(rows) == 0 {
+			return n
+		}
+
+		for _, row := range rows {
+			if ctx.Err() != nil {
+				return n
+			}
+			r.deliverOne(ctx, row)
+			n++
+		}
+
+		if shutdown || len(rows) < int(r.batch) {
+			return n
+		}
+	}
+}
+
+func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) {
+	evt := &convv1.ConvEvent{}
+	if err := proto.Unmarshal(row.Payload, evt); err != nil {
+		// payload 是我们自己刚写进 outbox 的,解不开说明写入逻辑有 bug。
+		// 重试不会变好,所以打 Error 让 attempts 一路涨上去,便于发现。
+		r.log.Error("outbox payload undecodable",
+			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts, "err", err)
+		r.fail(ctx, row.ID, err.Error())
+		return
+	}
+
+	_, err := r.d.Send(ctx, deliver.Outbound{
+		Kind:   deliver.KindConvEvent,
+		Conv:   row.ConvID,
+		Sender: strconv.FormatInt(evt.GetActorUid(), 10),
+		Cmid:   EventCmid(row.ID),
+		Body:   row.Payload,
+	})
+	if err != nil {
+		r.log.Warn("outbox delivery failed, will retry",
+			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts, "err", err)
+		r.fail(ctx, row.ID, err.Error())
+		return
+	}
+
+	if _, err := r.st.MarkOutboxSent(ctx, row.ID, time.Now().UnixMilli()); err != nil {
+		// 消息已经进了 raw。标记失败只会让它重投一次,幂等,不是故障。
+		r.log.Warn("outbox mark-sent failed, will redeliver", "id", row.ID, "err", err)
+	}
+}
+
+func (r *Relay) fail(ctx context.Context, id int64, reason string) {
+	// 用独立 ctx:投递失败往往就是 ctx 到期,拿它去写库会立刻再失败一次。
+	wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.st.MarkOutboxFailed(wctx, id, reason); err != nil {
+		r.log.Error("outbox mark-failed failed", "id", id, "err", err)
+	}
+}
+
+func (r *Relay) prune(ctx context.Context) {
+	before := time.Now().Add(-r.retain).UnixMilli()
+	n, err := r.st.PruneOutbox(ctx, before)
+	if err != nil {
+		r.log.Error("outbox prune failed", "err", err)
+		return
+	}
+	if n > 0 {
+		r.log.Info("outbox pruned", "rows", n)
+	}
+}
+
+// EventCmid 由 outbox id 派生幂等键。同一个 id 永远是同一个 cmid,
+// 这是「重复投递不会产生两条消息」的全部依据。
+func EventCmid(id int64) string {
+	return "evt-" + strconv.FormatInt(id, 10)
+}

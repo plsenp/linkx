@@ -1,0 +1,124 @@
+syntax = "proto3";
+
+// 会话管理:谁能进群、谁被禁言、群还在不在。
+//
+// 为什么单独一个服务,而不是塞进 IngressService:
+// 这些是低频的管理操作,走的是「先改状态、再投影事件」的路径;
+// IngressService.Send 是每条消息都要过的热路径。两者合在一起,
+// 会让投递的部署节奏被管理接口的需求拖住。
+//
+// 但它仍然和 ingress 部署在同一个进程(形态 A 的 core):校验读的就是
+// 这里写的状态,分开布署只会把一次本地查询变成一次 RPC。
+
+package linkx.conv.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/conv/v1;convv1";
+
+// ConvEventType 是状态变更的种类。值会进消息流,客户端按它渲染
+// 「X 加入群聊」「X 被移出群聊」这类提示。
+enum ConvEventType {
+  CONV_EVENT_TYPE_UNSPECIFIED = 0;
+  CONV_EVENT_TYPE_DISSOLVED = 1;       // 群解散
+  CONV_EVENT_TYPE_MEMBER_JOINED = 2;   // 有人入群
+  CONV_EVENT_TYPE_MEMBER_LEFT = 3;     // 有人主动退群
+  CONV_EVENT_TYPE_MEMBER_KICKED = 4;   // 有人被移出
+  CONV_EVENT_TYPE_MEMBER_MUTED = 5;    // 有人被禁言
+  CONV_EVENT_TYPE_MEMBER_UNMUTED = 6;  // 有人被解除禁言
+}
+
+// ConvEvent 是状态变更在消息流里的投影。
+//
+// 它被序列化后作为 raw 的 body 投递,sequencer 照常分配 seq,store 落库。
+// raw 记录带 kind=conv_event header,下游据此区分它与用户消息。
+//
+// 事件只是通知,不是状态。客户端要判断「我现在能不能发消息」必须查状态 ——
+// 事件可能晚到,也可能因为消息流保留期到期而消失。反过来,状态永远不会
+// 从这里重建:那样校验就会滞后于消息流,退群之后还能发消息。
+message ConvEvent {
+  ConvEventType type = 1;
+  string conv_id = 2;
+  // actor_uid 是发起者。自己退群时它等于 target_uid。
+  int64 actor_uid = 3;
+  // target_uid 是被操作的人。群解散时它与 actor_uid 相同。
+  int64 target_uid = 4;
+  int64 at_ms = 5;
+  // until_ms 只在禁言时有意义,是解禁的毫秒时间戳。
+  int64 until_ms = 6;
+  // reason 是给用户看的短文案,不参与判定。
+  string reason = 7;
+}
+
+message CreateConvRequest {
+  // conv_id 由调用方生成。群 id 不要用 "p:" 前缀,那会被当作单聊。
+  string conv_id = 1;
+  int64 owner_uid = 2;
+}
+
+message CreateConvResponse {}
+
+message DissolveConvRequest {
+  string conv_id = 1;
+  int64 actor_uid = 2;
+}
+
+message DissolveConvResponse {}
+
+message AddMemberRequest {
+  string conv_id = 1;
+  int64 actor_uid = 2;
+  int64 uid = 3;
+}
+
+message AddMemberResponse {}
+
+message RemoveMemberRequest {
+  string conv_id = 1;
+  int64 actor_uid = 2;
+  int64 uid = 3;
+}
+
+message RemoveMemberResponse {}
+
+message MuteMemberRequest {
+  string conv_id = 1;
+  int64 actor_uid = 2;
+  int64 uid = 3;
+  // until_ms 为零表示解除禁言 —— 不需要单独的 Unmute 接口,
+  // 和数据库里「0 = 未禁言」的表示一致。
+  int64 until_ms = 4;
+  string reason = 5;
+}
+
+message MuteMemberResponse {}
+
+message BanUserRequest {
+  int64 uid = 1;
+  // until_ms 为零表示永久封禁。
+  int64 until_ms = 2;
+  string reason = 3;
+}
+
+message BanUserResponse {}
+
+message UnbanUserRequest {
+  int64 uid = 1;
+}
+
+message UnbanUserResponse {}
+
+// ConvService 是会话状态的写入口。它是这些状态的唯一写入方。
+//
+// 错误用 gRPC status codes,不用 oneof:调用方是内部服务,标准语义
+// (NotFound / PermissionDenied / FailedPrecondition / Unavailable)
+// 已经能区分「终态」和「可重试」。热路径的 IngressService.Send 用 oneof
+// 是因为客户端需要精确的业务码来做 UI 分支,这里不需要。
+service ConvService {
+  rpc CreateConv(CreateConvRequest) returns (CreateConvResponse);
+  rpc DissolveConv(DissolveConvRequest) returns (DissolveConvResponse);
+  rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
+  // RemoveMember:actor_uid == uid 是主动退群,否则是踢人(需要管理员)。
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+  rpc MuteMember(MuteMemberRequest) returns (MuteMemberResponse);
+  rpc BanUser(BanUserRequest) returns (BanUserResponse);
+  rpc UnbanUser(UnbanUserRequest) returns (UnbanUserResponse);
+}

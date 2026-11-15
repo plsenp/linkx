@@ -23,6 +23,7 @@ sql:
   - engine: "postgresql"
     schema:
       - "migrations/0003_conv.sql"
+      - "migrations/0004_outbox.sql"
     queries:
       - "conv/queries"
     gen:

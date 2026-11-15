@@ -13,6 +13,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 会话与成员的状态值,与 migrations/0003_conv.sql 的 CHECK 约束一一对应。
@@ -44,6 +45,13 @@ var (
 
 	// ErrConvExists 表示建群时会话已存在。
 	ErrConvExists = errors.New("conv: conversation already exists")
+
+	// ErrConvGone 表示会话存在但已解散。与 ErrConvNotFound 分开,
+	// 是为了让调用方能给出「群已解散」而不是「群不存在」。
+	ErrConvGone = errors.New("conv: conversation is dissolved")
+
+	// ErrNotActive 表示目标用户在会话里不在群(从没进过、退群或被踢)。
+	ErrNotActive = errors.New("conv: user is not an active member")
 )
 
 // MemberView 是校验一次所需的全部状态,由一次查询取得。
@@ -60,6 +68,12 @@ func (v MemberView) Active() bool { return v.MemberState == MemberActive }
 // HasRecord 表示该用户在会话里有过成员记录(在群、已退群或被踢)。
 // 用它区分「从没进过这个群」和「进过但已经不在了」,两者的拒绝文案可以不同。
 func (v MemberView) HasRecord() bool { return v.MemberState != memberNone }
+
+// zeroTime 表示「不设截止时间」:禁言传它等于解禁,封禁传它等于永久。
+// 两种语义共用同一个零值,因为数据库里的表示就是 0。
+var zeroTime time.Time
+
+func msTime(ms int64) time.Time { return time.UnixMilli(ms) }
 
 // PairPrefix 是单聊 conv_id 的前缀。
 //

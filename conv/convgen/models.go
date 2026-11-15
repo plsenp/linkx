@@ -24,6 +24,20 @@ type ConvMember struct {
 	JoinedTs   int64
 }
 
+type ConvOutbox struct {
+	ID     int64
+	ConvID string
+	Kind   int16
+	// linkx.conv.v1.ConvEvent 的 protobuf 编码。relay 原样作为 raw 的 body 投递
+	Payload   []byte
+	CreatedTs int64
+	// 投递成功的时间戳;0 表示待投递。重复投递不会产生两条消息:cmid = evt-<id>
+	SentTs   int64
+	Attempts int32
+	// 最近一次投递失败的原因。成功投递时清空
+	LastError string
+}
+
 type UserBan struct {
 	Uid int64
 	// 0=永久;>now=临时封禁;<=now 且非 0=已过期。判断放在 SQL 里,避免各处重复写时间比较

@@ -9,10 +9,19 @@
 proto/
   buf.yaml                    模块根、lint 与 breaking 规则
   buf.gen.yaml                生成配置
-  linkx/gateway/v1/
-    gateway.proto
-    gateway.pb.go             ← make proto 生成,入库
+  linkx/
+    gateway/v1/               客户端 ↔ 网关的线上协议(帧 payload)
+    ingress/v1/               网关 ↔ ingress 的服务间契约
+    conv/v1/                  会话管理接口 + 会话事件消息
 ```
+
+三者分开不是因为「一个服务一个 proto」的教条,而是它们的变更节奏不同:
+`gateway.proto` 一改就要求客户端升级,`conv.proto` 主要影响内部调用方。
+放进同一个文件会让每次加个管理接口都触发客户端的兼容性检查。
+
+`conv.proto` 里除了 RPC,还有 `ConvEvent` —— 它不是 RPC 参数,而是被
+relay 投进 raw 的消息体。放在一起是因为事件类型与会话状态强相关:
+加一个状态变更操作,通常同时要加一个事件类型。
 
 路径刻意做成 `<org>/<service>/<version>` 的形状:以后要把 proto 拆到独立仓库
 或推到 buf.build registry 时,目录结构可以直接对应,不用重排。

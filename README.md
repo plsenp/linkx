@@ -9,6 +9,7 @@ IM / 游戏向的长连接消息接入链路:长连接网关 → 消息服务 �
 gateway ──gRPC──> core(形态 A)
                     ├─ ingress   校验(前置) + 写 raw(64 分区, key = conv_id)
                     │     └─ 读 conv 状态:会话 / 成员 / 封禁
+                    ├─ conv      ConvService(状态写入)+ relay(outbox → raw)
                     ├─ sequencer 去重 + 会话内 seq
                     ├─ store     落库(未实现)
                     └─ pusher    下行推送(未实现)
@@ -38,7 +39,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 |---|---|---|
 | `gateway/` | 长连接接入:认证、协议、ack、心跳 | 可用,无下行推送 |
 | `ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
-| `conv/` | 会话状态:会话 / 成员 / 封禁的唯一写入方 | 可用,无管理接口 |
+| `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
 | `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
@@ -55,7 +56,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 
 - Kafka:raw 与 kafka-seq 各 64 分区,分区数必须一致。raw 需要
   `message.timestamp.type=LogAppendTime`、`cleanup.policy=delete`、保留 ≥72h。
-- PostgreSQL:`migrations/` 里的六张表(sequencer 三张 + 会话三张)+ 64 行 seed。
+- PostgreSQL:`migrations/` 里的七张表(sequencer 三张 + 会话三张 + outbox)+ 64 行 seed。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
 
@@ -66,6 +67,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 psql "$PG_DSN" -f migrations/0001_init.sql
 psql "$PG_DSN" -f migrations/0002_seed_partitions.sql
 psql "$PG_DSN" -f migrations/0003_conv.sql
+psql "$PG_DSN" -f migrations/0004_outbox.sql
 
 # 2. core:先起,把 gRPC 端口准备好
 cd cmd/core
@@ -146,6 +148,37 @@ sequencer 的核心不变量是「输出只依赖 raw 记录」。如果它在�
 校验读事务提交后的状态,read-your-writes 成立;时间线上的「X 退群」是投影,
 晚到不影响正确性。
 
+### 写入路径
+
+`ConvService` 是状态的唯一写入口。它不直接写 raw,而是走事务性 outbox:
+
+```
+ConvService.AddMember
+  └─ 一个 PG 事务:{ 改 conv_member  +  INSERT conv_outbox }   ← 同时提交
+  └─ Relay(每 1s):扫未投递的 outbox → 写 raw → 等 seq → 标记 sent
+```
+
+三条性质由这个结构保证:
+
+| 事故 | 为什么不会发生 |
+|---|---|
+| 状态变了但通知丢了 | 事件在同一个事务里,提交成功就一定有记录,relay 无限重试 |
+| 通知发了但状态没变 | 状态先写,事务没提交就没有记录 |
+| 重投产生两条消息 | `cmid = evt-<outbox id>`,sequencer 按 cmid 去重 |
+
+**`kind` header 一路透传**。`deliver.Outbound.Kind` → raw header →
+`OutboxRow.Kind` → kafka-seq header。下游靠它区分用户消息与
+`linkx.conv.v1.ConvEvent`。这个字段只能由进程内设置,gateway 的
+`SendRequest` 没有对应字段,客户端无法伪造事件往消息流里注入「X 退群了」。
+
+**事件占 seq**,和用户消息在同一条时间线上。所以一次退群会让会话的 seq 前进
+一格。这是有意的:客户端按 seq 排序渲染时间线,事件必须在这个序列里。
+
+**没有同步投递**。状态提交后不等 Kafka,relay 的扫描间隔(默认 1s)就是通知
+延迟的上界。代价是极端情况下同一会话的两次变更可能乱序到达
+(前一条投递失败、后一条成功,失败的由 relay 补投时排到了后面)。管理操作是
+低频的,而且客户端应以状态为准 —— 接受。
+
 ### 已知限制
 
 - **重试与状态变更的竞态**。消息已拿到 seq 但 ack 丢了,之后用户退群,他重发
@@ -155,8 +188,14 @@ sequencer 的核心不变量是「输出只依赖 raw 记录」。如果它在�
 - **没有缓存**。每条消息查 1~2 次 PG。单实例 1 万 QPS 就是 1~2 万 QPS 的简单
   查询,单机 PG 能扛。加缓存必须同时解决跨实例失效:状态由某个实例写入,
   校验分散在所有实例,否则「退群后还能发消息」的窗口就等于 TTL。
-- **没有管理接口**。`conv.Store` 的写方法目前只有集成测试在调,加群/退群/
-  禁言还没有 gRPC 入口——那是会话服务,不是投递路径的一部分。
+- **权限判定的 TOCTOU 窗口**。`ConvService` 先读 actor 的角色再写,两步不在
+  一个事务里。检查完到写入之间角色被降级,操作仍然会成功。管理操作低频,
+  角色变更接口也少,不值得为此加行锁。
+- **群主不能退群**。退群会让群失去所有者,而「转让群主」还没实现。当前返回
+  `FailedPrecondition`,要求先转让或解散。
+- **`ConvService` 没有鉴权**。假设内网可信,任何能连上 gRPC 的调用方都能以
+  任意 uid 建群、踢人。上生产前要加 mTLS 或调用方身份校验。
+
 
 
 ## 代码生成
@@ -186,7 +225,11 @@ go test -race ./...
 - `gateway`:用 gwx 的内存引擎驱动 Handler,覆盖认证、顶号、超时关连接。
 - `ingress` 的 Service:校验拒绝必须先于投递、oneof 与错误映射(ingressclient 用 bufconn 起真 gRPC)。
 - `ingress` 的 Rules:表驱动覆盖每条规则,含「合法单聊不查库」与「状态查询失败必须可重试」。
-- `pgstore` / `conv`:集成测试,需要 `PG_TEST_DSN`,没配置时 skip。
+- `conv` 的 Relay:内存 fake,覆盖重投与幂等(两次投递的 cmid 必须相同)。
+- `conv` 的管理接口与 outbox:集成测试,需要 `PG_TEST_DSN`,没配置时 skip。
+  权限矩阵逐条验证「被拒绝后状态确实没变」;`TestStateRollsBackWhenOutboxFails`
+  把 outbox 表改名制造写入失败,验证状态跟着回滚 —— 这条是 `inTx` 的存在理由。
+- `pgstore`:集成测试,同上。
 
 ## 文档
 

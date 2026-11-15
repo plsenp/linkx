@@ -27,6 +27,7 @@ import (
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/ingress"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
@@ -124,20 +125,26 @@ func run(path string) error {
 		}
 	}
 
-	errCh := make(chan error, 2)
+	// 三个子系统:sequencer、gRPC、outbox relay。
+	const subsystems = 3
+	errCh := make(chan error, subsystems)
 	go func() { errCh <- runner.Run(rootCtx) }()
 
-	// ---- gRPC:对网关暴露 IngressService ----
+	// ---- gRPC:对网关暴露 IngressService,对内部暴露 ConvService ----
 	lis, err := net.Listen("tcp", cfg.GRPCListen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
 	gs := grpc.NewServer()
+
+	// 校验读的状态与 ConvService 写的状态是同一个 Store:
+	// 分开实例化并不影响正确性(都落到同一个 PG),但会让「这里配了没」
+	// 多一个需要核对的地方。
+	convStore := conv.NewStore(pool)
+
 	var validator ingress.Validator
 	if cfg.validationOn() {
-		// 校验读的状态与 sequencer 的检查点共用同一个 pool,但是两套表、
-		// 两套查询,没有事务交叉。
-		validator = ingress.NewRules(ingress.RulesConfig{Status: conv.NewStore(pool)})
+		validator = ingress.NewRules(ingress.RulesConfig{Status: convStore})
 	} else {
 		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
 		// 只在本地联调时关,不留成生产的默认值。
@@ -149,9 +156,24 @@ func run(path string) error {
 		SendTimeout: cfg.SendTimeout.Std(),
 		Logger:      log,
 	}))
+	convv1.RegisterConvServiceServer(gs, conv.NewService(conv.ServiceConfig{
+		Store:  convStore,
+		Logger: log,
+	}))
 	go func() { errCh <- gs.Serve(lis) }()
 
-	log.Info("core started", "grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic)
+	// ---- outbox relay:把状态变更事件投到 raw ----
+	relay := conv.NewRelay(conv.RelayConfig{
+		Store:    convStore,
+		Deliver:  ing,
+		Interval: cfg.OutboxInterval.Std(),
+		Logger:   log,
+	})
+	go func() { errCh <- relay.Run(rootCtx) }()
+
+	log.Info("core started",
+		"grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic,
+		"validation", cfg.validationOn())
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -188,7 +210,7 @@ func run(path string) error {
 	cancel()
 	// 等两个子系统确实退出,避免日志先于它们打印。
 	// 如果上面的 select 已经消费过一个子系统的退出事件,这里只等剩下的。
-	for i := 0; i < 2-drained; i++ {
+	for i := 0; i < subsystems-drained; i++ {
 		select {
 		case err := <-errCh:
 			if runErr == nil && err != nil && !errors.Is(err, context.Canceled) {
@@ -218,6 +240,7 @@ type config struct {
 	InstanceID    string   `json:"instance_id"`
 
 	SendTimeout     appconfig.Duration `json:"send_timeout"`
+	OutboxInterval  appconfig.Duration `json:"outbox_interval"`
 	SessionTimeout  appconfig.Duration `json:"session_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 
@@ -255,6 +278,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.SendTimeout <= 0 {
 		c.SendTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.OutboxInterval <= 0 {
+		c.OutboxInterval = appconfig.Duration(time.Second)
 	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)

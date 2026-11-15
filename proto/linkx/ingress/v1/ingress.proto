@@ -1,17 +1,17 @@
 syntax = "proto3";
 
-// gateway 与消息服务之间的契约。
+// gateway 与 ingress 之间的契约。
+//
+// ingress 是"投递"这个用例的入口:校验(前置动作)→ 写 raw → 等 seq → 返回。
+// 校验不是独立服务,它只是 Send 内部的第一步 —— 更新校验规则靠滚动发布,
+// 不需要单独扩容或单独部署。
 //
 // 与 gateway.proto 分开定义:那个是「客户端 ↔ 网关」的线上协议,带帧头和
-// reply subject;这个是「网关 ↔ 消息服务」的 RPC 参数。两者字段长得像但语义
-// 不同,混用会把 ingress 的内部细节(比如 NATS 的 reply subject)泄漏到协议里。
-//
-// 形态 A(core 进程)与形态 B(独立 ingress 服务)实现同一个 service,
-// gateway 的 client 代码不区分。
+// reply subject;这个是「网关 ↔ ingress」的服务间契约。
 
-package linkx.message.v1;
+package linkx.ingress.v1;
 
-option go_package = "github.com/plsenp/linkx/proto/linkx/message/v1;messagev1";
+option go_package = "github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1";
 
 // SendRequest 是网关已经完成认证后转交的上行消息。
 message SendRequest {
@@ -31,8 +31,8 @@ message SendAck {
   bool dup = 2;
 }
 
-// BusiCode 是业务拒绝码。它与传输层的 ErrorCode 分开:前者由消息服务判定,
-// 后者由网关判定,两者的重试语义不同。
+// BusiCode 是业务拒绝码。它与传输层的 ErrorCode 分开:前者由 ingress 的
+// 校验步骤判定,后者由网关判定,两者的重试语义不同。
 enum BusiCode {
   BUSI_CODE_UNSPECIFIED = 0;
   BUSI_CODE_NOT_IN_GROUP = 1;   // 发送者不在会话里
@@ -49,7 +49,7 @@ message BusiError {
 // SendResponse 用 oneof 区分「成功」与「业务拒绝」。
 //
 // 业务拒绝必须是正常返回,不能是 gRPC status:网关要能区分「这条不该重发」
-// 和「core 调不通、应该退避重试」。混在 status 里就分不出来了。
+// 和「ingress 调不通、应该退避重试」。混在 status 里就分不出来了。
 message SendResponse {
   oneof result {
     SendAck ok = 1;
@@ -57,10 +57,10 @@ message SendResponse {
   }
 }
 
-service MessageService {
-  // Send 是同步的:写 raw、等 sequencer 回 seq、返回。
+service IngressService {
+  // Send 是同步的:校验 → 写 raw → 等 sequencer 回 seq → 返回。
   // 失败语义:
-  //   - gRPC status:传输/内部故障,调用方应退避重试(重试是安全的,cmid 幂等);
+  //   - gRPC status:传输/内部故障,调用方应退避重试(重试安全,cmid 幂等);
   //   - SendResponse.error:业务拒绝,调用方不得重试。
   rpc Send(SendRequest) returns (SendResponse);
 }

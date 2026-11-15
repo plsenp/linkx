@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/plsenp/linkx/gateway"
+	"github.com/plsenp/linkx/ingressclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/messageclient"
 )
 
 func main() {
@@ -42,7 +42,7 @@ func run(path string) error {
 	slog.SetDefault(log)
 
 	// 到消息服务的 gRPC 连接。它是长连接复用的,不是每客户端一条。
-	mc, err := messageclient.Dial(cfg.CoreAddr)
+	mc, err := ingressclient.Dial(cfg.CoreAddr)
 	if err != nil {
 		return err
 	}

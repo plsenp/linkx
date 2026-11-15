@@ -7,8 +7,7 @@ IM / 游戏向的长连接消息接入链路:长连接网关 → 消息服务 �
   │  WS / 裸 TCP
   ▼
 gateway ──gRPC──> core(形态 A)
-                    ├─ message   协议转换 + 业务校验(待接)
-                    ├─ ingress   写 raw(64 分区, key = conv_id)
+                    ├─ ingress   校验(前置) + 写 raw(64 分区, key = conv_id)
                     ├─ sequencer 去重 + 会话内 seq
                     ├─ store     落库(未实现)
                     └─ pusher    下行推送(未实现)
@@ -24,7 +23,7 @@ gateway ──gRPC──> core(形态 A)
 |---|---|---|
 | gateway | 独立进程 | 独立进程 |
 | ingress / sequencer / store / pusher | 一个 `core` 进程 | 各自独立 |
-| 网关怎么找下游 | `core_addr` | `core_addr` 指向 ingress 服务 |
+| 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
 gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`MessageService` 的
 proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
@@ -37,9 +36,8 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | 目录 | 内容 | 状态 |
 |---|---|---|
 | `gateway/` | 长连接接入:认证、协议、ack、心跳 | 可用,无下行推送 |
-| `message/` | `MessageService` 实现:协议转换、投递 | 可用,业务校验待接 |
-| `messageclient/` | 把 `MessageService` 包成 `gateway.Sender` | 可用 |
-| `ingress/` | 写 raw topic + 等 sequencer 的 seq 回复 | 可用 |
+| `ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用,校验待接 |
+| `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
 | `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
@@ -91,10 +89,14 @@ go run . -config gateway.json
   (4B 总长 + 1B ver + 1B cmd + 4B seq + 1B extLen + ext + payload),
   payload 是 protobuf。见 [`proto/linkx/gateway/v1/gateway.proto`](proto/linkx/gateway/v1/gateway.proto)。
   命令、错误码、协议版本见 [`gateway/README.md`](gateway/README.md)。
-- **gateway ↔ 消息服务**:gRPC,见
-  [`proto/linkx/message/v1/message.proto`](proto/linkx/message/v1/message.proto)。
+- **gateway ↔ ingress**:gRPC,见
+  [`proto/linkx/ingress/v1/ingress.proto`](proto/linkx/ingress/v1/ingress.proto)。
   业务拒绝走 `SendResponse.error`(正常返回),传输故障走 gRPC status ——
   两者的重试语义不同,不能混。
+
+`IngressService.Send` 是「校验 → 写 raw → 等 seq」的完整用例。校验是它的第一步,
+不是独立服务:规则变化靠滚动发布,校验必须早于任何写操作(一旦分配 seq 再拒绝,
+会话流里会留下空洞)。
 
 ## 代码生成
 
@@ -117,7 +119,7 @@ go test -race ./...
 
 - `sequencer`:15 个用例,含崩溃重放、僵尸栅栏、去重窗口、快照失败重试。
 - `gateway`:用 gwx 的内存引擎驱动 Handler,覆盖认证、顶号、超时关连接。
-- `message` / `messageclient`:用 bufconn 起真 gRPC,验证 oneof 与错误映射。
+- `ingress` 的 Service:校验拒绝必须先于投递、oneof 与错误映射(ingressclient 用 bufconn 起真 gRPC)。
 - `pgstore`:集成测试,需要 `PG_TEST_DSN`,没配置时 skip。
 
 ## 文档

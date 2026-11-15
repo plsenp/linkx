@@ -1,4 +1,4 @@
-package messageclient
+package ingressclient
 
 import (
 	"context"
@@ -12,9 +12,9 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/plsenp/linkx/deliver"
-	"github.com/plsenp/linkx/message"
+	"github.com/plsenp/linkx/ingress"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
-	messagev1 "github.com/plsenp/linkx/proto/linkx/message/v1"
+	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 )
 
 type fakeDeliverer struct {
@@ -27,13 +27,14 @@ func (f *fakeDeliverer) Send(_ context.Context, _ deliver.Outbound) (deliver.Res
 }
 
 // start 起一个真的 gRPC server(bufconn,不占端口),返回连到它的 client。
-// 这样就验证了 oneof 的编解码与错误映射,而不只是 client 的本地逻辑。
-func start(t *testing.T, d *fakeDeliverer) *Client {
+// 这样验证的是 oneof 的编解码与错误映射,而不只是 client 的本地逻辑。
+func start(t *testing.T, d *fakeDeliverer, v ingress.Validator) *Client {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	messagev1.RegisterMessageServiceServer(gs, message.NewServer(message.Config{
+	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
 		Deliverer: d,
+		Validator: v,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}))
 	go func() { _ = gs.Serve(lis) }()
@@ -57,7 +58,7 @@ func outbound() deliver.Outbound {
 }
 
 func TestSendOK(t *testing.T) {
-	c := start(t, &fakeDeliverer{res: deliver.Result{Seq: 42, Dup: true}})
+	c := start(t, &fakeDeliverer{res: deliver.Result{Seq: 42, Dup: true}}, nil)
 	res, err := c.Send(context.Background(), outbound())
 	if err != nil {
 		t.Fatalf("send: %v", err)
@@ -67,16 +68,40 @@ func TestSendOK(t *testing.T) {
 	}
 }
 
+// rejectingValidator 让服务端返回业务拒绝,验证 oneof 的往返。
+type rejectingValidator struct{ code ingressv1.BusiCode }
+
+func (r rejectingValidator) Validate(context.Context, *ingressv1.SendRequest) error {
+	return &ingress.BusiRejection{Code: r.code, Msg: "rejected"}
+}
+
+func TestBusiErrorRoundTrip(t *testing.T) {
+	c := start(t, &fakeDeliverer{}, rejectingValidator{
+		code: ingressv1.BusiCode_BUSI_CODE_MUTED,
+	})
+	res, err := c.Send(context.Background(), outbound())
+	if err != nil {
+		t.Fatalf("business rejection must not surface as an error: %v", err)
+	}
+	if res.Busi == nil {
+		t.Fatal("expected Busi, got nil")
+	}
+	// client 已经把 BusiCode 翻成网关协议的错误码。
+	if res.Busi.Code != int32(gatewayv1.ErrorCode_ERROR_CODE_MUTED) {
+		t.Fatalf("code = %v, want MUTED", gatewayv1.ErrorCode(res.Busi.Code))
+	}
+}
+
 func TestBusiToGatewayCode(t *testing.T) {
 	cases := []struct {
-		in   messagev1.BusiCode
+		in   ingressv1.BusiCode
 		want gatewayv1.ErrorCode
 	}{
-		{messagev1.BusiCode_BUSI_CODE_NOT_IN_GROUP, gatewayv1.ErrorCode_ERROR_CODE_NOT_IN_GROUP},
-		{messagev1.BusiCode_BUSI_CODE_MUTED, gatewayv1.ErrorCode_ERROR_CODE_MUTED},
-		{messagev1.BusiCode_BUSI_CODE_BLOCKED, gatewayv1.ErrorCode_ERROR_CODE_BLOCKED},
-		{messagev1.BusiCode_BUSI_CODE_CONV_NOT_FOUND, gatewayv1.ErrorCode_ERROR_CODE_CONV_NOT_FOUND},
-		{messagev1.BusiCode_BUSI_CODE_UNSPECIFIED, gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST},
+		{ingressv1.BusiCode_BUSI_CODE_NOT_IN_GROUP, gatewayv1.ErrorCode_ERROR_CODE_NOT_IN_GROUP},
+		{ingressv1.BusiCode_BUSI_CODE_MUTED, gatewayv1.ErrorCode_ERROR_CODE_MUTED},
+		{ingressv1.BusiCode_BUSI_CODE_BLOCKED, gatewayv1.ErrorCode_ERROR_CODE_BLOCKED},
+		{ingressv1.BusiCode_BUSI_CODE_CONV_NOT_FOUND, gatewayv1.ErrorCode_ERROR_CODE_CONV_NOT_FOUND},
+		{ingressv1.BusiCode_BUSI_CODE_UNSPECIFIED, gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST},
 	}
 	for _, c := range cases {
 		if got := busiToGatewayCode(c.in); got != c.want {
@@ -86,7 +111,7 @@ func TestBusiToGatewayCode(t *testing.T) {
 }
 
 func TestDeliverFailureIsError(t *testing.T) {
-	c := start(t, &fakeDeliverer{err: context.DeadlineExceeded})
+	c := start(t, &fakeDeliverer{err: context.DeadlineExceeded}, nil)
 	// 服务端把投递失败包成 Unavailable;client 原样返回 error,
 	// gateway 会据此回 timeout 并关连接,客户端重发是安全的。
 	if _, err := c.Send(context.Background(), outbound()); err == nil {
@@ -95,7 +120,7 @@ func TestDeliverFailureIsError(t *testing.T) {
 }
 
 func TestInvalidSender(t *testing.T) {
-	c := start(t, &fakeDeliverer{})
+	c := start(t, &fakeDeliverer{}, nil)
 	m := outbound()
 	m.Sender = "not-a-number"
 	if _, err := c.Send(context.Background(), m); err == nil {

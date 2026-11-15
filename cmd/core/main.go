@@ -26,8 +26,7 @@ import (
 
 	"github.com/plsenp/linkx/ingress"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/message"
-	messagev1 "github.com/plsenp/linkx/proto/linkx/message/v1"
+	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
 	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
@@ -133,7 +132,7 @@ func run(path string) error {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
 	gs := grpc.NewServer()
-	messagev1.RegisterMessageServiceServer(gs, message.NewServer(message.Config{
+	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
 		Deliverer:   ing,
 		SendTimeout: cfg.SendTimeout.Std(),
 		Logger:      log,

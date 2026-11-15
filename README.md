@@ -11,7 +11,7 @@ gateway ──gRPC──> core(形态 A)
                     │     └─ 读 conv 状态:会话 / 成员 / 封禁
                     ├─ conv      ConvService(状态写入)+ relay(outbox → raw)
                     ├─ sequencer 去重 + 会话内 seq
-                    ├─ store     落库(未实现)
+                    ├─ store     消费 kafka-seq,落进 conv_msg
                     └─ pusher    下行推送(未实现)
                           │
                     raw ──┴──> kafka-seq
@@ -25,6 +25,7 @@ gateway ──gRPC──> core(形态 A)
 |---|---|---|
 | gateway | 独立进程 | 独立进程 |
 | ingress / sequencer / store / pusher | 一个 `core` 进程 | 各自独立 |
+| store 消费者 | core 里(`store.enabled`) | `cmd/store` |
 | 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
 gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService` 的
@@ -42,6 +43,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
+| `store/` | 消费 kafka-seq,落进 `conv_msg` | 可用,无历史查询接口 |
 | `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
@@ -49,14 +51,14 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `cmd/core/` | 形态 A:ingress + sequencer | 可用 |
 | `cmd/ingress/` | 形态 B | **未实现** |
 | `cmd/sequencer/` | 形态 B | **未实现** |
-| `cmd/store/` | 落库 | **未实现** |
+| `cmd/store/` | 形态 B:落库 | 可用 |
 | `cmd/pusher/` | 下行推送 | **未实现** |
 
 ## 依赖
 
 - Kafka:raw 与 kafka-seq 各 64 分区,分区数必须一致。raw 需要
   `message.timestamp.type=LogAppendTime`、`cleanup.policy=delete`、保留 ≥72h。
-- PostgreSQL:`migrations/` 里的七张表(sequencer 三张 + 会话三张 + outbox)+ 64 行 seed。
+- PostgreSQL:`migrations/` 里的八张表(sequencer 三张 + 会话三张 + outbox + 消息)+ 64 行 seed。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
 
@@ -69,6 +71,7 @@ psql "$PG_DSN" -f migrations/0002_seed_partitions.sql
 psql "$PG_DSN" -f migrations/0003_conv.sql
 psql "$PG_DSN" -f migrations/0004_outbox.sql
 psql "$PG_DSN" -f migrations/0005_owner_unique.sql
+psql "$PG_DSN" -f migrations/0006_msg.sql
 
 # 2. core:先起,把 gRPC 端口准备好
 cd cmd/core
@@ -219,10 +222,55 @@ ConvService.AddMember
 - **群主不能直接退群**。退群会让群失去所有者。现在要先 `TransferOwner` 把群主
   转给别人,再退;没有「群主退群即自动转让」的隐式行为——那会在无人知情的情况下
   把管理权交给某个人。
+- **`conv_msg` 没有归档策略**。消息只增不减,所有会话共享一张表。上量后需要
+  按时间或 conv 分区,以及冷数据归档。分区键取决于实际查询模式,现在没有数据
+  支撑,先不猜。
+- **没有拉历史的接口**。`store.LoadRange` / `store.Load` 已经就绪,但没有 gRPC
+  封装,客户端还拿不到历史。这是下一步(和 pusher 一起做比较自然)。
 - **`ConvService` 没有鉴权**。假设内网可信,任何能连上 gRPC 的调用方都能以
   任意 uid 建群、踢人。上生产前要加 mTLS 或调用方身份校验。
 
 
+
+## 消息历史
+
+store 消费 kafka-seq,把每条记录按 `(conv_id, seq)` 落进 `conv_msg`。
+
+| 字段 | 含义 |
+|---|---|
+| `conv_id`, `seq` | 主键。seq 是**会话内**序号,跨会话比较没有意义 |
+| `sender` | 用户消息是发送者;事件消息是**发起者**(actor),不是被操作的人 |
+| `kind` | 空 = 用户消息;`conv_event` = 状态变更,body 是 `ConvEvent` |
+| `ts` | sequencer 的时间包络,单调不降。展示顺序用它,不用 raw 的写入时间 |
+| `stored_ts` | 落库时间。与 `ts` 的差值是消费延迟 |
+
+**主键就是幂等键。** 重复消费(offset 提交失败、rebalance)会撞主键,
+`ON CONFLICT DO NOTHING` 直接跳过,不需要额外的去重表。写入返回的行数与
+输入条数的差值就是重复量,记在 `Stats().Duplicates`。
+
+**offset 在写入成功之后才提交。** 反过来做,失败的那批会永久丢失——
+Kafka 的 offset 一旦提交就回不去。代价是提交失败时重新消费,靠主键吃掉。
+
+**畸形记录跳过但提交。** 缺 seq、缺 sender 的记录无法落库(主键缺值),
+留着它会永远卡在这个分区。计数在 `Stats().Invalid`。
+
+**消费组必须与 sequencer 不同。** 共用一个组会让两个消费者互相抢分区:
+store 拿到一半、sequencer 拿到另一半,两边都缺数据。
+
+### 事件与消息的顺序
+
+事件走 outbox + relay(异步),用户消息走同步投递。所以**事件可能排在它的
+因果消息之后**。端到端实测到过:
+
+```
+seq 1  owner 发消息
+seq 2  1102 加入群聊        ← 加人发生在 seq 1 之前,但事件晚到
+seq 3  1102 发消息
+```
+
+原因是 relay 的扫描间隔(默认 1s)就是通知延迟的上界。要彻底消除,得让
+管理接口在返回前等事件进 raw(同步投递),代价是加人/退群变成要等 Kafka
+的操作。当前接受乱序:客户端应以状态为准,事件只是提示。
 
 ## 代码生成
 
@@ -237,9 +285,9 @@ make sqlc    # queries/*.sql → 各自的 sqlcgen 包(pgstore / conv)
 数据库访问的分工:**静态语句走 sqlc**(`queries/*.sql`),参数形状无法被
 sqlc 推导的语句直接走驱动(`pgstore` 里的 `upsertConvSeq`)。
 
-`sqlc.yaml` 有两条配置,分别生成到 `sequencer/adapter/pgstore/sqlcgen` 与
-`conv/convgen`。分开是因为两套查询混在一个包里,会让 ingress 的校验代码
-import sequencer 的类型。
+`sqlc.yaml` 有三条配置,分别生成到 `sequencer/adapter/pgstore/sqlcgen`、
+`conv/convgen`、`store/msgstore`。分开是因为把不同域的查询混在一个包里,
+会让读的一方被迫 import 写的一方的类型。
 
 ## 测试
 
@@ -256,6 +304,8 @@ go test -race ./...
   权限矩阵逐条验证「被拒绝后状态确实没变」;`TestStateRollsBackWhenOutboxFails`
   把 outbox 表改名制造写入失败,验证状态跟着回滚 —— 这条是 `inTx` 的存在理由。
   `TestSingleOwnerConstraint` 直接改库制造第二个群主,验证唯一索引真的在拦。
+- `store`:批量写入的幂等(原样重放写 0 行)、分片边界(1200 条跨三个分片)、
+  `kind` 原样保留、seq 只在会话内唯一;`decodeRecord` 的表驱动单测覆盖畸形记录。
 - `pgstore`:集成测试,同上。
 
 ## 文档

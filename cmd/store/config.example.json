@@ -1,0 +1,8 @@
+{
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
+  "kafka_brokers": ["127.0.0.1:9092"],
+  "seq_topic": "kafka-seq",
+  "consumer_group": "linkx-store",
+  "log_level": "info",
+  "shutdown_timeout": "15s"
+}

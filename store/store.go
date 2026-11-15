@@ -1,0 +1,170 @@
+// Package store 消费 kafka-seq 并持久化消息历史。
+//
+// 它是这条链路里唯一写 conv_msg 的地方。seq 由 sequencer 分配,store 只做
+// 落库,不重新排序、不补号:如果某个 seq 没到,它就是真的丢了,补一个假的
+// 反而会让客户端看到一个从未存在过的消息。
+//
+// 消费是至少一次的 offset 提交与写入不在一个事务里(一个在 Kafka,
+// 一个在 PG)。重复消费靠主键 (conv_id, seq) 去重,不需要额外的幂等表。
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/plsenp/linkx/store/msgstore"
+)
+
+// Message 是一条已定序的消息。
+//
+// Kind 为空表示用户消息;deliver.KindConvEvent 表示会话状态事件,
+// 此时 Body 是 linkx.conv.v1.ConvEvent,store 不解析它。
+type Message struct {
+	Conv      string
+	Seq       int64
+	Sender    int64
+	Kind      string
+	Body      []byte
+	Ts        int64
+	RawOffset int64
+}
+
+// insertBatchSize 是单条 INSERT 的最大行数。
+//
+// 上限来自 PostgreSQL 的绑定参数个数(65535)和单条语句的内存占用:
+// 8 个数组 × 500 行远低于限制,同时让一条失败只影响 500 条而不是整批。
+const insertBatchSize = 500
+
+// Store 是 conv_msg 的 PG 实现。
+type Store struct {
+	pool *pgxpool.Pool
+	q    *msgstore.Queries
+}
+
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, q: msgstore.New(pool)}
+}
+
+// Insert 批量落库,返回实际写入的行数。
+//
+// 返回值与 len(msgs) 的差值是「重复消费的条数」:重复是正常现象
+// (offset 提交失败、rebalance),但如果差值持续很大,说明提交一直在失败。
+func (s *Store) Insert(ctx context.Context, msgs []Message) (int, error) {
+	if len(msgs) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UnixMilli()
+	written := 0
+	for start := 0; start < len(msgs); start += insertBatchSize {
+		end := min(start+insertBatchSize, len(msgs))
+		n, err := s.insertChunk(ctx, msgs[start:end], now)
+		if err != nil {
+			// 已经写入的分片不回滚:它们已经落库,重试时会命中去重。
+			return written, err
+		}
+		written += n
+	}
+	return written, nil
+}
+
+// insertChunk 用 unnest 把整片塞进一条语句。
+//
+// 不用 :copyfrom —— 它不支持 ON CONFLICT,重复消费会直接报主键冲突。
+// 也不用逐条 INSERT —— 一次 fetch 可能有几千条,逐条往返撑不住。
+func (s *Store) insertChunk(ctx context.Context, msgs []Message, now int64) (int, error) {
+	var (
+		convs   = make([]string, len(msgs))
+		seqs    = make([]int64, len(msgs))
+		senders = make([]int64, len(msgs))
+		kinds   = make([]string, len(msgs))
+		bodies  = make([][]byte, len(msgs))
+		tss     = make([]int64, len(msgs))
+		offsets = make([]int64, len(msgs))
+		stored  = make([]int64, len(msgs))
+	)
+	for i, m := range msgs {
+		convs[i] = m.Conv
+		seqs[i] = m.Seq
+		senders[i] = m.Sender
+		kinds[i] = m.Kind
+		bodies[i] = m.Body
+		tss[i] = m.Ts
+		offsets[i] = m.RawOffset
+		stored[i] = now
+	}
+
+	tag, err := s.pool.Exec(ctx, insertMsgSQL,
+		convs, seqs, senders, kinds, bodies, tss, offsets, stored)
+	if err != nil {
+		return 0, fmt.Errorf("store: insert %d messages: %w", len(msgs), err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// 八个等长数组按列顺序对齐。SELECT * 依赖 unnest 的输出顺序与参数顺序
+// 一致 —— 这是 PostgreSQL 的保证,但列定义改动时必须同步改这里。
+const insertMsgSQL = `
+INSERT INTO conv_msg (conv_id, seq, sender, kind, body, ts, raw_offset, stored_ts)
+SELECT * FROM unnest(
+    $1::text[], $2::bigint[], $3::bigint[], $4::text[],
+    $5::bytea[], $6::bigint[], $7::bigint[], $8::bigint[]
+)
+ON CONFLICT (conv_id, seq) DO NOTHING`
+
+// LoadRange 倒序取一段历史:seq 严格小于 beforeSeq 的最近 limit 条。
+// 从最新开始翻时把 beforeSeq 传 math.MaxInt64。
+func (s *Store) LoadRange(ctx context.Context, convID string, beforeSeq int64, limit int32) ([]Message, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.q.LoadMsgRange(ctx, msgstore.LoadMsgRangeParams{
+		ConvID:    convID,
+		BeforeSeq: beforeSeq,
+		RowLimit:  limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: load range %s<%d: %w", convID, beforeSeq, err)
+	}
+	out := make([]Message, len(rows))
+	for i, r := range rows {
+		out[i] = Message{
+			Conv:      r.ConvID,
+			Seq:       r.Seq,
+			Sender:    r.Sender,
+			Kind:      r.Kind,
+			Body:      r.Body,
+			Ts:        r.Ts,
+			RawOffset: r.RawOffset,
+		}
+	}
+	return out, nil
+}
+
+// MaxSeq 返回会话当前的最大 seq,0 表示还没有消息。
+func (s *Store) MaxSeq(ctx context.Context, convID string) (int64, error) {
+	n, err := s.q.MaxMsgSeq(ctx, convID)
+	if err != nil {
+		return 0, fmt.Errorf("store: max seq %s: %w", convID, err)
+	}
+	return n, nil
+}
+
+// Load 取单条。测试与排障用。
+func (s *Store) Load(ctx context.Context, convID string, seq int64) (Message, error) {
+	r, err := s.q.LoadMsg(ctx, msgstore.LoadMsgParams{ConvID: convID, Seq: seq})
+	if err != nil {
+		return Message{}, fmt.Errorf("store: load %s/%d: %w", convID, seq, err)
+	}
+	return Message{
+		Conv:      r.ConvID,
+		Seq:       r.Seq,
+		Sender:    r.Sender,
+		Kind:      r.Kind,
+		Body:      r.Body,
+		Ts:        r.Ts,
+		RawOffset: r.RawOffset,
+	}, nil
+}

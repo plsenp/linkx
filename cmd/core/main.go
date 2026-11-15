@@ -33,6 +33,7 @@ import (
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
 	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/sequencer/adapter/pgstore"
+	"github.com/plsenp/linkx/store"
 )
 
 func main() {
@@ -125,8 +126,12 @@ func run(path string) error {
 		}
 	}
 
-	// 三个子系统:sequencer、gRPC、outbox relay。
-	const subsystems = 3
+	// 子系统:sequencer、gRPC、outbox relay,以及可选的 store 消费者。
+	storeOn := cfg.storeOn()
+	subsystems := 3
+	if storeOn {
+		subsystems++
+	}
 	errCh := make(chan error, subsystems)
 	go func() { errCh <- runner.Run(rootCtx) }()
 
@@ -171,9 +176,29 @@ func run(path string) error {
 	})
 	go func() { errCh <- relay.Run(rootCtx) }()
 
+	// ---- store:消费 kafka-seq 落库 ----
+	//
+	// 形态 A 里它和 sequencer 同进程,但消费组必须不同 —— 共用会让两个
+	// 消费者互相抢分区,各拿一半,两边都缺数据。
+	if storeOn {
+		cons, err := store.NewConsumer(store.ConsumerConfig{
+			Brokers: cfg.KafkaBrokers,
+			Topic:   cfg.SeqTopic,
+			Group:   cfg.storeGroup(),
+			Logger:  log,
+		}, store.New(pool))
+		if err != nil {
+			return err
+		}
+		defer cons.Close()
+		go func() { errCh <- cons.Run(rootCtx) }()
+	} else {
+		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
+	}
+
 	log.Info("core started",
 		"grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic,
-		"validation", cfg.validationOn())
+		"validation", cfg.validationOn(), "store", storeOn)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -250,6 +275,12 @@ type config struct {
 		Enabled *bool `json:"enabled"`
 	} `json:"validation"`
 
+	Store struct {
+		// 同样默认开启:核心链路跑通比「省一个消费者」重要。
+		Enabled       *bool  `json:"enabled"`
+		ConsumerGroup string `json:"consumer_group"`
+	} `json:"store"`
+
 	Sequencer struct {
 		DedupWindow      appconfig.Duration `json:"dedup_window"`
 		SnapshotInterval appconfig.Duration `json:"snapshot_interval"`
@@ -305,7 +336,21 @@ func (c *config) setDefaults() error {
 	return nil
 }
 
-// On 表示是否开启业务校验。默认开启:忘配的部署应该是「严格」而不是「放行」。
+// validationOn 表示是否开启业务校验。默认开启:忘配的部署应该是「严格」
+// 而不是「放行」。
 func (c *config) validationOn() bool {
 	return c.Validation.Enabled == nil || *c.Validation.Enabled
+}
+
+// storeOn 表示是否在 core 里跑 store 消费者。默认开启 —— 形态 A 的完整链路
+// 需要它,关掉只适用于「store 单独部署」的形态 B。
+func (c *config) storeOn() bool {
+	return c.Store.Enabled == nil || *c.Store.Enabled
+}
+
+func (c *config) storeGroup() string {
+	if c.Store.ConsumerGroup != "" {
+		return c.Store.ConsumerGroup
+	}
+	return "linkx-store"
 }

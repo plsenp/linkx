@@ -34,3 +34,18 @@ sql:
         sql_package: "pgx/v5"
         emit_empty_slices: true
         emit_pointers_for_null_types: false
+
+  # 消息历史。读多写少,查询形状固定,适合生成。
+  # 批量写入在 store.go 里手写(unnest 绑不了)。
+  - engine: "postgresql"
+    schema:
+      - "migrations/0006_msg.sql"
+    queries:
+      - "store/queries"
+    gen:
+      go:
+        package: "msgstore"
+        out: "store/msgstore"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        emit_pointers_for_null_types: false

@@ -161,19 +161,28 @@ func run(path string) error {
 		SendTimeout: cfg.SendTimeout.Std(),
 		Logger:      log,
 	}))
-	convv1.RegisterConvServiceServer(gs, conv.NewService(conv.ServiceConfig{
-		Store:  convStore,
-		Logger: log,
-	}))
-	go func() { errCh <- gs.Serve(lis) }()
-
 	// ---- outbox relay:把状态变更事件投到 raw ----
+	//
+	// 先于 ConvService 构造:管理接口在返回前要用它把事件同步推进 raw,
+	// 否则「加人」的响应会先于「X 加入群聊」出现在时间线上 ——
+	// 状态是同步的,通知却是异步的,两者在时间线里就错位了。
+	//
+	// 定时扫描仍然保留:同步投递失败(或进程就在这一步崩了)时由它兜底。
 	relay := conv.NewRelay(conv.RelayConfig{
 		Store:    convStore,
 		Deliver:  ing,
 		Interval: cfg.OutboxInterval.Std(),
 		Logger:   log,
 	})
+
+	convv1.RegisterConvServiceServer(gs, conv.NewService(conv.ServiceConfig{
+		Store:       convStore,
+		Pusher:      relay,
+		SyncTimeout: cfg.EventSyncTimeout.Std(),
+		Logger:      log,
+	}))
+	go func() { errCh <- gs.Serve(lis) }()
+
 	go func() { errCh <- relay.Run(rootCtx) }()
 
 	// ---- store:消费 kafka-seq 落库 ----
@@ -269,6 +278,11 @@ type config struct {
 	SessionTimeout  appconfig.Duration `json:"session_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 
+	// EventSyncTimeout 是管理接口同步投递事件的上限。它决定了「Kafka 抖动时
+	// 加人/退群最多慢多久」,不是事件一定要在这段时间内投出去 —— 投不出去
+	// 就留给 relay,状态已经提交,回滚不了。
+	EventSyncTimeout appconfig.Duration `json:"event_sync_timeout"`
+
 	Validation struct {
 		// 用指针区分「没配」和「配了 false」。零值 false 会让忘记配的
 		// 部署静默跳过校验,那是最危险的方向。
@@ -312,6 +326,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.OutboxInterval <= 0 {
 		c.OutboxInterval = appconfig.Duration(time.Second)
+	}
+	if c.EventSyncTimeout <= 0 {
+		c.EventSyncTimeout = appconfig.Duration(2 * time.Second)
 	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)

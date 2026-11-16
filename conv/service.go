@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -21,23 +22,68 @@ import (
 // 代价是权限检查与写入不在同一个事务,有一个很小的 TOCTOU 窗口:
 // 检查完 actor 是管理员、写之前他被降级了。管理操作是低频的,
 // 而且角色本身也没几个接口能改 —— 接受这个窗口,不为此加行锁。
+// EventPusher 是 Service 需要的「立刻把事件推进 raw」的能力。*Relay 满足它。
+//
+// 为什么 Service 依赖它而不是直接用 Deliverer:投递一条记录要做三件事
+// —— 解 payload、派生 cmid、标记 sent。这三件事已经在 Relay 里了,
+// 复制一份等于让「怎么投」有两个实现。
+type EventPusher interface {
+	DeliverPending(ctx context.Context, convID string) int
+}
+
 type Service struct {
 	convv1.UnimplementedConvServiceServer
 
-	st  *Store
-	log *slog.Logger
+	st         *Store
+	pusher     EventPusher
+	syncBudget time.Duration
+	log        *slog.Logger
 }
 
 type ServiceConfig struct {
-	Store  *Store
-	Logger *slog.Logger
+	Store *Store
+	// Pusher 让状态变更在返回前把事件同步推进 raw。为 nil 时退化为纯异步
+	// (只靠定时扫描),时间线上事件可能晚于其后发生的用户消息。
+	Pusher EventPusher
+	// SyncTimeout 是单次同步投递的时限,默认 2s。
+	// 它不设成「跟 RPC 一样长」:投递失败有 relay 兜底,不值得让管理接口
+	// 挂在一个卡住的 Kafka 上。
+	SyncTimeout time.Duration
+	Logger      *slog.Logger
 }
 
 func NewService(cfg ServiceConfig) *Service {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Service{st: cfg.Store, log: cfg.Logger}
+	if cfg.SyncTimeout <= 0 {
+		cfg.SyncTimeout = 2 * time.Second
+	}
+	return &Service{
+		st:         cfg.Store,
+		pusher:     cfg.Pusher,
+		syncBudget: cfg.SyncTimeout,
+		log:        cfg.Logger,
+	}
+}
+
+// pushEvents 把该会话所有未投递的事件立刻推到 raw。
+//
+// 失败不影响操作结果:状态已经提交,回滚不了。失败的记录留在 outbox,
+// 由定时扫描兜底 —— 同步投递是「消除顺序错位」的优化,不是投递的保证。
+// 换句话说,调用方看到成功只意味着状态变了,不意味着事件已经进了 raw。
+//
+// ctx 用 WithoutCancel:调用方断开连接不该让事件晚发。真正的时限由
+// syncBudget 单独给,否则一个卡住的 Kafka 会把管理接口的 RPC 一起挂住。
+func (s *Service) pushEvents(ctx context.Context, convID string) {
+	if s.pusher == nil {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.syncBudget)
+	defer cancel()
+	if n := s.pusher.DeliverPending(dctx, convID); n > 0 {
+		s.log.Debug("conv events pushed synchronously", "conv", convID, "events", n)
+	}
 }
 
 // roleRank 让「能不能操作对方」简化成一次比较:
@@ -101,6 +147,7 @@ func (s *Service) DissolveConv(ctx context.Context, req *convv1.DissolveConvRequ
 	if !changed {
 		return nil, status.Error(codes.FailedPrecondition, "conversation is already dissolved")
 	}
+	s.pushEvents(ctx, convID)
 	return &convv1.DissolveConvResponse{}, nil
 }
 
@@ -125,6 +172,9 @@ func (s *Service) AddMember(ctx context.Context, req *convv1.AddMemberRequest) (
 	if err := s.st.AddMember(ctx, convID, actor, uid); err != nil {
 		return nil, mapStoreErr("add member", err)
 	}
+	// 幂等命中(本来就在群里)时这里什么都不会投:Store 没写事件,
+	// DeliverPending 只会捞到别的积压。不值得为省这一次查询去改签名。
+	s.pushEvents(ctx, convID)
 	return &convv1.AddMemberResponse{}, nil
 }
 
@@ -178,6 +228,7 @@ func (s *Service) RemoveMember(ctx context.Context, req *convv1.RemoveMemberRequ
 	if !changed {
 		return nil, status.Error(codes.FailedPrecondition, "target is not a member of this conversation")
 	}
+	s.pushEvents(ctx, convID)
 	return &convv1.RemoveMemberResponse{}, nil
 }
 
@@ -224,6 +275,7 @@ func (s *Service) MuteMember(ctx context.Context, req *convv1.MuteMemberRequest)
 	if !changed {
 		return nil, status.Error(codes.FailedPrecondition, "target is not a member of this conversation")
 	}
+	s.pushEvents(ctx, convID)
 	return &convv1.MuteMemberResponse{}, nil
 }
 
@@ -271,8 +323,12 @@ func (s *Service) SetRole(ctx context.Context, req *convv1.SetRoleRequest) (*con
 	}
 
 	// 角色没变时 Store 返回 false,不写事件。对调用方仍然是成功。
-	if _, err := s.st.SetRole(ctx, convID, actor, uid, role); err != nil {
+	changed, err := s.st.SetRole(ctx, convID, actor, uid, role)
+	if err != nil {
 		return nil, mapStoreErr("set role", err)
+	}
+	if changed {
+		s.pushEvents(ctx, convID)
 	}
 	return &convv1.SetRoleResponse{}, nil
 }
@@ -310,6 +366,7 @@ func (s *Service) TransferOwner(ctx context.Context, req *convv1.TransferOwnerRe
 	if err := s.st.TransferOwner(ctx, convID, actor, uid); err != nil {
 		return nil, mapStoreErr("transfer owner", err)
 	}
+	s.pushEvents(ctx, convID)
 	return &convv1.TransferOwnerResponse{}, nil
 }
 

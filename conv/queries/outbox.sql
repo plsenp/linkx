@@ -19,6 +19,18 @@ WHERE sent_ts = 0
 ORDER BY id
 LIMIT sqlc.arg(batch);
 
+-- name: LoadUnsentOutboxByConv :many
+-- 同步投递用:管理接口在返回前把「这个会话所有未投递的记录」一次推完。
+--
+-- 为什么不是只推刚写的那一条:如果上一次的投递失败了(留给 relay 兜底),
+-- 这次只推新的,新事件就会先于旧事件进入时间线。按 id 升序推整批,
+-- 同会话的顺序由 outbox id 保证。
+SELECT id, conv_id, kind, payload, created_ts, attempts
+FROM conv_outbox
+WHERE sent_ts = 0 AND conv_id = sqlc.arg(conv_id)
+ORDER BY id
+LIMIT sqlc.arg(batch);
+
 -- name: MarkOutboxSent :execrows
 -- 带 sent_ts = 0 条件:并发的两个 relay 实例不会互相覆盖时间戳,
 -- 后到的那个返回 0 行,什么也不改。

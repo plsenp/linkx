@@ -87,6 +87,60 @@ func (q *Queries) LoadUnsentOutbox(ctx context.Context, batch int32) ([]LoadUnse
 	return items, nil
 }
 
+const loadUnsentOutboxByConv = `-- name: LoadUnsentOutboxByConv :many
+SELECT id, conv_id, kind, payload, created_ts, attempts
+FROM conv_outbox
+WHERE sent_ts = 0 AND conv_id = $1
+ORDER BY id
+LIMIT $2
+`
+
+type LoadUnsentOutboxByConvParams struct {
+	ConvID string
+	Batch  int32
+}
+
+type LoadUnsentOutboxByConvRow struct {
+	ID        int64
+	ConvID    string
+	Kind      int16
+	Payload   []byte
+	CreatedTs int64
+	Attempts  int32
+}
+
+// 同步投递用:管理接口在返回前把「这个会话所有未投递的记录」一次推完。
+//
+// 为什么不是只推刚写的那一条:如果上一次的投递失败了(留给 relay 兜底),
+// 这次只推新的,新事件就会先于旧事件进入时间线。按 id 升序推整批,
+// 同会话的顺序由 outbox id 保证。
+func (q *Queries) LoadUnsentOutboxByConv(ctx context.Context, arg LoadUnsentOutboxByConvParams) ([]LoadUnsentOutboxByConvRow, error) {
+	rows, err := q.db.Query(ctx, loadUnsentOutboxByConv, arg.ConvID, arg.Batch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LoadUnsentOutboxByConvRow{}
+	for rows.Next() {
+		var i LoadUnsentOutboxByConvRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ConvID,
+			&i.Kind,
+			&i.Payload,
+			&i.CreatedTs,
+			&i.Attempts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markOutboxFailed = `-- name: MarkOutboxFailed :exec
 UPDATE conv_outbox
 SET attempts = attempts + 1, last_error = $1

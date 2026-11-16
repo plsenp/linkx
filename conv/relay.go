@@ -25,7 +25,10 @@ type Deliverer interface {
 // 定义成接口是为了让 relay 的单测不必拉起 PG:重试与幂等是这段代码最容易
 // 错的地方,而它们的验证只需要一个内存里的队列。
 type OutboxStore interface {
+	// LoadUnsentOutbox 和 LoadUnsentOutboxByConv 都必须按 id 升序返回:
+	// id 是唯一能保证写入顺序的值,同一会话的两次变更可能落在同一毫秒。
 	LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow, error)
+	LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error)
 	MarkOutboxSent(ctx context.Context, id int64, sentMS int64) (bool, error)
 	MarkOutboxFailed(ctx context.Context, id int64, reason string) error
 	PruneOutbox(ctx context.Context, beforeMS int64) (int64, error)
@@ -123,6 +126,38 @@ func (r *Relay) Run(ctx context.Context) error {
 // 给测试和运维用:出问题时想立刻补投一次,不必等下一个 tick。
 func (r *Relay) DrainOnce(ctx context.Context) int {
 	return r.drain(ctx, true)
+}
+
+// DeliverPending 立刻把 convID 所有未投递的事件推到 raw,返回尝试的条数。
+//
+// 同步投递的入口,由 Service 在状态事务提交后调用。它是「加人之后立刻
+// 显示加入群聊」的依据 —— 事件在接口返回前就已经进了 raw、拿到了 seq,
+// 不会被后面那条用户消息插到前面。
+//
+// 推的是「该会话全部未投递」而不是刚写的那一条:上一次投递失败时记录
+// 留在 outbox 里,只推新的会让新事件先于旧事件进入时间线。按 id 升序
+// 保证同会话的顺序。
+//
+// 它与定时扫描共享同一套记录,可能并发投同一条 —— cmid 由 outbox id
+// 派生,重投只会拿回同一个 seq,不会产生两条消息。管理操作低频,
+// 为此加锁不划算。
+func (r *Relay) DeliverPending(ctx context.Context, convID string) int {
+	rows, err := r.st.LoadUnsentOutboxByConv(ctx, convID, r.batch)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Error("outbox load-by-conv failed", "conv", convID, "err", err)
+		}
+		return 0
+	}
+	n := 0
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return n
+		}
+		r.deliverOne(ctx, row)
+		n++
+	}
+	return n
 }
 
 // drain 循环取批直到取空或出错。shutdown 为 true 时只投一轮:

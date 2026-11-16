@@ -1,10 +1,12 @@
 package conv_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 
@@ -48,6 +50,31 @@ func (f *fakeOutbox) LoadUnsentOutbox(_ context.Context, batch int32) ([]conv.Ou
 		if len(out) >= int(batch) {
 			break
 		}
+	}
+	return out, nil
+}
+
+func (f *fakeOutbox) LoadUnsentOutboxByConv(_ context.Context, convID string, batch int32) ([]conv.OutboxRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.loadErr != nil {
+		return nil, f.loadErr
+	}
+	var out []conv.OutboxRow
+	for _, r := range f.rows {
+		if r.ConvID != convID {
+			continue
+		}
+		if _, ok := f.sent[r.ID]; ok {
+			continue
+		}
+		out = append(out, r)
+	}
+	// 与真实 SQL 的 ORDER BY id 对齐:升序是接口契约的一部分,
+	// 不只是实现细节 —— 顺序错了,同步投递修正时间线的作用就没了。
+	slices.SortFunc(out, func(a, b conv.OutboxRow) int { return cmp.Compare(a.ID, b.ID) })
+	if len(out) > int(batch) {
+		out = out[:batch]
 	}
 	return out, nil
 }
@@ -229,5 +256,78 @@ func TestEventCmidStable(t *testing.T) {
 	}
 	if conv.EventCmid(42) == conv.EventCmid(43) {
 		t.Fatal("different ids produced the same cmid")
+	}
+}
+
+// DeliverPending 只碰指定会话,并按 id 升序投递。
+//
+// 「同会话按 id 升序」是同步投递能修正顺序错位的全部依据:上一次投递失败
+// 留下的旧事件必须先于这次的新事件进入时间线,否则时间线还是反的。
+func TestDeliverPendingScopedAndOrdered(t *testing.T) {
+	mk := func(id int64, convID string, actor int64) conv.OutboxRow {
+		evt := &convv1.ConvEvent{
+			Type:      convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED,
+			ConvId:    convID,
+			ActorUid:  actor,
+			TargetUid: actor,
+		}
+		return conv.OutboxRow{ID: id, ConvID: convID, Payload: eventPayload(t, evt)}
+	}
+	// 故意乱序放入,验证的是「按 id 投」而不是「按插入顺序投」。
+	ob := newFakeOutbox(
+		mk(12, "g:a", 2),
+		mk(5, "g:b", 9),
+		mk(11, "g:a", 1),
+	)
+	d := &fakeDeliverer{}
+	r := newRelay(ob, d)
+
+	if n := r.DeliverPending(context.Background(), "g:a"); n != 2 {
+		t.Fatalf("delivered %d, want 2", n)
+	}
+	if len(d.calls) != 2 {
+		t.Fatalf("calls = %d, want 2", len(d.calls))
+	}
+	if d.calls[0].Cmid != conv.EventCmid(11) || d.calls[1].Cmid != conv.EventCmid(12) {
+		t.Fatalf("order = %q,%q, want evt-11,evt-12", d.calls[0].Cmid, d.calls[1].Cmid)
+	}
+	if d.calls[0].Conv != "g:a" || d.calls[1].Conv != "g:a" {
+		t.Fatalf("delivered another conversation: %q,%q", d.calls[0].Conv, d.calls[1].Conv)
+	}
+	// g:b 的记录不该被动。
+	if _, ok := ob.sent[5]; ok {
+		t.Fatal("DeliverPending touched another conversation")
+	}
+
+	// 再调一次什么都不投:记录已经标记成功。
+	if n := r.DeliverPending(context.Background(), "g:a"); n != 0 {
+		t.Fatalf("second call delivered %d, want 0", n)
+	}
+}
+
+// 同步投递失败时记录保持未投递,让 relay 的定时扫描接走。
+func TestDeliverPendingLeavesFailureForRelay(t *testing.T) {
+	evt := &convv1.ConvEvent{
+		Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_LEFT, ConvId: "g:c", ActorUid: 3, TargetUid: 3,
+	}
+	ob := newFakeOutbox(conv.OutboxRow{ID: 21, ConvID: "g:c", Payload: eventPayload(t, evt)})
+	d := &fakeDeliverer{failN: 1}
+	r := newRelay(ob, d)
+
+	if n := r.DeliverPending(context.Background(), "g:c"); n != 1 {
+		t.Fatalf("attempted %d, want 1", n)
+	}
+	if _, ok := ob.sent[21]; ok {
+		t.Fatal("failed sync delivery was marked sent")
+	}
+	// 定时扫描接手。
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("relay drained %d, want 1", n)
+	}
+	if _, ok := ob.sent[21]; !ok {
+		t.Fatal("relay did not pick up the record left by sync delivery")
+	}
+	if d.calls[0].Cmid != d.calls[1].Cmid {
+		t.Fatalf("redelivery changed cmid: %q vs %q", d.calls[0].Cmid, d.calls[1].Cmid)
 	}
 }

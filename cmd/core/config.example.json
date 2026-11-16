@@ -9,11 +9,16 @@
   "instance_id": "core-1",
   "send_timeout": "5s",
   "outbox_interval": "1s",
+  "event_sync_timeout": "2s",
   "session_timeout": "10s",
   "shutdown_timeout": "15s",
   "log_level": "info",
   "validation": {
     "enabled": true
+  },
+  "store": {
+    "enabled": true,
+    "consumer_group": "linkx-store"
   },
   "sequencer": {
     "dedup_window": "5m",

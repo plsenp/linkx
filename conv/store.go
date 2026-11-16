@@ -371,6 +371,30 @@ func (s *Store) LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow,
 	return out, nil
 }
 
+// LoadUnsentOutboxByConv 取某个会话所有待投递的事件,按 id 升序。
+// 同步投递用,见 Relay.DeliverPending。
+func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error) {
+	rows, err := s.q.LoadUnsentOutboxByConv(ctx, convgen.LoadUnsentOutboxByConvParams{
+		ConvID: convID,
+		Batch:  batch,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("conv: load outbox for %s: %w", convID, err)
+	}
+	out := make([]OutboxRow, len(rows))
+	for i, r := range rows {
+		out[i] = OutboxRow{
+			ID:        r.ID,
+			ConvID:    r.ConvID,
+			Kind:      r.Kind,
+			Payload:   r.Payload,
+			CreatedTs: r.CreatedTs,
+			Attempts:  r.Attempts,
+		}
+	}
+	return out, nil
+}
+
 // MarkOutboxSent 标记投递成功。返回 false 表示它已经被别的实例标记过。
 func (s *Store) MarkOutboxSent(ctx context.Context, id int64, sentMS int64) (bool, error) {
 	n, err := s.q.MarkOutboxSent(ctx, convgen.MarkOutboxSentParams{SentTs: sentMS, ID: id})

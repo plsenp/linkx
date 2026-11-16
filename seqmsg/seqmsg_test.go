@@ -1,4 +1,4 @@
-package store
+package seqmsg
 
 import (
 	"encoding/binary"
@@ -7,7 +7,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	seq "github.com/plsenp/linkx/sequencer"
+	"github.com/plsenp/linkx/sequencer"
 )
 
 func be8(v int64) []byte {
@@ -23,13 +23,13 @@ func rec(key string, headers ...kgo.RecordHeader) *kgo.Record {
 	}
 }
 
-func TestDecodeRecord(t *testing.T) {
+func TestParse(t *testing.T) {
 	t.Run("full record", func(t *testing.T) {
-		m, err := decodeRecord(rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(7)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1001")},
-			kgo.RecordHeader{Key: seq.HdrKind, Value: []byte("conv_event")},
-			kgo.RecordHeader{Key: seq.HdrRawOffset, Value: be8(42)},
+		m, err := Parse(rec("g:1",
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(7)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1001")},
+			kgo.RecordHeader{Key: sequencer.HdrKind, Value: []byte("conv_event")},
+			kgo.RecordHeader{Key: sequencer.HdrRawOffset, Value: be8(42)},
 		))
 		if err != nil {
 			t.Fatalf("unexpected: %v", err)
@@ -41,12 +41,15 @@ func TestDecodeRecord(t *testing.T) {
 		if m.Ts != 1_700_000_000_000 {
 			t.Fatalf("ts = %d", m.Ts)
 		}
+		if string(m.Body) != "body" {
+			t.Fatalf("body = %q", m.Body)
+		}
 	})
 
 	t.Run("user message has empty kind", func(t *testing.T) {
-		m, err := decodeRecord(rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(1)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1001")},
+		m, err := Parse(rec("g:1",
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(1)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1001")},
 		))
 		if err != nil {
 			t.Fatalf("unexpected: %v", err)
@@ -62,31 +65,35 @@ func TestDecodeRecord(t *testing.T) {
 		r    *kgo.Record
 	}{
 		{"empty key", rec("",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(1)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1")},
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(1)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
 		)},
 		{"missing seq", rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1")},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
 		)},
 		{"zero seq", rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(0)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1")},
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(0)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
+		)},
+		{"negative seq", rec("g:1",
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(-1)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
 		)},
 		{"seq header wrong width", rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: []byte{1, 2, 3}},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1")},
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: []byte{1, 2, 3}},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
 		)},
 		{"missing sender", rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(1)},
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(1)},
 		)},
 		{"sender not a number", rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(1)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("abc")},
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(1)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("abc")},
 		)},
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := decodeRecord(tc.r); err == nil {
+			if _, err := Parse(tc.r); err == nil {
 				t.Fatal("want error")
 			}
 		})
@@ -94,9 +101,9 @@ func TestDecodeRecord(t *testing.T) {
 
 	// raw_offset 缺失不致命:它只用于排障,不影响主键与展示。
 	t.Run("missing raw_offset is tolerated", func(t *testing.T) {
-		m, err := decodeRecord(rec("g:1",
-			kgo.RecordHeader{Key: seq.HdrSeq, Value: be8(3)},
-			kgo.RecordHeader{Key: seq.HdrSender, Value: []byte("1")},
+		m, err := Parse(rec("g:1",
+			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(3)},
+			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1")},
 		))
 		if err != nil {
 			t.Fatalf("unexpected: %v", err)

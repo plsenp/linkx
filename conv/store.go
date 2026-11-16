@@ -55,6 +55,25 @@ func (s *Store) Banned(ctx context.Context, uid int64, nowMS int64) (bool, error
 	return banned, nil
 }
 
+// ActiveMembers 返回当前在群的 uid 列表,按 uid 升序。
+//
+// 这是推送的收件人集合,与校验读的条件不同:校验关心「他能不能发」
+// (在群 + 未被禁言),推送关心「他该不该收」——被禁言的人照样收消息。
+//
+// 不收群会话以外的类型:单聊不落 conv 表,它的 conv_id 由双方 uid 推导,
+// 由调用方自己解析(见 ParsePair)。这里对单聊 id 只会返回空列表。
+//
+// 大群会返回很长的切片(十万级)。目前不分页:分页要处理「翻页期间成员变了」
+// 的问题,而推送对成员集合的实时性要求很松 —— 多收一条少收一条都由客户端
+// 拉历史兜底。
+func (s *Store) ActiveMembers(ctx context.Context, convID string) ([]int64, error) {
+	uids, err := s.q.LoadActiveMembers(ctx, convID)
+	if err != nil {
+		return nil, fmt.Errorf("conv: load members of %s: %w", convID, err)
+	}
+	return uids, nil
+}
+
 // ---- 写 ----
 
 // CreateConv 建群,并把 owner 加为群主。

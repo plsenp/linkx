@@ -382,3 +382,63 @@ func TestFieldTTLErrorIsDistinguishable(t *testing.T) {
 		t.Fatal("connectivity error must not match the capability sentinel")
 	}
 }
+
+// TestLookupsBatch 一次查询覆盖「部分在线、部分离线、多网关」三种情况。
+//
+// 它同时验证 Reader 能独立构造:pusher 没有「本网关地址」,不该为了查在线
+// 状态去伪造一个。
+func TestLookupsBatch(t *testing.T) {
+	rdb := testClient(t)
+	prefix := fmt.Sprintf("test:batch:%d:", time.Now().UnixNano())
+
+	cfg := presence.Config{
+		Client:    rdb,
+		TTL:       10 * time.Second,
+		KeyPrefix: prefix,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	cfg.Gateway = "10.0.0.1:8080"
+	ga, err := presence.New(cfg)
+	if err != nil {
+		t.Fatalf("new a: %v", err)
+	}
+	cfg.Gateway = "10.0.0.2:8080"
+	gb, err := presence.New(cfg)
+	if err != nil {
+		t.Fatalf("new b: %v", err)
+	}
+
+	ctx := context.Background()
+	// 5001 两端都在 ga;5002 在 gb;5003 谁都不在线。
+	for _, r := range []struct {
+		reg *presence.Registry
+		uid int64
+		sid string
+	}{
+		{ga, 5001, "a1"}, {ga, 5001, "a2"}, {gb, 5002, "b1"},
+	} {
+		if err := r.reg.Register(ctx, r.uid, r.sid); err != nil {
+			t.Fatalf("register %d/%s: %v", r.uid, r.sid, err)
+		}
+	}
+
+	reader, err := presence.NewReader(rdb, prefix)
+	if err != nil {
+		t.Fatalf("new reader: %v", err)
+	}
+	got, err := reader.Lookups(ctx, []int64{5001, 5002, 5003})
+	if err != nil {
+		t.Fatalf("lookups: %v", err)
+	}
+	// 5001 在 ga 上有两条连接,去重后只剩一个网关地址。
+	if gws := got[5001]; len(gws) != 1 || gws[0] != "10.0.0.1:8080" {
+		t.Fatalf("5001 = %v, want [10.0.0.1:8080]", gws)
+	}
+	if gws := got[5002]; len(gws) != 1 || gws[0] != "10.0.0.2:8080" {
+		t.Fatalf("5002 = %v, want [10.0.0.2:8080]", gws)
+	}
+	// 离线的人不出现在结果里,而不是出现一个空切片。
+	if _, ok := got[5003]; ok {
+		t.Fatalf("5003 should be absent, got %v", got[5003])
+	}
+}

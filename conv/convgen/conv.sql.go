@@ -121,6 +121,40 @@ func (q *Queries) IsBanned(ctx context.Context, arg IsBannedParams) (bool, error
 	return banned, err
 }
 
+const loadActiveMembers = `-- name: LoadActiveMembers :many
+SELECT uid
+FROM conv_member
+WHERE conv_id = $1 AND state = 1
+ORDER BY uid
+`
+
+// 推送的收件人:在群的人,不看角色、不看禁言。
+//
+// 推送不关心「他能不能发」,只关心「他该不该收」—— 被禁言的人照样收消息,
+// 退了群/被踢的人不收。这两件事的判定条件不同,所以不复用 LoadMemberView。
+//
+// 主键是 (conv_id, uid),这个查询走主键索引、结果天然按 uid 有序,
+// ORDER BY 只是为了把这一点写进契约,不带来额外排序。
+func (q *Queries) LoadActiveMembers(ctx context.Context, convID string) ([]int64, error) {
+	rows, err := q.db.Query(ctx, loadActiveMembers, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		items = append(items, uid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const loadMemberView = `-- name: LoadMemberView :one
 
 SELECT

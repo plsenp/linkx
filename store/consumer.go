@@ -2,17 +2,15 @@ package store
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	seq "github.com/plsenp/linkx/sequencer"
+	"github.com/plsenp/linkx/seqmsg"
 )
 
 // ConsumerConfig 是消费者的依赖。
@@ -143,7 +141,7 @@ func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []Message) {
 
 	fetches.EachRecord(func(r *kgo.Record) {
 		recs = append(recs, r)
-		m, err := decodeRecord(r)
+		m, err := seqmsg.Parse(r)
 		if err != nil {
 			c.invalid.Add(1)
 			c.log.Warn("skipping malformed record",
@@ -153,51 +151,4 @@ func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []Message) {
 		msgs = append(msgs, m)
 	})
 	return recs, msgs
-}
-
-// decodeRecord 从 header 里取出 seq / sender / kind / raw_offset。
-//
-// 缺 seq 或 seq <= 0 的记录无法落库:主键的一部分没有值,写进去也没有意义。
-// sender 允许为 0(系统消息),但 header 必须存在 —— 缺失说明 upstream 漏写了。
-func decodeRecord(r *kgo.Record) (Message, error) {
-	m := Message{
-		Conv: string(r.Key),
-		Body: r.Value,
-		Ts:   r.Timestamp.UnixMilli(),
-	}
-	if m.Conv == "" {
-		return Message{}, errors.New("empty key (conv_id)")
-	}
-
-	var haveSeq, haveSender bool
-	for _, h := range r.Headers {
-		switch h.Key {
-		case seq.HdrSeq:
-			if len(h.Value) != 8 {
-				return Message{}, fmt.Errorf("seq header is %d bytes, want 8", len(h.Value))
-			}
-			m.Seq = int64(binary.BigEndian.Uint64(h.Value))
-			haveSeq = true
-		case seq.HdrSender:
-			uid, err := strconv.ParseInt(string(h.Value), 10, 64)
-			if err != nil {
-				return Message{}, fmt.Errorf("sender header %q: %w", h.Value, err)
-			}
-			m.Sender = uid
-			haveSender = true
-		case seq.HdrKind:
-			m.Kind = string(h.Value)
-		case seq.HdrRawOffset:
-			if len(h.Value) == 8 {
-				m.RawOffset = int64(binary.BigEndian.Uint64(h.Value))
-			}
-		}
-	}
-	if !haveSeq || m.Seq <= 0 {
-		return Message{}, errors.New("missing or non-positive seq header")
-	}
-	if !haveSender {
-		return Message{}, errors.New("missing sender header")
-	}
-	return m, nil
 }

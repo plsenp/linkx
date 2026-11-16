@@ -38,6 +38,11 @@ import (
 	"github.com/redis/rueidis"
 )
 
+// defaultOpTimeout 是单次 Redis 操作的默认时限。
+//
+// 它同时是认证路径上为在线状态付出的最大延迟 —— Redis 抖动不该让用户连不上来。
+const defaultOpTimeout = 300 * time.Millisecond
+
 // ErrFieldTTLUnsupported 表示 Redis 不支持 hash field 级过期(需要 >= 7.4)。
 //
 // 它与「连不上 Redis」是两回事:后者是暂时故障,恢复后一切正常;前者是能力
@@ -68,20 +73,43 @@ type Config struct {
 	Logger    *slog.Logger
 }
 
+// Reader 是在线状态的只读端:给定 uid,查出它在哪些网关上。
+//
+// 与 Registry 分开,因为读端和写端的依赖不同:写端(网关)要维护本地账本、
+// 周期续期、知道自己的地址;读端(pusher)只需要查。合成一个类型的话,
+// pusher 会被迫填一个它根本没有的「本网关地址」。
+//
+// Registry 内嵌了它,网关侧的 reg.Lookup(...) 用法不变。
+type Reader struct {
+	rdb       rueidis.CommandClient
+	opTimeout time.Duration
+	prefix    string
+}
+
+// NewLookup 构造只读端。keyPrefix 为空时用 "online:"。
+func NewReader(rdb rueidis.CommandClient, keyPrefix string) (*Reader, error) {
+	if rdb == nil {
+		return nil, errors.New("presence: redis client is required")
+	}
+	if keyPrefix == "" {
+		keyPrefix = "online:"
+	}
+	return &Reader{rdb: rdb, opTimeout: defaultOpTimeout, prefix: keyPrefix}, nil
+}
+
 // Registry 是进程内的在线状态客户端。
 //
 // 它同时维护一份本地账本(local):本进程注册过哪些 (uid, sid)。账本的存在
 // 是为了两件事 —— 周期续期,以及 Redis 抖动时注册失败后的自动补写。
 // 账本里的条目消失只有一条路径:对应的连接关闭并调用了 Unregister。
 type Registry struct {
-	rdb       rueidis.CommandClient
-	gw        string
-	ttl       time.Duration
-	ttlSec    int64 // TTL 的秒数,HEXPIRE 只认整数秒
-	refresh   time.Duration
-	opTimeout time.Duration
-	prefix    string
-	log       *slog.Logger
+	*Reader
+
+	gw      string
+	ttl     time.Duration
+	ttlSec  int64 // TTL 的秒数,HEXPIRE 只认整数秒
+	refresh time.Duration
+	log     *slog.Logger
 
 	mu    sync.Mutex
 	local map[sessKey]struct{}
@@ -114,7 +142,7 @@ func New(cfg Config) (*Registry, error) {
 		return nil, fmt.Errorf("presence: ttl (%v) must be at least 1s (HEXPIRE is second-granular)", cfg.TTL)
 	}
 	if cfg.OpTimeout <= 0 {
-		cfg.OpTimeout = 300 * time.Millisecond
+		cfg.OpTimeout = defaultOpTimeout
 	}
 	if cfg.KeyPrefix == "" {
 		cfg.KeyPrefix = "online:"
@@ -124,15 +152,17 @@ func New(cfg Config) (*Registry, error) {
 	}
 
 	return &Registry{
-		rdb:       cfg.Client,
-		gw:        cfg.Gateway,
-		ttl:       cfg.TTL,
-		ttlSec:    int64(cfg.TTL / time.Second),
-		refresh:   cfg.Refresh,
-		opTimeout: cfg.OpTimeout,
-		prefix:    cfg.KeyPrefix,
-		log:       cfg.Logger,
-		local:     make(map[sessKey]struct{}),
+		Reader: &Reader{
+			rdb:       cfg.Client,
+			opTimeout: cfg.OpTimeout,
+			prefix:    cfg.KeyPrefix,
+		},
+		gw:      cfg.Gateway,
+		ttl:     cfg.TTL,
+		ttlSec:  int64(cfg.TTL / time.Second),
+		refresh: cfg.Refresh,
+		log:     cfg.Logger,
+		local:   make(map[sessKey]struct{}),
 	}, nil
 }
 
@@ -223,7 +253,7 @@ func (r *Registry) Unregister(ctx context.Context, uid int64, sid string) error 
 // 去重是必要的:一个用户在同一网关上有三个连接时,推送方只该向那个网关发
 // 一次请求,由网关内部按 session 扇出。返回结果里没有设备信息 —— 设备过滤
 // 在网关侧做,推送请求携带目标设备即可。
-func (r *Registry) Lookup(ctx context.Context, uid int64) ([]string, error) {
+func (r *Reader) Lookup(ctx context.Context, uid int64) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
 
@@ -232,8 +262,47 @@ func (r *Registry) Lookup(ctx context.Context, uid int64) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("presence: lookup uid %d: %w", uid, err)
 	}
+	return dedupe(vals), nil
+}
+
+// Lookups 批量查一批用户所在的网关,返回的 map 只包含在线的 uid。
+//
+// 一次 DoMulti 把 N 个 HVALS 一起发出、一起收回:收件人动辄几百上千,
+// 逐个 Lookup 就是几百次往返,而那笔开销与其说花在 Redis 上,不如说花在
+// 网络往返的固定成本上。
+//
+// 不复用 Lookup 的 OpTimeout 预算:那个 300ms 是「认证路径上为在线状态
+// 付出的最大延迟」,而批量查询不在认证路径上,规模由调用方决定 —— 超时
+// 也就该由调用方的 ctx 决定。
+//
+// 中途任何一个 key 出错都返回错误:HVALS 对不存在的 key 返回空数组而不是
+// 错误,所以真出错只可能是连接/超时,那是整批的问题,不是某个 uid 的问题。
+func (r *Reader) Lookups(ctx context.Context, uids []int64) (map[int64][]string, error) {
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	cmds := make([]rueidis.Completed, len(uids))
+	for i, uid := range uids {
+		cmds[i] = r.rdb.B().Hvals().Key(r.key(uid)).Build()
+	}
+
+	out := make(map[int64][]string, len(uids))
+	for i, res := range r.rdb.DoMulti(ctx, cmds...) {
+		vals, err := res.AsStrSlice()
+		if err != nil {
+			return nil, fmt.Errorf("presence: lookup uid %d: %w", uids[i], err)
+		}
+		if len(vals) > 0 {
+			out[uids[i]] = dedupe(vals)
+		}
+	}
+	return out, nil
+}
+
+// dedupe 去掉重复的网关地址,原地复用入参的底层数组。
+func dedupe(vals []string) []string {
 	if len(vals) <= 1 {
-		return vals, nil
+		return vals
 	}
 	seen := make(map[string]struct{}, len(vals))
 	out := vals[:0]
@@ -244,7 +313,7 @@ func (r *Registry) Lookup(ctx context.Context, uid int64) ([]string, error) {
 		seen[v] = struct{}{}
 		out = append(out, v)
 	}
-	return out, nil
+	return out
 }
 
 // Run 周期续期,阻塞到 ctx 取消。
@@ -367,7 +436,7 @@ func (r *Registry) refreshOne(ctx context.Context, uid int64, sids []string) err
 	return nil
 }
 
-func (r *Registry) key(uid int64) string {
+func (r *Reader) key(uid int64) string {
 	return r.prefix + strconv.FormatInt(uid, 10)
 }
 

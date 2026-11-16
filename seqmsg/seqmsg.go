@@ -1,0 +1,82 @@
+// Package seqmsg 解析 kafka-seq 的记录。
+//
+// 它是一个纯数据包:定义「一条已定序的消息长什么样」,以及从 kafka 记录里
+// 取出它的规则。store 和 pusher 消费同一个 topic、需要同一套字段,解析逻辑
+// 放在各自包里就会变成两份 —— 而 header 约定一改就是两处各改一遍、漏一处
+// 不报错只丢字段。
+//
+// 不放进 sequencer 包:那个包刻意只依赖标准库,好让崩溃重放、僵尸隔离这类
+// 关键性质能用内存 fake 单测。kgo 的依赖不该渗进去。
+package seqmsg
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/plsenp/linkx/sequencer"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// Message 是一条已定序的消息。
+//
+// Kind 为空表示用户消息;deliver.KindConvEvent 表示会话状态事件,此时
+// Body 是 linkx.conv.v1.ConvEvent,消费方不解析它。
+type Message struct {
+	Conv      string
+	Seq       int64
+	Sender    int64
+	Kind      string
+	Body      []byte
+	Ts        int64
+	RawOffset int64
+}
+
+// Parse 从 kafka-seq 的记录里取出消息。
+//
+// 缺 seq 或 seq <= 0 的记录直接判为畸形:seq 是消息身份的一半,没有它
+// 下游既不能排序也不能去重。sender 允许为 0(系统消息),但 header 必须
+// 存在 —— 缺失说明上游漏写了,区分「没发」和「发了空」要靠它。
+func Parse(r *kgo.Record) (Message, error) {
+	m := Message{
+		Conv: string(r.Key),
+		Body: r.Value,
+		Ts:   r.Timestamp.UnixMilli(),
+	}
+	if m.Conv == "" {
+		return Message{}, errors.New("empty key (conv_id)")
+	}
+
+	var haveSeq, haveSender bool
+	for _, h := range r.Headers {
+		switch h.Key {
+		case sequencer.HdrSeq:
+			if len(h.Value) != 8 {
+				return Message{}, fmt.Errorf("seq header is %d bytes, want 8", len(h.Value))
+			}
+			m.Seq = int64(binary.BigEndian.Uint64(h.Value))
+			haveSeq = true
+		case sequencer.HdrSender:
+			uid, err := strconv.ParseInt(string(h.Value), 10, 64)
+			if err != nil {
+				return Message{}, fmt.Errorf("sender header %q: %w", h.Value, err)
+			}
+			m.Sender = uid
+			haveSender = true
+		case sequencer.HdrKind:
+			m.Kind = string(h.Value)
+		case sequencer.HdrRawOffset:
+			if len(h.Value) == 8 {
+				m.RawOffset = int64(binary.BigEndian.Uint64(h.Value))
+			}
+		}
+	}
+	if !haveSeq || m.Seq <= 0 {
+		return Message{}, errors.New("missing or non-positive seq header")
+	}
+	if !haveSender {
+		return Message{}, errors.New("missing sender header")
+	}
+	return m, nil
+}

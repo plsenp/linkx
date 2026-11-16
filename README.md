@@ -13,7 +13,7 @@ gateway ──gRPC──> core(形态 A)
                     ├─ conv      ConvService(状态写入)+ relay(outbox → raw)
                     ├─ sequencer 去重 + 会话内 seq
                     ├─ store     消费 kafka-seq,落进 conv_msg
-                    └─ pusher    下行推送(未实现)
+                    └─ pusher    下行推送(conv_msg 的读者,Redis 路由)
                           │
                     raw ──┴──> kafka-seq
 
@@ -48,6 +48,9 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
 | `store/` | 消费 kafka-seq,落进 `conv_msg` | 可用,无历史查询接口 |
+| `pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
+| `pushclient/` | 把 `GatewayPushService` 包成 `pusher.Client`(按地址池化连接) | 可用 |
+| `seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
 | `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
@@ -56,7 +59,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `cmd/ingress/` | 形态 B | **未实现** |
 | `cmd/sequencer/` | 形态 B | **未实现** |
 | `cmd/store/` | 形态 B:落库 | 可用 |
-| `cmd/pusher/` | 下行推送 | **未实现** |
+| `cmd/pusher/` | 形态 B:下行推送 | 可用 |
 
 ## 依赖
 
@@ -66,9 +69,11 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
 - Redis(≥ 7.4):在线状态,客户端用 [rueidis](https://github.com/redis/rueidis)。
-  需要 hash field 级 TTL(`HEXPIRE`),7.4 才有。gateway 启动时用探针验证,
-  不支持直接拒绝启动——降级成「推送永远找不到人」比不启动更难查。
+  **写端**(gateway)需要 hash field 级 TTL(`HEXPIRE`),7.4 才有,启动时用
+  探针验证,不支持直接拒绝启动——降级成「推送永远找不到人」比不启动更难查。
   不配 `redis.addr` 则不启用,网关仍然收发。
+  **读端**(pusher)只用 `HVALS`,没有版本要求;但 `redis.addr` 必填 ——
+  不知道谁在线就不知道该推给谁。
 
 ## 跑起来
 
@@ -90,6 +95,11 @@ go run . -config core.json
 cd cmd/gateway
 cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr
 go run . -config gateway.json
+
+# 4. pusher(形态 B;形态 A 里它应该跑在 core 里,还没接)
+cd cmd/pusher
+cp config.example.json pusher.json        # 改 kafka / pg / redis
+go run . -config pusher.json
 ```
 
 gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行推送,
@@ -251,9 +261,19 @@ ConvService.AddMember
   按时间或 conv 分区,以及冷数据归档。分区键取决于实际查询模式,现在没有数据
   支撑,先不猜。
 - **没有拉历史的接口**。`store.LoadRange` / `store.Load` 已经就绪,但没有 gRPC
-  封装,客户端还拿不到历史。这是下一步(和 pusher 一起做比较自然)。
+  封装,客户端还拿不到历史。整条链路「推送是尽力而为」的前提就是客户端能按
+  seq 拉回来,所以这一条是下一个必须补的。
 - **`ConvService` 没有鉴权**。假设内网可信,任何能连上 gRPC 的调用方都能以
   任意 uid 建群、踢人。上生产前要加 mTLS 或调用方身份校验。
+- **pusher 不缓存成员列表**。每条群消息查一次 `conv_member`。大群里这是
+  一次索引扫描(返回十万行),高频群会把它放大成 PG 的主要压力源。加缓存
+  必须先解决失效:退群的人继续收消息的窗口 = 缓存 TTL。
+- **pusher 单分区串行**。一条大群消息的扇出(查成员 + 查在线 + N 次 RPC)
+  会把整个分区堵住,而同一分区的其他会话只能等。按 conv 再做一层 lane
+  并行可以解决,但它会让「同会话有序」从「Kafka 分区保证」变成「代码保证」,
+  所以先不做。
+- **pusher 没进 core**。形态 A 的设计是「一个 core 进程」,但 pusher 需要
+  Redis 而 core 目前没连 Redis。独立进程跑通了,装配是纯配置工作。
 
 
 
@@ -371,7 +391,42 @@ kafka-seq ──> pusher ──> Redis(online:<uid> 查网关) ──> 按网关
                                     Registry.Sessions(uid, device) → 本地扇出
 ```
 
-**gateway 侧已就绪,pusher 未实现。** 这一段描述的是两者之间的契约。
+`pusher` 消费 kafka-seq(分区键 conv_id),算出「这条消息该推给谁」;
+`gateway` 只负责「把这条消息写到本机的连接上」。两者的边界就是那条 RPC。
+
+### pusher 怎么算收件人
+
+| 会话类型 | 来源 | 代价 |
+|---|---|---|
+| 单聊 `p:a:b` | 直接从 conv_id 解析 | 零查询 |
+| 群聊 | `conv_member WHERE conv_id=? AND state=1` | 一次索引扫描 |
+
+单聊不落 conv 表(见 `migrations/0003_conv.sql` 的注释),所以判定类型不需要
+查库 —— 伪造别人的单聊 conv_id 只会让发送者自己被校验拒掉。
+
+**会话事件要多加两个人。** 退群/被踢之后,那条事件才通过 outbox → raw →
+sequencer 走到这里,而成员状态在事务里早就改了。只按成员表算的话,当事人
+永远收不到「你已被移出群聊」,客户端会一直显示那个群。所以 `kind=conv_event`
+的消息会把 `actor_uid` 和 `target_uid` 补进收件人。
+
+**推送不排除发送者。** 他的其他端需要这条消息;当前端会收到一份重复,按
+`(conv, seq)` 去重。为「发送者本人」单开一条规则只会让「谁能收到」有两个答案。
+
+### 重试与放弃
+
+| 失败点 | 处置 |
+|---|---|
+| 查成员 / 查在线失败 | 不提交 offset,退避重试(100ms 起翻倍,封顶 5s) |
+| 超过 `retry_budget`(默认 2m) | 放弃这批并提交,计入 `dead` |
+| 某个网关推送失败 | 只计数,继续。其他网关已经收到了,重试整条等于重复推送 |
+
+放弃的这批消息仍在 `conv_msg` 里(store 是独立消费者),客户端重连能拉到。
+不放弃的话,一个卡住的分区会拖到超过 kafka 的 `max.poll.interval`(默认 5m)
+被踢出消费组,连累后面所有消息。所以 `retry_budget` 必须小于它。
+
+`pusher` 用 `ConsumeResetOffset(AtEnd)` 而不是 store 的 `AtStart`:store 消费的
+是**数据**(历史必须补齐),pusher 消费的是**动作**(把历史重推一遍等于给每个
+在线用户发一堆重复帧)。
 
 ### 为什么按 uid 寻址,不按 sid 直投
 

@@ -1,0 +1,214 @@
+// Command pusher 消费 kafka-seq,把消息推给在线用户。
+//
+// 它是形态 B 里的独立进程;形态 A 里这段逻辑也可以直接跑在 core 里,
+// 用的是同一个 pusher.Consumer —— 部署形态不同,扇出逻辑只有一份。
+//
+// 消费组必须与 sequencer、store 都不同。共用一个组会让它们互相抢分区,
+// 每个都只拿到一部分,全都缺数据。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/rueidis"
+
+	"github.com/plsenp/linkx/conv"
+	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/presence"
+	"github.com/plsenp/linkx/pushclient"
+	"github.com/plsenp/linkx/pusher"
+)
+
+func main() {
+	var cfgPath string
+	flag.StringVar(&cfgPath, "config", "pusher.json", "配置文件路径")
+	flag.Parse()
+	if err := run(cfgPath); err != nil {
+		slog.Error("pusher stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(path string) error {
+	var cfg config
+	if err := appconfig.Load(path, &cfg); err != nil {
+		return err
+	}
+	if err := cfg.setDefaults(); err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
+	slog.SetDefault(log)
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// ---- PG:群成员 ----
+	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	if err != nil {
+		return fmt.Errorf("pg: %w", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(rootCtx); err != nil {
+		return fmt.Errorf("pg ping: %w", err)
+	}
+
+	// ---- Redis:谁在线、在哪个网关 ----
+	//
+	// pusher 只用 HVALS。不做 HEXPIRE 探针:那是写端(网关)才需要的
+	// 能力校验,而这里连 HGETALL 都不写。Redis 版本不够也照样能读。
+	rdb, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress: []string{cfg.Redis.Addr},
+		Username:    cfg.Redis.Username,
+		Password:    cfg.Redis.Password,
+		SelectDB:    cfg.Redis.DB,
+	})
+	if err != nil {
+		return fmt.Errorf("presence: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
+	}
+	defer rdb.Close()
+
+	reader, err := presence.NewReader(rdb, cfg.Redis.KeyPrefix)
+	if err != nil {
+		return err
+	}
+
+	// ---- 网关连接池 ----
+	pc := pushclient.New(log)
+	defer pc.Close()
+
+	fan, err := pusher.NewFanout(conv.NewStore(pool), reader, pc, pusher.Config{
+		LookupBatch:  cfg.LookupBatch,
+		PushTimeout:  cfg.PushTimeout.Std(),
+		RouteTimeout: cfg.RouteTimeout.Std(),
+		RetryBudget:  cfg.RetryBudget.Std(),
+		Logger:       log,
+	})
+	if err != nil {
+		return err
+	}
+
+	cons, err := pusher.NewConsumer(pusher.ConsumerConfig{
+		Brokers: cfg.KafkaBrokers,
+		Topic:   cfg.SeqTopic,
+		Group:   cfg.ConsumerGroup,
+		Fanout:  fan,
+		Logger:  log,
+	})
+	if err != nil {
+		return err
+	}
+	defer cons.Close()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- cons.Run(rootCtx) }()
+
+	log.Info("pusher started",
+		"topic", cfg.SeqTopic, "group", cfg.ConsumerGroup,
+		"lookup_batch", cfg.LookupBatch)
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var runErr error
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			runErr = err
+		}
+	case <-sigCtx.Done():
+		log.Info("signal received, draining")
+	}
+
+	// 关停:取消 ctx 让 PollFetches 返回。未提交的那一批下次启动会重推,
+	// 客户端按 (conv, seq) 去重。
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(cfg.ShutdownTimeout.Std()):
+		log.Warn("consumer did not stop in time")
+	}
+
+	s := fan.Stats()
+	log.Info("pusher stopped",
+		"messages", s.Messages, "recipients", s.Recipients,
+		"delivered", s.Delivered, "failed", s.Failed, "offline", s.Offline,
+		"no_route", s.NoRoute, "push_errors", s.PushErrors,
+		"route_errors", s.RouteErrors, "dead", s.Dead, "invalid", s.Invalid)
+	return runErr
+}
+
+type config struct {
+	KafkaBrokers  []string `json:"kafka_brokers"`
+	SeqTopic      string   `json:"seq_topic"`
+	ConsumerGroup string   `json:"consumer_group"`
+	PGDSN         string   `json:"pg_dsn"`
+
+	Redis struct {
+		Addr      string `json:"addr"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		DB        int    `json:"db"`
+		KeyPrefix string `json:"key_prefix"`
+	} `json:"redis"`
+
+	// LookupBatch 是一次 Redis pipeline 查多少个 uid。
+	LookupBatch int `json:"lookup_batch"`
+	// PushTimeout 是单次 Push RPC 的超时。
+	PushTimeout appconfig.Duration `json:"push_timeout"`
+	// RouteTimeout 是查成员 + 查在线的时间预算。
+	RouteTimeout appconfig.Duration `json:"route_timeout"`
+	// RetryBudget 是一批记录放弃前允许重试多久。必须小于 kafka 的
+	// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
+	RetryBudget     appconfig.Duration `json:"retry_budget"`
+	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
+	LogLevel        string             `json:"log_level"`
+}
+
+func (c *config) setDefaults() error {
+	if c.SeqTopic == "" {
+		c.SeqTopic = "kafka-seq"
+	}
+	if c.ConsumerGroup == "" {
+		c.ConsumerGroup = "linkx-pusher"
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.LookupBatch <= 0 {
+		c.LookupBatch = 500
+	}
+	if c.PushTimeout <= 0 {
+		c.PushTimeout = appconfig.Duration(3 * time.Second)
+	}
+	if c.RouteTimeout <= 0 {
+		c.RouteTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.RetryBudget <= 0 {
+		c.RetryBudget = appconfig.Duration(2 * time.Minute)
+	}
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
+	}
+	if c.PGDSN == "" {
+		return errors.New("pg_dsn 不能为空")
+	}
+	if len(c.KafkaBrokers) == 0 {
+		return errors.New("kafka_brokers 不能为空")
+	}
+	if c.Redis.Addr == "" {
+		// 没有在线状态就不知道该推给谁,起服务没有意义。网关那边 Redis
+		// 可以缺省(只发不收),pusher 不行。
+		return errors.New("redis.addr 不能为空")
+	}
+	return nil
+}

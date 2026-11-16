@@ -15,22 +15,15 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/plsenp/linkx/seqmsg"
 	"github.com/plsenp/linkx/store/msgstore"
 )
 
-// Message 是一条已定序的消息。
+// Message 是一条已定序的消息。定义在 seqmsg 包 —— pusher 消费同一个 topic、
+// 需要同一套字段,两边各定义一份的话 header 约定一改就要改两处。
 //
-// Kind 为空表示用户消息;deliver.KindConvEvent 表示会话状态事件,
-// 此时 Body 是 linkx.conv.v1.ConvEvent,store 不解析它。
-type Message struct {
-	Conv      string
-	Seq       int64
-	Sender    int64
-	Kind      string
-	Body      []byte
-	Ts        int64
-	RawOffset int64
-}
+// 别名而不是新类型:store 的调用方(含测试)继续写 store.Message 即可。
+type Message = seqmsg.Message
 
 // insertBatchSize 是单条 INSERT 的最大行数。
 //

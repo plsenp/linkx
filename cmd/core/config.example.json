@@ -13,12 +13,27 @@
   "session_timeout": "10s",
   "shutdown_timeout": "15s",
   "log_level": "info",
+  "redis": {
+    "addr": "127.0.0.1:6379",
+    "username": "",
+    "password": "",
+    "db": 0,
+    "key_prefix": "online:"
+  },
   "validation": {
     "enabled": true
   },
   "store": {
     "enabled": true,
     "consumer_group": "linkx-store"
+  },
+  "pusher": {
+    "enabled": true,
+    "consumer_group": "linkx-pusher",
+    "lookup_batch": 500,
+    "push_timeout": "3s",
+    "route_timeout": "5s",
+    "retry_budget": "2m"
   },
   "sequencer": {
     "dedup_window": "5m",

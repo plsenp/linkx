@@ -28,15 +28,16 @@ gateway ──> Redis(online:<uid>):谁在线、在哪几个网关 → pusher �
 | | 形态 A(小规模) | 形态 B(大规模) |
 |---|---|---|
 | gateway | 独立进程 | 独立进程 |
-| ingress / sequencer / store / pusher | 一个 `core` 进程 | 各自独立 |
+| ingress / conv / sequencer / history / store / pusher | 一个 `core` 进程 | 各自独立 |
 | store 消费者 | core 里(`store.enabled`) | `cmd/store` |
+| pusher | core 里(`pusher.enabled`) | `cmd/pusher` |
 | 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
 gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService`
 目前只有 `cmd/core` 实现了一份;`cmd/ingress` 尚未拆出来。
 
-**打包不减中间件**:形态 A 仍然需要 Kafka + PG + NATS。少的是进程数,不是依赖;
-模块之间仍然走 Kafka 与 NATS,不做内存直连——否则 A 和 B 的行为会分叉。
+**打包不减中间件**:形态 A 仍然需要 Kafka + PG + NATS + Redis。少的是进程数,
+不是依赖;模块之间仍然走 Kafka 与 NATS,不做内存直连——否则 A 和 B 的行为会分叉。
 
 ## 目录
 
@@ -58,7 +59,7 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
-| `cmd/core/` | 形态 A:ingress + conv + sequencer + history(+ store 消费者) | 可用 |
+| `cmd/core/` | 形态 A:ingress + conv + sequencer + history + store + pusher | 可用 |
 | `cmd/ingress/` | 形态 B | **未实现** |
 | `cmd/sequencer/` | 形态 B | **未实现** |
 | `cmd/store/` | 形态 B:落库 + 历史查询 | 可用 |
@@ -76,8 +77,8 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
   **写端**(gateway)需要 hash field 级 TTL(`HEXPIRE`),7.4 才有,启动时用
   探针验证,不支持直接拒绝启动——降级成「推送永远找不到人」比不启动更难查。
   不配 `redis.addr` 则不启用,网关仍然收发。
-  **读端**(pusher)只用 `HVALS`,没有版本要求;但 `redis.addr` 必填 ——
-  不知道谁在线就不知道该推给谁。
+  **读端**(core 内嵌的 pusher,或形态 B 的 `cmd/pusher`)只用 `HVALS`,
+  没有版本要求;但 `redis.addr` 必填 —— 不知道谁在线就不知道该推给谁。
 
 ## 跑起来
 
@@ -90,21 +91,27 @@ psql "$PG_DSN" -f migrations/0004_outbox.sql
 psql "$PG_DSN" -f migrations/0005_owner_unique.sql
 psql "$PG_DSN" -f migrations/0006_msg.sql
 
-# 2. core:先起,把 gRPC 端口准备好
+# 2. core:先起,把 gRPC 端口准备好。store 与 pusher 默认内嵌
 cd cmd/core
-cp config.example.json core.json          # 改 pg_dsn / kafka / nats / instance_id
+cp config.example.json core.json          # 改 pg_dsn / kafka / nats / instance_id / redis
 go run . -config core.json
 
 # 3. gateway
 cd cmd/gateway
-cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr
+cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr / redis
 go run . -config gateway.json
 
-# 4. pusher(形态 B;形态 A 里它应该跑在 core 里,还没接)
+# 4. pusher —— 形态 B 才需要。形态 A 里 core 默认内嵌它(pusher.enabled)
+#    拆出去的话:core.json 置 pusher.enabled=false,cmd/pusher 的消费组
+#    填同一个 "linkx-pusher" —— 沿用已提交的 offset,重启期间的消息不会漏推
 cd cmd/pusher
 cp config.example.json pusher.json        # 改 kafka / pg / redis
 go run . -config pusher.json
 ```
+
+**`pusher.enabled` 默认开启,且 `redis.addr` 缺失时 core 拒绝启动。**
+这是有意的:推送失效的表象是「用户收不到消息」,等用户报障发现,比启动失败
+晚得多。确定不推送的部署显式置 false。
 
 gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行推送,
 对集群内的 pusher)。`gateway_addr` 要填成 pusher 能拨到的 `host:port`,端口
@@ -278,8 +285,6 @@ ConvService.AddMember
   会把整个分区堵住,而同一分区的其他会话只能等。按 conv 再做一层 lane
   并行可以解决,但它会让「同会话有序」从「Kafka 分区保证」变成「代码保证」,
   所以先不做。
-- **pusher 没进 core**。形态 A 的设计是「一个 core 进程」,但 pusher 需要
-  Redis 而 core 目前没连 Redis。独立进程跑通了,装配是纯配置工作。
 - **推送可能早于落库**。store 与 pusher 是并行读同一个 kafka-seq 的两个消费者,
   所以客户端收到推送时,那条消息不一定已经出现在 `conv_msg` 里。这不是 bug,
   是这条链路的固有性质:补缺口(FORWARD)不能「拉一次就断定没漏」,要再确认

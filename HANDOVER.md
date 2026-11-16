@@ -17,15 +17,17 @@ IM / 游戏向的长连接消息链路。一条消息从客户端进来，经过
                                         ├─ ingress    校验 → 写 raw
                                         ├─ sequencer  raw → kafka-seq
                                         ├─ store      kafka-seq → conv_msg
-                                        └─ history    conv_msg → 客户端
+                                        ├─ history    conv_msg → 客户端
+                                        └─ pusher     kafka-seq → 扇出
 
-kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户端
+pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──> gateway ──> 客户端
 ```
 
-规模：33 个 commit，约 1.5 万行 Go，171 个 Test 函数，8 张 PG 表，2 个 Kafka topic。
+规模：34 个 commit，约 1.5 万行 Go，171 个 Test 函数，8 张 PG 表，2 个 Kafka topic。
 
-**它已经能跑。** 四个进程 + 四个中间件拼起来做过一次端到端验证，18 条断言全绿
-(见 `e2e/`)。但只在单网关、单消费者的配置下跑过，见第 10 节。
+**它已经能跑。** 形态 A 的两个进程(gateway + core,pusher 内嵌)+ 四个中间件
+拼起来跑过端到端验证，18 条断言全绿(见 `e2e/`)。但只在单网关、单消费者的
+配置下跑过，见第 10 节。
 
 ---
 
@@ -46,8 +48,9 @@ kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户
 
 两条概括：
 
-1. **形态 A 目前是三个进程**（gateway + core + pusher），不是一个。pusher 要
-   Redis，而 core 没连 Redis，所以它独立跑。装配成两个进程是纯配置工作。
+1. **形态 A 是两个进程**（gateway + core）。pusher 内嵌在 core 里
+   (`pusher.enabled`,默认开),代价是 core 必须配 `redis.addr` —— 缺了
+   启动直接失败,而不是静默不推。
 2. **形态 B 差两个入口**。`IngressService` 和 sequencer 的逻辑都在库里，
    但没有 `cmd/ingress` 和 `cmd/sequencer`。拆出来是复制 `cmd/core` 的装配代码。
 
@@ -101,9 +104,11 @@ kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户
      │  headers 再加 seq / ts / raw_off
      ▼
 ⑥ 分叉：两个独立消费者并行读同一个 kafka-seq
+     │  形态 A 里都在 core 进程内；形态 B 里各自独立进程
+     │  消费组必须不同（见 7.2）
      │
      ├─ store   (AtStart) → conv_msg，ON CONFLICT DO NOTHING
-     └─ pusher  (AtEnd)   → 算收件人 → presence.Lookup(uids)
+     └─ pusher  (AtEnd)   → 算收件人 → presence.Lookups(uids)
                             → 按网关分组 → GatewayPushService.Push
      ▼
 ⑦ gateway/push.go
@@ -142,7 +147,7 @@ kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户
 |---|---|---|---|
 | 会话状态（成员 / 角色 / 禁言 / 封禁 / 解散） | PG `conv` `conv_member` `user_ban` | `conv.Store` | `ingress.Rules`、`history`、`pusher` |
 | 会话 seq + 去重表 | PG `conv_seq` `seq_ckpt` `seq_dedup_seg` | `sequencer/adapter/pgstore` | 只有 sequencer 自己 |
-| 在线状态 | Redis `online:<uid>` | `presence.Registry`（gateway 进程） | `presence.Reader`（pusher 进程） |
+| 在线状态 | Redis `online:<uid>` | `presence.Registry`（gateway 进程） | `presence.Reader`（core 内嵌的 pusher，或形态 B 的 cmd/pusher） |
 | 消息历史 | PG `conv_msg` | `store` 消费者 | `history` |
 | 待投递事件 | PG `conv_outbox` | `conv.Store`（写）/ `conv.Relay`（标记 sent） | `conv.Relay` |
 
@@ -163,13 +168,16 @@ kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户
 | | 形态 A（小规模） | 形态 B（大规模） |
 |---|---|---|
 | gateway | 独立进程 | 独立进程 |
-| ingress / sequencer | 在 `core` 里 | `cmd/ingress` + `cmd/sequencer`（**未实现**） |
-| conv / history | 在 `core` 里 | 需要一起拆，没做 |
+| ingress / sequencer / conv / history / store / pusher | 一个 `core` 进程 | 各自独立 |
 | store 消费者 | `core` 里（`store.enabled`） | `cmd/store` |
-| pusher | 独立进程 | 独立进程 |
+| pusher | `core` 里（`pusher.enabled`） | `cmd/pusher` |
 
 **打包不减中间件**。形态 A 仍然要 Kafka + PG + NATS + Redis。少的是进程数，
 不是依赖；模块之间仍然走 Kafka 和 NATS，不做内存直连 —— 否则 A 和 B 的行为会分叉。
+
+**core 多了一条硬依赖**：pusher 默认开启，要读 Redis 的在线状态，
+所以 `redis.addr` 缺失时 core 拒绝启动。不推送的部署显式置
+`pusher.enabled = false`，Redis 就不是必需的。
 
 端口分配：
 
@@ -315,8 +323,10 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ### 起一套本地环境
 
-见 `e2e/README.md`。一句话版：`docker compose up -d` → 编译三个服务和 e2e 客户端 →
-`./reset.sh --keep` 建表和 topic → 三个终端起服务 → `./bin/e2e`。
+见 `e2e/README.md`。一句话版：`docker compose up -d` → 编译两个服务和 e2e 客户端 →
+`./reset.sh --keep` 建表和 topic → 两个终端起服务（gateway + core，pusher 内嵌）→
+`./bin/e2e`。想验形态 B 的独立 pusher，把 core 的 `pusher.enabled` 置 false 再起
+`cmd/pusher`，消费组不变。
 
 **重跑必须 `reset.sh`**。`conv_id` 和 `uid` 是写死的，上一次留下的群成员关系会让
 下一次断言失去意义。而且清库之后 sequencer 会从 raw offset 0 重新消费，
@@ -363,9 +373,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 ### 测过的
 
 - `go test -race ./...` 全绿，171 个 Test 函数。
-- **端到端跑通过一次**（`e2e/`，18 条断言）：建群、事件 seq 先于消息、双向推送、
+- **端到端跑通过**（`e2e/`，18 条断言）：建群、事件 seq 先于消息、双向推送、
   历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发 10 条 seq 无空洞、
-  分页翻到头、帧预算截断。
+  分页翻到头、帧预算截断。pusher 接进 core 后复跑过一次（两进程形态，全绿；
+  core 关停时输出 pusher 统计：22 收件人全部送达，0 failed / 0 offline / 0 dead）。
+  独立 pusher 的三进程形态在接入前也跑过。
 - 在线状态手工验过两条：连接关闭后 key 立刻消失（`DBSIZE`=0）；`kill -9` 网关后
   约 12s TTL 兜底清掉。
 - 关键路径做过反向验证（把修复去掉，确认测试会红）：device 过滤、uid 去重、
@@ -390,12 +402,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 2. **多网关 + 崩溃场景的端到端验证**。现在这套东西第一次跑就抓出了一个真 bug，
    说明「以为对的地方」还有。
 3. **`cmd/ingress` / `cmd/sequencer`**。形态 B 的拆分，是复制 `cmd/core` 的装配。
-4. **pusher 接进 core**。形态 A 说好是一个进程，差一个 Redis 连接。
-5. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
+4. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
    现在没有数据支撑，别猜。
-6. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
+5. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
    必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
-7. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
+6. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
 
 已知但当前接受、不打算改的：
@@ -444,7 +455,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ## 14. 变更历史
 
-`git log --oneline`，33 个 commit。每个 commit message 都写了「改了什么 + 为什么」，
+`git log --oneline`。每个 commit message 都写了「改了什么 + 为什么」，
 比这份文档细。几条值得单独知道的：
 
 | commit | 事 |
@@ -452,3 +463,4 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 | `3cc6b07` | `pending` 从 dedupKey 单键改成 `(key, seq)`。1s 窗口下 20% 复现 |
 | `fcf2a95` | 状态变更在管理接口返回前同步推进 raw，消除「先发消息后显示入群」 |
 | `e84a654` | 历史帧预算截断方向修正。端到端才发现的真 bug |
+| 本次 | pusher 内嵌进 core，形态 A 收敛成两个进程。端到端 18 条断言复跑全绿 |

@@ -1,13 +1,15 @@
-// Command core 是形态 A 的核心进程:ingress + conv + sequencer + history
-// 打包在一个进程里,对网关暴露 IngressService、ConvService、HistoryService。
-// store 消费者默认也在这里开(store.enabled),关掉则推给 cmd/store。
+// Command core 是形态 A 的核心进程:ingress + conv + sequencer + history +
+// store + pusher 打包在一个进程里,对网关暴露 IngressService、ConvService、
+// HistoryService。store 与 pusher 都可以用各自的 enabled 关掉,推给形态 B
+// 的独立进程(cmd/store、cmd/pusher)。
 //
-// pusher 不在这个进程里:它需要 Redis,而 core 目前不连 Redis。形态 A 里
-// 它仍然是一个独立进程(见 README 的"两种部署形态"与"已知限制")。
+// pusher 是唯一需要 Redis 的子系统(读在线状态)。它默认开启 —— 形态 A 的
+// 完整链路需要它,而「推送静默失效」比「启动失败」难查得多,所以
+// redis.addr 缺失时直接拒绝启动;确定不推送的部署显式置 pusher.enabled=false。
 //
 // 启动顺序:sequencer 先起(开始消费 raw),再起 gRPC(开始接单)。
 // 关停顺序反过来:先停 gRPC(不再接新消息),等在途请求完成,再停 sequencer
-// (做最终快照),最后关 ingress 与连接。
+// (做最终快照),最后 cancel 掉 relay / store / pusher 这些下游消费者。
 package main
 
 import (
@@ -24,15 +26,19 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/presence"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	"github.com/plsenp/linkx/pushclient"
+	"github.com/plsenp/linkx/pusher"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
 	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
@@ -130,10 +136,14 @@ func run(path string) error {
 		}
 	}
 
-	// 子系统:sequencer、gRPC、outbox relay,以及可选的 store 消费者。
+	// 子系统:sequencer、gRPC、outbox relay,以及可选的 store / pusher 消费者。
 	storeOn := cfg.storeOn()
+	pusherOn := cfg.pusherOn()
 	subsystems := 3
 	if storeOn {
+		subsystems++
+	}
+	if pusherOn {
 		subsystems++
 	}
 	errCh := make(chan error, subsystems)
@@ -224,9 +234,61 @@ func run(path string) error {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}
 
+	// ---- pusher:消费 kafka-seq 推给在线用户 ----
+	//
+	// 消费组必须与 sequencer、store 都不同(见 7.2)。它只读在线状态
+	// (HVALS),不做 HEXPIRE 探针:那是写端(网关)的能力校验,读端连
+	// HGETALL 都不写,Redis 版本不够也照样能读。
+	var fan *pusher.Fanout
+	if pusherOn {
+		rdb, err := rueidis.NewClient(rueidis.ClientOption{
+			InitAddress: []string{cfg.Redis.Addr},
+			Username:    cfg.Redis.Username,
+			Password:    cfg.Redis.Password,
+			SelectDB:    cfg.Redis.DB,
+		})
+		if err != nil {
+			return fmt.Errorf("pusher: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
+		}
+		defer rdb.Close()
+
+		reader, err := presence.NewReader(rdb, cfg.Redis.KeyPrefix)
+		if err != nil {
+			return err
+		}
+		pc := pushclient.New(log)
+		defer pc.Close()
+
+		// 收件人来自 convStore:校验读的状态、ConvService 写的状态、
+		// 推送算收件人用的状态,是同一份。
+		fan, err = pusher.NewFanout(convStore, reader, pc, pusher.Config{
+			LookupBatch:  cfg.Pusher.LookupBatch,
+			PushTimeout:  cfg.Pusher.PushTimeout.Std(),
+			RouteTimeout: cfg.Pusher.RouteTimeout.Std(),
+			RetryBudget:  cfg.Pusher.RetryBudget.Std(),
+			Logger:       log,
+		})
+		if err != nil {
+			return err
+		}
+		pcons, err := pusher.NewConsumer(pusher.ConsumerConfig{
+			Brokers: cfg.KafkaBrokers,
+			Topic:   cfg.SeqTopic,
+			Group:   cfg.pusherGroup(),
+			Fanout:  fan,
+			Logger:  log,
+		})
+		if err != nil {
+			return err
+		}
+		defer pcons.Close()
+		go func() { errCh <- pcons.Run(rootCtx) }()
+	}
+
 	log.Info("core started",
 		"grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic,
-		"validation", cfg.validationOn(), "store", storeOn)
+		"validation", cfg.validationOn(), "store", storeOn, "pusher", pusherOn,
+		"redis", cfg.Redis.Addr)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -274,6 +336,17 @@ func run(path string) error {
 		}
 	}
 
+	// 与 cmd/pusher 对齐的收尾统计:推送量与放弃量在这里最有用,
+	// dead 增长说明有批次超了重试预算,消息在 conv_msg 里但没推出去。
+	if fan != nil {
+		s := fan.Stats()
+		log.Info("pusher stats",
+			"messages", s.Messages, "recipients", s.Recipients,
+			"delivered", s.Delivered, "failed", s.Failed, "offline", s.Offline,
+			"no_route", s.NoRoute, "push_errors", s.PushErrors,
+			"route_errors", s.RouteErrors, "dead", s.Dead, "invalid", s.Invalid)
+	}
+
 	log.Info("core stopped")
 	return runErr
 }
@@ -302,6 +375,19 @@ type config struct {
 	// 就留给 relay,状态已经提交,回滚不了。
 	EventSyncTimeout appconfig.Duration `json:"event_sync_timeout"`
 
+	// Redis 目前只有 pusher 用:读在线状态(HVALS)。网关是写端,两边
+	// 必须指向同一个实例、同一个 db、同一个 key 前缀 —— 不然表现为
+	// 「推送永远找不到人」,且没有任何报错。
+	Redis struct {
+		Addr     string `json:"addr"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		DB       int    `json:"db"`
+		// KeyPrefix 必须与网关一致,两边默认都是 "online:"。
+		// 改一边就必须同时改另一边。
+		KeyPrefix string `json:"key_prefix"`
+	} `json:"redis"`
+
 	Validation struct {
 		// 用指针区分「没配」和「配了 false」。零值 false 会让忘记配的
 		// 部署静默跳过校验,那是最危险的方向。
@@ -313,6 +399,24 @@ type config struct {
 		Enabled       *bool  `json:"enabled"`
 		ConsumerGroup string `json:"consumer_group"`
 	} `json:"store"`
+
+	Pusher struct {
+		// 默认开启。redis.addr 缺失时启动直接失败(见 setDefaults),
+		// 而不是静默不推 —— 推送失效的表象是「用户收不到消息」,在
+		// 用户侧,比启动失败晚发现得多。
+		Enabled *bool `json:"enabled"`
+		// ConsumerGroup 必须与 sequencer、store 都不同。
+		ConsumerGroup string `json:"consumer_group"`
+		// LookupBatch 是一次 Redis pipeline 查多少个 uid。
+		LookupBatch int `json:"lookup_batch"`
+		// PushTimeout 是单次 Push RPC 的超时。
+		PushTimeout appconfig.Duration `json:"push_timeout"`
+		// RouteTimeout 是查成员 + 查在线的时间预算。
+		RouteTimeout appconfig.Duration `json:"route_timeout"`
+		// RetryBudget 是一批记录放弃前允许重试多久。必须小于 kafka 的
+		// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
+		RetryBudget appconfig.Duration `json:"retry_budget"`
+	} `json:"pusher"`
 
 	Sequencer struct {
 		DedupWindow      appconfig.Duration `json:"dedup_window"`
@@ -355,6 +459,18 @@ func (c *config) setDefaults() error {
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
 	}
+	if c.Pusher.LookupBatch <= 0 {
+		c.Pusher.LookupBatch = 500
+	}
+	if c.Pusher.PushTimeout <= 0 {
+		c.Pusher.PushTimeout = appconfig.Duration(3 * time.Second)
+	}
+	if c.Pusher.RouteTimeout <= 0 {
+		c.Pusher.RouteTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.Pusher.RetryBudget <= 0 {
+		c.Pusher.RetryBudget = appconfig.Duration(2 * time.Minute)
+	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
@@ -368,6 +484,12 @@ func (c *config) setDefaults() error {
 		// 静态成员 ID:重启后保持分区归属,避免触发 rebalance。
 		// 多实例部署时必须各不相同。
 		return errors.New("instance_id 不能为空")
+	}
+	// 默认开启的子系统,缺依赖就拒绝启动。宁可失败得早、失败得响:
+	// 「推送不工作」的表象是用户收不到消息,等用户报障已经太晚。
+	if c.pusherOn() && c.Redis.Addr == "" {
+		return errors.New("redis.addr 不能为空:pusher 默认开启,需要读在线状态;" +
+			"不推送的部署请显式置 pusher.enabled = false")
 	}
 	return nil
 }
@@ -389,4 +511,17 @@ func (c *config) storeGroup() string {
 		return c.Store.ConsumerGroup
 	}
 	return "linkx-store"
+}
+
+// pusherOn 表示是否在 core 里跑推送消费者。默认开启 —— 形态 A 的完整链路
+// 需要它;关掉只适用于推送单独部署的形态 B。
+func (c *config) pusherOn() bool {
+	return c.Pusher.Enabled == nil || *c.Pusher.Enabled
+}
+
+func (c *config) pusherGroup() string {
+	if c.Pusher.ConsumerGroup != "" {
+		return c.Pusher.ConsumerGroup
+	}
+	return "linkx-pusher"
 }

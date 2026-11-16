@@ -3,3 +3,6 @@ CHANGELOG.md
 *.test
 .workbuddy/
 e2e/bin/
+/core
+/gateway
+/pusher

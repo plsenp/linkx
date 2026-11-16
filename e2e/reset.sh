@@ -44,8 +44,9 @@ for t in raw kafka-seq; do
 done
 
 echo "== 重置完成 =="
-echo "接下来手动启动三个服务(它们必须长期驻留,不能挂在执行命令的子进程下):"
-echo "  ./bin/core    -config core.json"
+echo "接下来手动启动两个服务(它们必须长期驻留,不能挂在执行命令的子进程下):"
+echo "  ./bin/core    -config core.json    # pusher 内嵌在 core 里"
 echo "  ./bin/gateway -config gateway.json"
-echo "  ./bin/pusher  -config pusher.json"
 echo "然后跑 ./bin/e2e"
+echo "想验证形态 B(推送独立进程):core.json 里 pusher.enabled 置 false,"
+echo "再起 ./bin/pusher -config pusher.json"

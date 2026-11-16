@@ -109,6 +109,27 @@ docker exec linkx-e2e-redis-1 redis-cli HTTL online:1001 FIELDS 1 <sid>
 - **连接关闭后 key 立刻消失**(走 HDEL,不等 TTL):全客户端退出后 `DBSIZE` = 0。
 - **`kill -9` 网关后 TTL 兜底**:在线记录在约 12s 后消失(TTL 10s)。
 
+## 多网关 + 崩溃套件（`./bin/e2e -multi`）
+
+在标准套件之外,可选地跑一组双网关 + 进程崩溃的断言。前提:标准拓扑之外
+再起一台网关(`gateway2.json`,监听 8081/9092),以及一台 sequencer
+(`sequencer.json`);ingress / store / pusher / gateway(gw1)与标准套件相同。
+
+它验的四个场景:
+
+1. **双网关路由**。alice 在 gw1、bob 在 gw2(不同 device 名 —— gwx 顶号键
+   是 `(uid, device)`,且只在单网关 Registry 内生效),跨网关单聊、双向推送。
+2. **故障隔离**。gw2 `kill -9`:bob 的连接断开,alice 不受影响;Redis 里
+   bob 的 field 靠 TTL 兜底消失,alice 的还在。
+3. **恢复**。gw2 重启、bob 重连后,alice 发的新消息**第一次尝试即送达**。
+4. **pushclient 的 drop 语义**。这是第 3 条背后的修复:网关不可达期间,
+   池化连接进入 gRPC 重连退避(最长 2 分钟),期间所有推送白白失败 ——
+   一次故障被连接池放大成一条远比故障长的投递失败窗口。现在传输层失败
+   时丢弃池化连接,下一条推送全新拨号。
+
+`gateway2.json` 的 `device` 相关配置与 `gateway.json` 完全对称,token 表、
+redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

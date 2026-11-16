@@ -27,10 +27,11 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 
 **它已经能跑。** 两种部署形态都拼起来跑过端到端验证（同一套 18 条断言，
 见 `e2e/`）：形态 A 两个进程（gateway + core，store/pusher 内嵌），形态 B
-五个进程（gateway / ingress / sequencer / store / pusher）。另有多网关 +
-崩溃套件（`-multi`，16 条断言）：双网关路由、网关 `kill -9` 与重启后推送
-恢复，都验过 —— 顺带抓出并修掉了 pushclient 的退避窗口缺陷。仍没验的
-（rebalance、长时间故障注入）见第 10 节。
+五个进程（gateway / ingress / sequencer / store / pusher）。另有两个专项
+套件：多网关 + 崩溃（`-multi`，16 条断言）—— 双网关路由、网关 `kill -9`
+与重启后推送恢复，顺带抓出并修掉了 pushclient 的退避窗口缺陷；rebalance
+（`-rebalance`，18 条断言）—— 消费组扩缩容、`kill -9` 后的分区交接与
+交接窗口零丢失。仍没验的（长时间故障注入）见第 10 节。
 
 ---
 
@@ -402,6 +403,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
   **pushclient 的池化连接把一次网关故障放大成一条远比故障长的投递失败窗口**
   （gRPC 重连退避最长 2 分钟，期间推送白白失败）—— 传输层失败时丢弃池化连接，
   下一条推送全新拨号，丢失窗口收敛为网关真实不可达的那一段。
+- **rebalance 套件**（`e2e/ -rebalance`，18 条断言）：消费组扩缩容的
+  真实验证 —— pusher/store 扩容后 64 分区对半分割、分割窗口的消息零丢失；
+  `kill -9` 后分区交接要跨过 10s session timeout，victim 会话靠
+  「kafka-seq offset 差值实测分区归属」选在被 kill 成员名下，交接后消息
+  照常送达且全量 FORWARD 连续；SIGTERM 走 LeaveGroup 立即回到单成员。
 - 关键路径做过反向验证（把修复去掉，确认测试会红）：device 过滤、uid 去重、
   单聊不走库、presence 分批、事件当事人、截断方向、分页边界、uid 取自连接。
 
@@ -409,7 +415,6 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 | 项 | 为什么重要 |
 |---|---|
-| **rebalance** | store / pusher 都是单实例消费 64 分区。扩缩容时 offset 提交与重新分配没验过 |
 | **`kafkarun` 的真实调用顺序** | `sequencer/HANDOVER.md` 第 8 节已列，只有编译级验证 |
 | **Kafka / PG 长时间不可用** | 只做了 fake 层的失败注入 |
 
@@ -419,9 +424,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 1. **`ConvService` 没有鉴权**。假设内网可信，任何能连上 gRPC 的调用方都能以任意
    uid 建群、踢人。上生产前必须加 mTLS 或调用方身份校验。**这是最高优先级**。
-2. **rebalance 验证**。store / pusher 单实例消费 64 分区，扩缩容时的 offset
-   提交与重新分配没验过（验证边界第 10 节）。
-3. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
+2. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
    现在没有数据支撑，别猜。
 4. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
    必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
@@ -484,4 +487,5 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 | `e84a654` | 历史帧预算截断方向修正。端到端才发现的真 bug |
 | `498dc5f` | pusher 内嵌进 core，形态 A 收敛成两个进程。端到端 18 条断言复跑全绿 |
 | `6c320a2` | 多网关 + 崩溃套件抓出 pushclient 退避窗口缺陷：传输失败即弃连接，下一条全新拨号 |
+| `70c2be3` | rebalance 套件：扩缩容、kill -9 分区交接、交接窗口零丢失，18 条断言全绿 |
 | 本次 | 形态 B 落地：新增 cmd/ingress、cmd/sequencer；cmd/store 退成纯消费者（9093 的 HistoryService 没有调用方，历史由 cmd/ingress 提供）。形态 B 端到端 18 条断言全绿 |

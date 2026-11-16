@@ -130,6 +130,24 @@ docker exec linkx-e2e-redis-1 redis-cli HTTL online:1001 FIELDS 1 <sid>
 `gateway2.json` 的 `device` 相关配置与 `gateway.json` 完全对称,token 表、
 redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)。
 
+## rebalance 套件（`./bin/e2e -rebalance`）
+
+消费组扩缩容的真实验证（HANDOVER「没测的」清单第三条）。前提:形态 B 五进程
+外部启动（ingress / sequencer / store / pusher / gateway），套件托管 pusher2
+与 store2 —— 扩容对象、崩溃对象必须握在手里。
+
+场景:
+
+1. **pusher 扩容**:新成员加入,64 分区 32/32 分割;分割窗口(eager 协议下
+   旧成员先全部 revoke)里发的消息照常送达。
+2. **pusher 崩溃交接**:victim 会话靠实测选定 —— 候选会话发一条消息,用
+   kafka-seq 的 log end offset 差值看分区归属,选中落在被 kill 成员名下的。
+   `kill -9` 后立刻发消息,组内要跨过 10s session timeout 才踢人、交接、
+   从已提交 offset 继续 —— 消息 25s 内送达,全量 FORWARD 连续。
+3. **store 扩容/缩容**:同构。SIGTERM 走 LeaveGroup 立即回到单成员;
+   kill -9 要等 session timeout。两条路径的时间预期不同,这是代码里
+   「动态成员 + 处理完才提交」两个前提的直接结果。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

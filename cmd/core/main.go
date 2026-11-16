@@ -1,7 +1,9 @@
-// Command core 是形态 A 的核心进程:ingress + sequencer 打包在一个进程里,
-// 对网关暴露 IngressService。
+// Command core 是形态 A 的核心进程:ingress + conv + sequencer + history
+// 打包在一个进程里,对网关暴露 IngressService、ConvService、HistoryService。
+// store 消费者默认也在这里开(store.enabled),关掉则推给 cmd/store。
 //
-// store 与 pusher 还没实现,留了装配位置(见 README 的"两种部署形态")。
+// pusher 不在这个进程里:它需要 Redis,而 core 目前不连 Redis。形态 A 里
+// 它仍然是一个独立进程(见 README 的"两种部署形态"与"已知限制")。
 //
 // 启动顺序:sequencer 先起(开始消费 raw),再起 gRPC(开始接单)。
 // 关停顺序反过来:先停 gRPC(不再接新消息),等在途请求完成,再停 sequencer

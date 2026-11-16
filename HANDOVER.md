@@ -1,0 +1,454 @@
+# linkx 交接文档
+
+写给接手整个项目的人。README 讲「它由什么组成」，这里讲「一条消息怎么流过去、
+哪几处会咬人、现在到哪一步、下一步该动哪」。
+
+最后更新:2026-11-16
+
+---
+
+## 1. 三十秒判断这是什么
+
+IM / 游戏向的长连接消息链路。一条消息从客户端进来，经过接入、校验、定序、
+落库、推送五道，最后到收件人的连接上。
+
+```
+客户端 ──WS/裸TCP──> gateway ──gRPC──> core
+                                        ├─ ingress    校验 → 写 raw
+                                        ├─ sequencer  raw → kafka-seq
+                                        ├─ store      kafka-seq → conv_msg
+                                        └─ history    conv_msg → 客户端
+
+kafka-seq ──> pusher ──> Redis(谁在线) ──> gateway ──> 客户端
+```
+
+规模：33 个 commit，约 1.5 万行 Go，171 个 Test 函数，8 张 PG 表，2 个 Kafka topic。
+
+**它已经能跑。** 四个进程 + 四个中间件拼起来做过一次端到端验证，18 条断言全绿
+(见 `e2e/`)。但只在单网关、单消费者的配置下跑过，见第 10 节。
+
+---
+
+## 2. 现在到哪一步
+
+| 模块 | 状态 | 差什么 |
+|---|---|---|
+| `gateway/` | 可用 | — |
+| `presence/` | 可用 | — |
+| `ingress/` | 可用 | — |
+| `conv/` | 可用 | 无鉴权 |
+| `sequencer/` | 可用 | — |
+| `store/` + `history/` | 可用 | `conv_msg` 无归档 |
+| `pusher/` + `pushclient/` | 可用 | 无成员缓存，单分区串行 |
+| `cmd/gateway` `cmd/core` `cmd/store` `cmd/pusher` | 可用 | — |
+| `cmd/ingress` `cmd/sequencer` | **不存在** | 形态 B 拆不开 |
+| `e2e/` | 可用 | 手工跑，没进 CI |
+
+两条概括：
+
+1. **形态 A 目前是三个进程**（gateway + core + pusher），不是一个。pusher 要
+   Redis，而 core 没连 Redis，所以它独立跑。装配成两个进程是纯配置工作。
+2. **形态 B 差两个入口**。`IngressService` 和 sequencer 的逻辑都在库里，
+   但没有 `cmd/ingress` 和 `cmd/sequencer`。拆出来是复制 `cmd/core` 的装配代码。
+
+---
+
+## 3. 三十分钟上手路径
+
+按这个顺序读，不要从 `gateway/handler.go` 第一行开始：
+
+1. **`README.md` 的「协议」和「业务规则」两节**。先知道帧长什么样、校验有哪五条。
+2. **`proto/linkx/gateway/v1/gateway.proto`**（约 200 行）。整个系统的词汇表：
+   Cmd、ErrorCode、SendRequest、Push。看完这个再读任何 Go 代码都不迷路。
+3. **`gateway/handler.go`** 的 `OnFrame` → `handleSend` → `handleHistory`。
+   只看一个问题：**它把什么交给下游、把什么留在自己这里**。
+4. **`ingress/service.go` 的 `Send`**（校验）和 **`ingress/ingress.go` 的 `Send`**
+   （写 raw + 等 seq）。这是全系统唯一一个「完整用例」，其余模块都是它的上游或下游。
+5. **`ingress/rules.go`**。五条规则的顺序有理由，注释里写了。
+6. **`conv/conv.go` + `conv/store.go`**。状态长什么样、谁能写。
+7. **`sequencer/HANDOVER.md`**。定序是唯一一个有独立交接文档的模块，
+   因为它是唯一一个「改错了会静默丢数据」的模块。
+8. **`pusher/pusher.go`** 的 `Deliver`。收件人怎么算，二十行看完。
+9. **`store/store.go`** 的 `Insert` 和 `history/service.go` 的 `List`。
+
+`seqmsg/`、`deliver/`、`pushclient/`、`ingressclient/`、`historyclient/` 都是
+薄封装，最后扫一眼即可。
+
+---
+
+## 4. 一条消息的一生
+
+```
+① 客户端 CMD_SEND
+     │  帧头 seq = 客户端自己递增的请求号，与消息 seq 无关
+     ▼
+② gateway/handler.go:handleSend
+     │  认证态检查 / payload 上限 / 解析 SendRequest / 填 uid
+     ▼
+③ ingressclient → gRPC IngressService.Send   (core:9090)
+     │
+     ▼
+④ ingress.Service.Send（校验）→ ingress.Ingress.Send（投递）
+     │  a. 参数校验（uid / conv / cmid 非空；网关也校验过，这里再挡一次）
+     │  b. Rules.Check：封禁 → 单聊参与方 → 群存在 → 在群 → 未禁言
+     │  c. 注册 NATS 回复等待（通配订阅在构造时就建好了）
+     │  d. ProduceSync 写 raw（key = conv_id；headers: sender / cmid / reply）
+     │  e. 等 NATS 回 seq（send_timeout，默认 5s）
+     │  f. 回 SendResponse{seq}；业务拒绝走 SendResponse.error，传输故障走 gRPC status
+     ▼
+⑤ sequencer（每分区一个 worker，单线程）
+     │  按 (conv, sender, cmid) 去重 → 分配会话内 seq → 写 kafka-seq
+     │  headers 再加 seq / ts / raw_off
+     ▼
+⑥ 分叉：两个独立消费者并行读同一个 kafka-seq
+     │
+     ├─ store   (AtStart) → conv_msg，ON CONFLICT DO NOTHING
+     └─ pusher  (AtEnd)   → 算收件人 → presence.Lookup(uids)
+                            → 按网关分组 → GatewayPushService.Push
+     ▼
+⑦ gateway/push.go
+     │  Registry.Sessions(uid, device) 收齐本地连接
+     │  一次 gwx.Broadcast（按 codec 分组，整组只编码一次）
+     ▼
+⑧ 客户端 CMD_PUSH，按 (conv, seq) 去重排序
+```
+
+三条旁路：
+
+| 旁路 | 入口 | 路径 |
+|---|---|---|
+| 状态变更 | `ConvService.*` | 一个 PG 事务（改状态 + 写 outbox）→ 提交后 `relay.DeliverPending(conv)` 同步写 raw → 失败留给 relay 每秒扫 |
+| 拉历史 | `CMD_HISTORY` | gateway 填 uid → `HistoryService.List` → `conv.CanAccess` → `store.LoadRange/LoadAfter` → gateway 按帧预算截断 |
+| 在线状态 | gwx 钩子 | `OnAuthed` → `HSET online:<uid> sid=gw` + `HEXPIRE`；`OnClose` → `HDEL`；后台每 30s 续期 |
+
+**④ 和 ⑤ 之间有个容易忽略的点**：客户端拿到 ack 时，消息只是「定了序」。
+落库和推送是 ⑥ 里两个独立的消费者，可能都还没发生。这不是 bug，是异步链路的
+固有性质，第 7 节第 4 条展开。
+
+**`kind` 不在这条路上**。gateway 的 `SendRequest` 根本没有这个字段，
+`ingress.Service` 也不往 `deliver.Outbound` 里填。只有 `conv.Relay` 会写
+`kind=conv_event`。这是有意的：否则客户端就能伪造事件往消息流里注入
+「X 退群了」。
+
+---
+
+## 5. 每份状态只有一个写入方
+
+这是整个项目最重要的心智模型。任何一种状态只有一个写入方，跨过它去写就会
+出现「校验读到的」和「变更提交的」不是同一份数据，而这类不一致只会在线上以
+「退群后还能发消息」的形式出现。
+
+| 状态 | 存在哪 | 唯一写入方 | 读者 |
+|---|---|---|---|
+| 会话状态（成员 / 角色 / 禁言 / 封禁 / 解散） | PG `conv` `conv_member` `user_ban` | `conv.Store` | `ingress.Rules`、`history`、`pusher` |
+| 会话 seq + 去重表 | PG `conv_seq` `seq_ckpt` `seq_dedup_seg` | `sequencer/adapter/pgstore` | 只有 sequencer 自己 |
+| 在线状态 | Redis `online:<uid>` | `presence.Registry`（gateway 进程） | `presence.Reader`（pusher 进程） |
+| 消息历史 | PG `conv_msg` | `store` 消费者 | `history` |
+| 待投递事件 | PG `conv_outbox` | `conv.Store`（写）/ `conv.Relay`（标记 sent） | `conv.Relay` |
+
+**`conv_msg` 的主键就是幂等键**。`(conv_id, seq)`，重复消费撞主键直接跳过。
+所以 store 的 offset 可以「写完再提交」，提交失败就重放，不需要额外的去重表。
+
+**`conv_outbox` 是唯一有两个写入方的表**，但它们写的不是同一批列：
+`conv.Store` 插入行，`conv.Relay` 只改 `sent_ms` / `failed`。这不算破例——
+事件的内容写一次就不变，状态迁移是单向的。
+
+**`conv_outbox` 的 cmid 由 outbox id 派生**（`evt-<id>`），不是随机值。重投
+产生同一个 cmid，sequencer 去重后拿回同一个 seq。
+
+---
+
+## 6. 部署形态与端口
+
+| | 形态 A（小规模） | 形态 B（大规模） |
+|---|---|---|
+| gateway | 独立进程 | 独立进程 |
+| ingress / sequencer | 在 `core` 里 | `cmd/ingress` + `cmd/sequencer`（**未实现**） |
+| conv / history | 在 `core` 里 | 需要一起拆，没做 |
+| store 消费者 | `core` 里（`store.enabled`） | `cmd/store` |
+| pusher | 独立进程 | 独立进程 |
+
+**打包不减中间件**。形态 A 仍然要 Kafka + PG + NATS + Redis。少的是进程数，
+不是依赖；模块之间仍然走 Kafka 和 NATS，不做内存直连 —— 否则 A 和 B 的行为会分叉。
+
+端口分配：
+
+| 进程 | 端口 | 用途 |
+|---|---|---|
+| `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService |
+| `cmd/gateway` | 8080 | 长连接（对客户端） |
+| `cmd/gateway` | 9091 | GatewayPushService（对 pusher） |
+| `cmd/store` | 9093 | HistoryService（形态 B 用） |
+| `cmd/pusher` | 无 | 只出不进 |
+
+`e2e/` 里中间件的端口全在 5xxxx 段（PG 55432 / Redis 56379 / NATS 54222 /
+Kafka 57909），避免和本机 dev 服务撞。
+
+三个消费组，**必须不同**：`linkx-sequencer` / `linkx-store` / `linkx-pusher`。
+
+两个 Kafka topic，**分区数必须相同**（64）：`raw`（`message.timestamp.type=LogAppendTime`，
+`cleanup.policy=delete`）、`kafka-seq`。
+
+---
+
+## 7. 八条容易被踩的规则
+
+按「被咬的概率」排序。前三条是架构级的，改错会静默丢数据。
+
+### 7.1 校验必须在分配 seq 之前
+
+sequencer 的核心不变量是「输出只依赖 raw 记录」。如果它在分配 seq 前查群成员，
+崩溃重放时成员关系可能已经变了，同一条 raw 会被判成不同结果，seq 会断。
+
+所以判定必须发生在**写 raw 之前**。这就是 `ingress.Service.Send` 先
+`Rules.Check` 再写 raw 的原因。任何「先写进去，后面再拒」的改动都会在会话流里
+留下客户端永远等不到的序号。
+
+→ `ingress/ingress.go`、`sequencer/HANDOVER.md` 第 3 节
+
+### 7.2 三个消费者必须是三个消费组
+
+store、pusher、sequencer 都在读 Kafka。共用一个消费组会让它们互相抢分区：
+store 拿到一半、pusher 拿到另一半，两边都缺数据，而且不报错。
+
+→ 各 `cmd` 的 `consumer_group` 默认值
+
+### 7.3 `AtStart` 和 `AtEnd` 不能互换
+
+| 消费者 | 起点 | 理由 |
+|---|---|---|
+| store | `AtStart` | 消费的是**数据**，历史必须补齐 |
+| pusher | `AtEnd` | 消费的是**动作**，重推历史等于给每个在线用户发一堆重复帧 |
+
+把 pusher 改成 `AtStart`，重启一次就会给全网在线用户重发整个 topic 的历史。
+
+→ `store/consumer.go`、`pusher/consumer.go`
+
+### 7.4 推送可能早于落库
+
+store 和 pusher 是并行读同一个 topic 的两个消费者。客户端收到推送时，那条消息
+不一定已经在 `conv_msg` 里。
+
+这个性质第一次端到端就暴露了：收到推送后立刻拉历史，少一条。
+
+**推论**：补缺口（FORWARD）时「拉一次就断定没漏」是错的。正确做法是再确认一次，
+或者等自己的最大 seq 被历史追上。`e2e/client.go` 的 `historyUntil` 就是这个模式。
+
+→ `e2e/README.md` 最后一节
+
+### 7.5 帧预算的截断方向必须跟翻页方向走
+
+这个已经错过一次，端到端才抓到。
+
+网关把历史结果塞进一帧（默认 64KB）时要截断。原来一律从尾部砍（升序后即更大的
+seq），但 BACKWARD 翻页是**往回翻**的：
+
+> 客户端请求 limit=10，现实装不下 10 条，网关返回 [8..16] + has_more。
+> 客户端拿这一页最小的 seq=8 继续翻，拿到 [1..7]。**seq 17 从此再也拿不到** ——
+> 它比客户端手里的最小值大，而 BACKWARD 只往前取。
+
+正确做法：BACKWARD 保留最新的（砍掉更早的），FORWARD 保留最旧的。
+
+单测抓不到这个，因为 fake 的 History 直接给一段静态消息，不涉及「翻完之后还能
+不能拿到」——那是网关和客户端两个模块的交互。改这里必须跑 `e2e/`。
+
+→ `gateway/handler.go:clipHistory`
+
+### 7.6 presence 是旁路索引，不是门禁
+
+在线状态只决定「推送往哪发」，不决定「能不能连上来」。
+
+| 情况 | 正确处置 |
+|---|---|
+| 认证时 Redis 抖动 | **放行**，打 Warn，条目留本地账本等续期补写 |
+| 注销时 Redis 抖动 | 打 Warn，等 TTL；本地账本必须立刻删，否则会把死连接续成活的 |
+| Redis < 7.4（无 `HEXPIRE`） | **启动失败**。能力缺失，重试不会变好 |
+| 启动时连不上 Redis | **启动失败**。rueidis 在 `NewClient` 时就拨号，没有懒连接 |
+
+反过来做（Redis 抖动就拒绝认证）会把一次 Redis 重启放大成全站登录失败。
+
+→ `presence/presence.go`、`STYLE.md` 的「旁路索引坏了要降级」
+
+### 7.7 推送按 uid 寻址，不按 sid 直投
+
+`online:<uid>` 的 field 是 sid、值是网关地址，看着能直投。不行：那是注册那一刻
+的快照。连接断了 TTL 还要兜底 90s，这期间直投会打到死会话上。
+
+按 uid 查 `Registry.Sessions(uid, device)` 拿到的是实时视图，代价是一次分片锁下
+的 map 查找。
+
+→ `gateway/push.go`
+
+### 7.8 `conv_event` 的收件人要补 actor 和 target
+
+退群 / 被踢之后，那条事件才通过 outbox → raw → sequencer 走到 pusher，而成员状态
+在事务里早就改了。只按成员表算的话，**当事人永远收不到「你已被移出群聊」**，
+客户端会一直显示那个群。
+
+所以 `kind=conv_event` 的消息要把 `actor_uid` 和 `target_uid` 补进收件人。
+这是实现 pusher 时才发现的缺陷。
+
+→ `pusher/pusher.go:recipients`
+
+---
+
+## 8. 改代码的检查清单
+
+- [ ] **改了 `.proto`？** 跑 `make proto`，提交 `.pb.go`（生成物入库），两端都改。
+- [ ] **加了 Kafka header？** 三处一起改：`sequencer/types.go` 常量、写入方
+      （`ingress` 或 `conv/relay`）、`seqmsg.Parse`。漏一处不报错，只丢字段。
+- [ ] **改了收件人规则？** `pusher/pusher.go:recipients` + 对应测试。
+      「推送不排除发送者」是有意的，别顺手加上。
+- [ ] **改了分页或截断？** `history/service.go` + `gateway/handler.go:clipHistory`，
+      两个方向都要想一遍，然后跑 `e2e/`。
+- [ ] **改了在线状态？** 写端是 `cmd/gateway`，读端是 `cmd/pusher`，两端靠
+      Redis 的 `key_prefix` / `db` 对齐。改了 key 格式要同时改两边，
+      而且**必须同一个库**——不然表现为「推送永远找不到人」，没有报错。
+- [ ] **改了状态语义？** 写入方只能是 `conv.Store`。跨过它直接 UPDATE 会破坏
+      「校验读到的 = 变更提交的」。
+- [ ] **动了 sequencer？** 先读 `sequencer/HANDOVER.md` 第 6 节的检查清单。
+- [ ] **改了消费逻辑？** 确认消费组没和别的消费者撞上。
+
+---
+
+## 9. 运维手册
+
+### 起一套本地环境
+
+见 `e2e/README.md`。一句话版：`docker compose up -d` → 编译三个服务和 e2e 客户端 →
+`./reset.sh --keep` 建表和 topic → 三个终端起服务 → `./bin/e2e`。
+
+**重跑必须 `reset.sh`**。`conv_id` 和 `uid` 是写死的，上一次留下的群成员关系会让
+下一次断言失去意义。而且清库之后 sequencer 会从 raw offset 0 重新消费，
+旧的 raw 记录会被当成新消息重新分配 seq —— 所以它连 topic 一起重建。
+
+### 必看告警
+
+| 指标 | 阈值 | 含义 |
+|---|---|---|
+| `conv_seq.next_seq` 停滞 | > 1 分钟 | sequencer 卡住，查 worker 是否已 fatal |
+| `seq_ckpt.raw_offset` 落后 raw 末尾 | > 保留期一半 | 快照长期失败，重启会丢数据 |
+| `store.Stats().Invalid` | 增长 | 上游漏写 header，或客户端发了畸形数据 |
+| `store.Stats().Duplicates` | 异常升高 | offset 提交失败重放，或 rebalance 抖动 |
+| `pusher` 的 `Dead` | > 0 | 有批次超过 `retry_budget` 被放弃。消息仍在 `conv_msg`，但推送漏了 |
+| `pusher` 的 `Offline` | 持续偏高 | presence 脏了：TTL 太长，或有网关刚崩过 |
+| gateway 的 `failed` | 持续偏高 | 慢消费者，或连接正在批量关闭 |
+
+### 症状 → 排查顺序
+
+- **客户端一直收不到 ack**：raw 有没有积压 → sequencer 在不在消费 → NATS reply
+  有没有回。NATS 只是加速通道，丢了客户端会重试并命中去重拿回原 seq。
+- **ack 有，历史没有**：`store.enabled` 是不是被关了 → store 消费组是不是和
+  sequencer 撞了 → 消费是不是追上了（看 `stored_ts - ts`）。
+- **有推送没历史 / 有历史没推送**：两个独立消费者，分别查，别当同一个问题。
+- **推送全是 offline**：gateway 的 `gateway_addr` 是不是 pusher 能拨到的地址、
+  端口是不是等于 `grpc_listen`、两端 Redis 的 `addr/db/key_prefix` 是不是同一套。
+- **群里有个人收不到**：`conv_member.state` 是不是 2/3；如果是退群/被踢事件，
+  看 `conv_event` 的 `target_uid` 补人逻辑。
+- **seq 跳号**：先看 sequencer 有没有报 `raw offset gap`。那是 raw 被截断或 topic
+  重建的信号，属于数据丢失级。
+
+### 关停顺序（重要）
+
+- **core**：先停 gRPC（不再接新消息）→ 等在途请求 → 停 sequencer（做最终快照）
+  → 关 ingress 与连接。
+- **gateway**：先 `GracefulStop` 推送端口，再排空长连接。反过来会让排空期间每次
+  `Push` 都把 uid 记成 `offline`，监控凭空多出一批「presence 脏了」。
+- **cmd/store**：先停 gRPC，再停消费。反过来会留下「服务在、数据不更新」的假象。
+
+---
+
+## 10. 验证边界：测过什么，什么没测
+
+### 测过的
+
+- `go test -race ./...` 全绿，171 个 Test 函数。
+- **端到端跑通过一次**（`e2e/`，18 条断言）：建群、事件 seq 先于消息、双向推送、
+  历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发 10 条 seq 无空洞、
+  分页翻到头、帧预算截断。
+- 在线状态手工验过两条：连接关闭后 key 立刻消失（`DBSIZE`=0）；`kill -9` 网关后
+  约 12s TTL 兜底清掉。
+- 关键路径做过反向验证（把修复去掉，确认测试会红）：device 过滤、uid 去重、
+  单聊不走库、presence 分批、事件当事人、截断方向、分页边界、uid 取自连接。
+
+### 没测的（接手后优先补）
+
+| 项 | 为什么重要 |
+|---|---|
+| **多网关路由** | 只起过一台 gateway。`pusher → 按网关分组` 这段的分组正确性没有真验证过 |
+| **网关崩溃期间的推送丢失** | 需要构造「presence 说有、实际没有」的场景 |
+| **rebalance** | store / pusher 都是单实例消费 64 分区。扩缩容时 offset 提交与重新分配没验过 |
+| **`kafkarun` 的真实调用顺序** | `sequencer/HANDOVER.md` 第 8 节已列，只有编译级验证 |
+| **Kafka / PG 长时间不可用** | 只做了 fake 层的失败注入 |
+
+---
+
+## 11. 待办（按优先级）
+
+1. **`ConvService` 没有鉴权**。假设内网可信，任何能连上 gRPC 的调用方都能以任意
+   uid 建群、踢人。上生产前必须加 mTLS 或调用方身份校验。**这是最高优先级**。
+2. **多网关 + 崩溃场景的端到端验证**。现在这套东西第一次跑就抓出了一个真 bug，
+   说明「以为对的地方」还有。
+3. **`cmd/ingress` / `cmd/sequencer`**。形态 B 的拆分，是复制 `cmd/core` 的装配。
+4. **pusher 接进 core**。形态 A 说好是一个进程，差一个 Redis 连接。
+5. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
+   现在没有数据支撑，别猜。
+6. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
+   必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
+7. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
+   整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
+
+已知但当前接受、不打算改的：
+
+- **重试与状态变更的竞态**：消息已拿到 seq 但 ack 丢了，之后用户退群，他重发同一
+  条会被拒绝 —— 而那条其实已经进了会话流。窗口是客户端重试窗口（3s/15s/60s）。
+  彻底解决要让 ingress 先查幂等再校验，跨了一次服务边界。
+- **`ConvService` 的 TOCTOU**：先读 actor 角色再写，两步不在一个事务里。
+- **群主不能直接退群**：必须先 `TransferOwner`。不做隐式自动转让 —— 那会在无人
+  知情的情况下把管理权交给某个人。
+
+---
+
+## 12. 术语
+
+| 词 | 含义 |
+|---|---|
+| conv | 会话 ID。群是 `g:<id>`，单聊是 `p:<uid>:<uid>`（`PairConvID` 生成时小的在前，`ParsePair` 解析时不要求） |
+| seq | **会话内**序号。跨会话比较没有意义 |
+| cmid | `client_msg_id`，客户端生成的幂等键。重试用同一个 |
+| raw | 入口 topic，`key = conv_id`，64 分区 |
+| kafka-seq | 出口 topic，分区号与 raw 一一对应，记录头带 seq/ts/raw_off |
+| kind | 消息种类。空 = 用户消息；`conv_event` = 状态变更 |
+| actor / target | 事件的发起者 / 被操作者。`conv_msg.sender` 存的是 actor |
+| 时间包络 | `max(本条 ts, 之前所有条目的 ts)`，单调不降，抵抗 broker 时钟回拨 |
+| sid | 会话 ID（gwx 的概念），presence 的 hash field |
+| 快照 | sequencer 把内存状态写成 PG 的一笔事务，同时推进检查点 |
+| fence | epoch 不匹配导致快照被拒，僵尸实例的退出机制 |
+| 帧预算 | 一帧最多能装多少 payload，默认 64KB |
+
+---
+
+## 13. 文档索引
+
+| 文件 | 讲什么 |
+|---|---|
+| `README.md` | 架构、协议、业务规则、已知限制（最完整的一篇） |
+| `STYLE.md` | 代码规范：benchmark / 注释 / 错误 / 生成代码 / 测试 / 状态写入 |
+| `sequencer/HANDOVER.md` | 定序模块的心智模型、五条易踩规则、运维手册 |
+| `sequencer/README.md` | 九条不变量与代码位置对照 |
+| `gateway/README.md` | 客户端协议：命令表、错误码表、拉历史、下行推送 |
+| `e2e/README.md` | 怎么起一套完整环境、验的清单、端口表 |
+| `CHANGELOG.md` | 本地文件，不进 git。每次变更一条：日期 / 摘要 / commit |
+
+---
+
+## 14. 变更历史
+
+`git log --oneline`，33 个 commit。每个 commit message 都写了「改了什么 + 为什么」，
+比这份文档细。几条值得单独知道的：
+
+| commit | 事 |
+|---|---|
+| `3cc6b07` | `pending` 从 dedupKey 单键改成 `(key, seq)`。1s 窗口下 20% 复现 |
+| `fcf2a95` | 状态变更在管理接口返回前同步推进 raw，消除「先发消息后显示入群」 |
+| `e84a654` | 历史帧预算截断方向修正。端到端才发现的真 bug |

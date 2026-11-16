@@ -32,8 +32,8 @@ gateway ──> Redis(online:<uid>):谁在线、在哪几个网关 → pusher �
 | store 消费者 | core 里(`store.enabled`) | `cmd/store` |
 | 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
-gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService` 的
-proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
+gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService`
+目前只有 `cmd/core` 实现了一份;`cmd/ingress` 尚未拆出来。
 
 **打包不减中间件**:形态 A 仍然需要 Kafka + PG + NATS。少的是进程数,不是依赖;
 模块之间仍然走 Kafka 与 NATS,不做内存直连——否则 A 和 B 的行为会分叉。
@@ -48,7 +48,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
-| `store/` | 消费 kafka-seq,落进 `conv_msg` | 可用,无历史查询接口 |
+| `store/` | 消费 kafka-seq,落进 `conv_msg`;`Load*` 供 `history` 读 | 可用 |
 | `history/` | `HistoryService`:分页 + 成员校验 | 可用 |
 | `historyclient/` | 把 `HistoryService` 包成 `gateway.History` | 可用 |
 | `pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
@@ -58,7 +58,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
-| `cmd/core/` | 形态 A:ingress + sequencer | 可用 |
+| `cmd/core/` | 形态 A:ingress + conv + sequencer + history(+ store 消费者) | 可用 |
 | `cmd/ingress/` | 形态 B | **未实现** |
 | `cmd/sequencer/` | 形态 B | **未实现** |
 | `cmd/store/` | 形态 B:落库 + 历史查询 | 可用 |
@@ -555,10 +555,13 @@ go test -race ./...
 
 ## 文档
 
+- [`HANDOVER.md`](HANDOVER.md):交接文档。一条消息的完整生命周期、八条易踩规则、
+  运维手册、验证边界与待办。**接手的人从这里开始。**
 - [`STYLE.md`](STYLE.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
 - [`sequencer/HANDOVER.md`](sequencer/HANDOVER.md):定序模块的心智模型、易踩点、运维手册。
 - [`sequencer/README.md`](sequencer/README.md):九条不变量与代码位置对照。
 - [`gateway/README.md`](gateway/README.md):接入协议与装配。
+- [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
 
 ## 工作区
 

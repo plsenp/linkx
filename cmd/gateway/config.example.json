@@ -1,10 +1,19 @@
 {
   "listen": ":8080",
+  "gateway_addr": "10.0.0.5:8080",
   "core_addr": "127.0.0.1:9090",
   "tokens": {
     "dev-token-alice": 1001,
     "dev-token-bob": 1002
   },
+  "redis": {
+    "addr": "127.0.0.1:6379",
+    "password": "",
+    "db": 0,
+    "key_prefix": "online:"
+  },
+  "presence_ttl": "90s",
+  "presence_refresh": "30s",
   "send_timeout": "5s",
   "auth_timeout": "10s",
   "max_unauth": 10000,

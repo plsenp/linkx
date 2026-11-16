@@ -22,6 +22,9 @@ type Config struct {
 	Listen string
 	Auth   Authenticator
 	Sender Sender
+	// Presence 维护「谁在线、在哪个网关」。为 nil 时网关不参与在线状态,
+	// 推送方就找不到这个实例上的连接 —— 只发不收的部署可以留空。
+	Presence Presence
 
 	MaxPayload     int           // 单帧 payload 上限,默认 64KB
 	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
@@ -94,6 +97,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	h := NewHandler(ctx, HandlerConfig{
 		Auth:        cfg.Auth,
 		Sender:      cfg.Sender,
+		Presence:    cfg.Presence,
 		SendTimeout: cfg.SendTimeout,
 		Logger:      cfg.Logger,
 	})

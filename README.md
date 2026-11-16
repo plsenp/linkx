@@ -7,6 +7,7 @@ IM / 游戏向的长连接消息接入链路:长连接网关 → 消息服务 �
   │  WS / 裸 TCP
   ▼
 gateway ──gRPC──> core(形态 A)
+   │                
                     ├─ ingress   校验(前置) + 写 raw(64 分区, key = conv_id)
                     │     └─ 读 conv 状态:会话 / 成员 / 封禁
                     ├─ conv      ConvService(状态写入)+ relay(outbox → raw)
@@ -15,6 +16,8 @@ gateway ──gRPC──> core(形态 A)
                     └─ pusher    下行推送(未实现)
                           │
                     raw ──┴──> kafka-seq
+
+gateway ──> Redis(online:<uid>):谁在线、在哪几个网关 → pusher 据此路由
 ```
 
 ## 两种部署形态
@@ -39,6 +42,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | 目录 | 内容 | 状态 |
 |---|---|---|
 | `gateway/` | 长连接接入:认证、协议、ack、心跳 | 可用,无下行推送 |
+| `presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
 | `ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
 | `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
@@ -61,6 +65,9 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 - PostgreSQL:`migrations/` 里的八张表(sequencer 三张 + 会话三张 + outbox + 消息)+ 64 行 seed。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
+- Redis(≥ 7.4):在线状态。需要 hash field 级 TTL(`HEXPIRE`),7.4 才有。
+  gateway 启动时用探针验证,不支持直接拒绝启动——降级成「推送永远找不到人」
+  比不启动更难查。不配 `redis.addr` 则不启用,网关仍然收发。
 
 ## 跑起来
 
@@ -287,6 +294,62 @@ relay 的定时扫描。修法是让 `ConvService` 在每个状态变更返回�
 relay 补投,顺序就会退化成旧的形态。客户端应以状态为准,事件只是提示 ——
 这条约束不会因为同步投递而消失,只是从常态变成了异常路径。
 
+## 在线状态
+
+推送要知道「这个用户现在连在哪几个网关」。这份映射由一个 Redis hash 维护,
+gateway 在连接认证成功时写、在连接关闭时删。
+
+```
+online:<uid>                       hash
+  <sid>  →  <gateway 地址>         一条连接一个 field,各自有 TTL
+```
+
+**field 是会话 ID,不是设备号。** 同一用户多端多连接时每个 field 精确对应一条
+连接;注销只删自己那条,不会误删同一设备上重连出来的新会话。也避免「读-改-写
+整个 hash」——那在有并发注销时会互相覆盖。
+
+**value 只有网关地址,没有设备信息。** 设备过滤在推送请求里带,由网关用
+gwx 的 `Registry.Sessions(uid, device)` 在本地做。少存一个字段就少一处格式约定。
+
+### 钩子
+
+| 时机 | 动作 |
+|---|---|
+| `OnAuthed` | `Register(uid, sid)` |
+| `OnClose` | `Unregister(uid, sid)` |
+
+不用 `OnDeauthed` 注销:它只表示身份被撤销,连接可能还在、还会收帧。只有
+`OnClose` 才是「这条连接不存在了」。
+
+### TTL 是崩溃兜底,不是刷新机制
+
+正常关闭走 `HDEL`,TTL 只在网关被 `kill -9`、来不及注销时生效。所以 TTL 可以
+设得长(默认 90s),续期开销也就低(30s 一次,TTL/3,留两次失败余量)。
+
+续期一次 `HEXPIRE` 同时做两件事:把 TTL 推后,并修掉「有 field 但没有 TTL」的
+条目——`HEXPIRE` 会给传入的每个 field 设 TTL,不管它原来有没有。返回值里
+`-2` 表示 field 或 key 根本不存在(Redis 重启、被驱逐、进程死在 HSET 之前),
+这时要连值一起补写。
+
+### 失败的两类
+
+| 情况 | 处置 | 理由 |
+|---|---|---|
+| 认证时 Redis 抖动 | 放行,打 Warn,条目留在本地账本等续期补写 | 在线状态是推送路由,不是访问控制。为它拒绝认证比丢推送严重得多 |
+| 注销时 Redis 抖动 | 打 Warn,等 TTL | 本地账本必须立刻删,否则续期会把一条已关的连接续成「活着」 |
+| Redis < 7.4 | **启动失败** | 能力缺失,重试不会变好。静默降级会留下一个「看起来在跑、推送永远找不到人」的网关 |
+
+启动时连不上 Redis 只打 Warn 并继续:每次操作都会重试,Redis 恢复后自动接管。
+如果这里退出,Redis 的一次重启会让所有网关节点起不来。
+
+### 已知窗口
+
+- **网关崩溃后,TTL 内推送还会打到它。** 那段时间的推送会失败,消息仍在
+  `conv_msg` 里,客户端重连后按 seq 拉取。TTL 越短窗口越小,续期越频繁;
+  默认 90s 是「崩一次晚一分半才干净」与「每 30s 一次续期」的折中。
+- **`gateway_addr` 必须是对外可达地址。** 填 `127.0.0.1` 会让推送打回自己。
+  配置里没填而启用了 Redis 时,gateway 拒绝启动。
+
 ## 代码生成
 
 ```bash
@@ -322,6 +385,9 @@ go test -race ./...
   权限矩阵逐条验证「被拒绝后状态确实没变」;`TestStateRollsBackWhenOutboxFails`
   把 outbox 表改名制造写入失败,验证状态跟着回滚 —— 这条是 `inTx` 的存在理由。
   `TestSingleOwnerConstraint` 直接改库制造第二个群主,验证唯一索引真的在拦。
+- `presence`:6 条集成测试需要 `REDIS_TEST_ADDR`(Redis >= 7.4),没配时 skip。
+  覆盖多网关、同网关多连接去重、field TTL 真的过期、续期修复丢失的 field、
+  续期不复活已注销的连接。gateway 侧的 6 条用 fake presence 验证钩子接线。
 - `store`:批量写入的幂等(原样重放写 0 行)、分片边界(1200 条跨三个分片)、
   `kind` 原样保留、seq 只在会话内唯一;`decodeRecord` 的表驱动单测覆盖畸形记录。
 - `pgstore`:集成测试,同上。

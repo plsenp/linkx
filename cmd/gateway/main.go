@@ -15,9 +15,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/ingressclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/presence"
 )
 
 func main() {
@@ -52,10 +55,16 @@ func run(path string) error {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	pres, err := setupPresence(rootCtx, &cfg, log)
+	if err != nil {
+		return err
+	}
+
 	srv, err := gateway.New(rootCtx, gateway.Config{
 		Listen:         cfg.Listen,
 		Auth:           gateway.StaticTokens(cfg.Tokens),
 		Sender:         mc,
+		Presence:       pres,
 		SendTimeout:    cfg.SendTimeout.Std(),
 		AuthTimeout:    cfg.AuthTimeout.Std(),
 		MaxUnauth:      cfg.MaxUnauth,
@@ -71,7 +80,8 @@ func run(path string) error {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Info("gateway started", "listen", cfg.Listen, "core", cfg.CoreAddr)
+	log.Info("gateway started", "listen", cfg.Listen, "core", cfg.CoreAddr,
+		"presence", pres != nil, "gateway_addr", cfg.GatewayAddr)
 
 	select {
 	case err := <-errCh:
@@ -97,13 +107,84 @@ func run(path string) error {
 	return nil
 }
 
+// setupPresence 按配置建立在线状态注册表。返回 nil 表示不启用。
+//
+// 两类错误分开处理,因为处置方式相反:
+//
+//   - Redis 版本不支持 hash field 级 TTL → 直接失败。重试不会变好,而静默
+//     降级会留下一个「看起来在跑、推送永远找不到人」的网关,比不启动更难查。
+//   - 启动时连不上 Redis → 只记日志。每次操作都会重试,Redis 恢复后自动
+//     接管;这里退出的话,Redis 的一次重启会让所有网关节点起不来。
+//
+// 这个区分与 Handler 的容错口径一致:在线状态是推送路由的索引,不是访问控制。
+func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.Presence, error) {
+	if cfg.Redis.Addr == "" {
+		log.Warn("redis 未配置:本实例不参与在线状态,推送方找不到它的连接")
+		return nil, nil
+	}
+	if cfg.GatewayAddr == "" {
+		return nil, errors.New("gateway_addr 不能为空:推送方要靠它把消息转发到本实例")
+	}
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+	})
+	reg, err := presence.New(presence.Config{
+		Client:    rdb,
+		Gateway:   cfg.GatewayAddr,
+		TTL:       cfg.PresenceTTL.Std(),
+		Refresh:   cfg.PresenceRefresh.Std(),
+		KeyPrefix: cfg.Redis.KeyPrefix,
+		Logger:    log,
+	})
+	if err != nil {
+		_ = rdb.Close()
+		return nil, err
+	}
+
+	if err := reg.Check(ctx); err != nil {
+		if errors.Is(err, presence.ErrFieldTTLUnsupported) {
+			_ = rdb.Close()
+			return nil, err
+		}
+		log.Warn("presence: redis 启动时不可用,后续操作会自动重试", "err", err)
+	}
+
+	// Run 只返回 nil(ctx 取消即退出)。连接在它退出后关闭,保证关停期间
+	// 的 Unregister 还能用 —— 那是最需要删干净的时刻。
+	go func() {
+		_ = reg.Run(ctx)
+		_ = rdb.Close()
+	}()
+	return reg, nil
+}
+
 // ---- 配置 ----
 
 type config struct {
 	Listen string `json:"listen"`
+	// GatewayAddr 是本实例对外可达的地址,写进 Redis 供推送方转发。
+	// 必须是别的进程能连上的地址 —— 填 127.0.0.1 会让所有推送打回自己。
+	GatewayAddr string `json:"gateway_addr"`
 	// CoreAddr 是消息服务的 gRPC 地址。形态 A 指向 core 进程,形态 B 指向 ingress 服务。
 	CoreAddr string           `json:"core_addr"`
 	Tokens   map[string]int64 `json:"tokens"`
+
+	// Redis 为空时不启用在线状态:网关仍然收发,只是推送方找不到它的连接。
+	Redis struct {
+		Addr      string `json:"addr"`
+		Password  string `json:"password"`
+		DB        int    `json:"db"`
+		KeyPrefix string `json:"key_prefix"`
+	} `json:"redis"`
+
+	// PresenceTTL 是单条连接在 Redis 里的存活时间,默认 90s。
+	// 它决定「网关被 kill -9 后,推送方还会往它上面打多久」。
+	PresenceTTL appconfig.Duration `json:"presence_ttl"`
+	// PresenceRefresh 是续期间隔,默认 TTL/3。
+	PresenceRefresh appconfig.Duration `json:"presence_refresh"`
 
 	SendTimeout     appconfig.Duration `json:"send_timeout"`
 	AuthTimeout     appconfig.Duration `json:"auth_timeout"`

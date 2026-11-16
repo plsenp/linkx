@@ -112,14 +112,29 @@ gRPC 复用。
 
 ## 当前边界
 
-- **没有下行推送**。`CMD_PUSH` 只定义了消息,pusher 要消费 kafka-seq 并做
-  `conv → 在线会话` 路由,属于独立进程。
+- **没有下行推送**。`CMD_PUSH` 只定义了消息,pusher 要消费 kafka-seq,
+  用 `presence.Lookup(uid)` 拿到网关列表,再反向调网关。这条通路还没建。
 - 没有限流、没有消息大小之外的配额检查(可以做成 gwx 中间件)。
 - ingress 的 Kafka/NATS 只做了编译级 + 派发逻辑单测,没有端到端集成测试。
+
+## 在线状态
+
+认证成功时把 `(uid, sid) → gateway_addr` 写进 Redis(`presence` 包),
+连接关闭时删除。这是 pusher 做路由的唯一依据,细节见仓库根 README 的
+「在线状态」一节。
+
+两处刻意的容错:
+
+- `Register` 失败**不让认证失败**。在线状态是推送路由,不是访问控制 ——
+  Redis 抖动时把用户挡在门外,比「推送暂时找不到他、消息仍在 seq 里」严重。
+- 注销放在 `OnClose` 而不是 `OnDeauthed`。后者只表示身份被撤销,连接可能
+  还在收帧。
 
 ## 配置
 
 见 `cmd/gateway/config.example.json`。`tokens` 不能为空,否则没人能认证。
+`redis.addr` 为空则不启用在线状态(网关仍收发,只是推送找不到它);
+配了 `redis` 就必须配 `gateway_addr`,且必须是对外可达地址。
 
 ## 测试
 
@@ -128,3 +143,6 @@ gRPC 复用。
 覆盖:未认证拒绝、认证失败保持连接、协议版本超限、发送拿到 seq、dup 标志、
 超时关连接、畸形 payload 不断连、Ping/Pong、顶号、多端不互踢、重认证拒绝、
 统计计数。
+
+`gateway/presence_test.go` 用 fake presence 验证钩子:认证即注册、关闭即注销、
+未认证连接不产生注销、注册失败不阻断认证与发送、多端各自一条。

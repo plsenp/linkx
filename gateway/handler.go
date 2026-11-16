@@ -40,10 +40,22 @@ type (
 	BusiError = deliver.BusiError
 )
 
+// Presence 是在线状态注册表:谁在线、在哪几个网关。
+//
+// 它不参与访问控制。注册/注销失败都不该影响连接本身 —— 在线状态缺失只让
+// 推送找不到人,而消息仍然会通过 seq 落库、客户端重连后能拉到。反过来
+// (Redis 抖动就拒绝认证)会一次性踢掉所有正在连接的客户端。
+type Presence interface {
+	Register(ctx context.Context, uid int64, sid string) error
+	Unregister(ctx context.Context, uid int64, sid string) error
+}
+
 // HandlerConfig 是 Handler 的依赖。
 type HandlerConfig struct {
-	Auth        Authenticator
-	Sender      Sender
+	Auth   Authenticator
+	Sender Sender
+	// Presence 为 nil 时跳过在线状态维护(只发不收的部署、或本地联调)。
+	Presence    Presence
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	Logger      *slog.Logger
 }
@@ -55,11 +67,12 @@ type HandlerConfig struct {
 type Handler struct {
 	gwx.BaseHandler
 
-	ctx     context.Context // 进程级,Send 的父 ctx
-	auth    Authenticator
-	sender  Sender
-	timeout time.Duration
-	log     *slog.Logger
+	ctx      context.Context // 进程级,Send 的父 ctx
+	auth     Authenticator
+	sender   Sender
+	presence Presence
+	timeout  time.Duration
+	log      *slog.Logger
 
 	authed, sent, failed atomic.Int64
 }
@@ -74,11 +87,12 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		cfg.Logger = slog.Default()
 	}
 	return &Handler{
-		ctx:     ctx,
-		auth:    cfg.Auth,
-		sender:  cfg.Sender,
-		timeout: cfg.SendTimeout,
-		log:     cfg.Logger,
+		ctx:      ctx,
+		auth:     cfg.Auth,
+		sender:   cfg.Sender,
+		presence: cfg.Presence,
+		timeout:  cfg.SendTimeout,
+		log:      cfg.Logger,
 	}
 }
 
@@ -94,7 +108,17 @@ func (h *Handler) OnConnect(c gwx.Conn) error {
 
 func (h *Handler) OnAuthed(c gwx.Conn) error {
 	h.authed.Add(1)
-	h.log.Info("authed", "uid", c.UID(), "device", c.Device(), "sid", sidOf(c))
+	uid, sid := c.UID(), sidOf(c)
+	h.log.Info("authed", "uid", uid, "device", c.Device(), "sid", sid)
+
+	// 注册失败也放行。在线状态是推送路由的索引,不是访问控制:Redis 抖动时
+	// 把用户挡在门外,比「推送暂时找不到他、消息仍在 seq 里」严重得多。
+	// 实现方会把失败的条目留着,由续期循环补写。
+	if h.presence != nil {
+		if err := h.presence.Register(h.ctx, uid, sid); err != nil {
+			h.log.Warn("presence register failed, connection stays", "uid", uid, "sid", sid, "err", err)
+		}
+	}
 	return nil
 }
 
@@ -102,8 +126,26 @@ func (h *Handler) OnDeauthed(c gwx.Conn) {
 	h.log.Info("deauthed", "uid", c.UID(), "sid", sidOf(c))
 }
 
+// OnClose 注销在线状态。
+//
+// 注销放在 OnClose 而不是 OnDeauthed:OnDeauthed 只表示身份被撤销,连接
+// 可能还在(它还会收到帧)。只有 OnClose 才是「这条连接不再存在」。
+//
+// ctx 用 Background 而不是 h.ctx:优雅关停时 h.ctx 已经取消,而那一刻恰恰
+// 是最需要把 Redis 删干净的时候(否则全靠 TTL 兜底,进程重启后一段时间内
+// 推送还会往一个已经不存在的连接上打)。
 func (h *Handler) OnClose(c gwx.Conn, cause error) {
-	h.log.Info("close", "uid", c.UID(), "sid", sidOf(c), "cause", cause)
+	uid, sid := c.UID(), sidOf(c)
+	h.log.Info("close", "uid", uid, "sid", sid, "cause", cause)
+
+	// uid == 0 是从未认证的连接:它从来没注册过,不必打一次 Redis。
+	if h.presence != nil && uid > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.presence.Unregister(ctx, uid, sid); err != nil {
+			h.log.Warn("presence unregister failed, ttl will clean up", "uid", uid, "sid", sid, "err", err)
+		}
+	}
 }
 
 func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {

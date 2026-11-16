@@ -25,9 +25,11 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/conv"
+	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
@@ -181,6 +183,21 @@ func run(path string) error {
 		SyncTimeout: cfg.EventSyncTimeout.Std(),
 		Logger:      log,
 	}))
+
+	// ---- 历史查询 ----
+	//
+	// 与 store 消费者解耦:消费者可能被关掉(形态 B 里 store 独立部署),
+	// 而历史查询读的是同一张表,不依赖那个消费者在不在跑。
+	msgStore := store.New(pool)
+	histSvc, err := history.New(history.Config{
+		Loader: msgStore,
+		Access: convStore,
+		Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	historyv1.RegisterHistoryServiceServer(gs, histSvc)
 	go func() { errCh <- gs.Serve(lis) }()
 
 	go func() { errCh <- relay.Run(rootCtx) }()
@@ -195,7 +212,7 @@ func run(path string) error {
 			Topic:   cfg.SeqTopic,
 			Group:   cfg.storeGroup(),
 			Logger:  log,
-		}, store.New(pool))
+		}, msgStore)
 		if err != nil {
 			return err
 		}

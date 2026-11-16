@@ -1,0 +1,85 @@
+syntax = "proto3";
+
+// 消息历史查询。
+//
+// 它和 IngressService 是一条数据的两个方向:那个把消息写进会话流,这个把
+// 已经落库的消息读出来。两者分开定义而不是塞进一个服务,因为它们的调用方、
+// 部署节奏和容量特征都不同 —— 写入是每条消息一次,读取是每次打开会话一次。
+//
+// 这个接口假设「调用方已经认证过了」:uid 由上层从 token 换出来,不接受
+// 客户端自报。但它仍然自己做成员校验 —— 认证只回答「你是谁」,不回答
+// 「你能不能看这个会话」。两者混在一起,任何一处漏判都会变成越权读。
+
+package linkx.history.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/history/v1;historyv1";
+
+// Direction 是翻页方向。
+//
+// 两个方向都要,因为它们解决的不是同一个问题:
+//   - BACKWARD 是「往上看历史」,打开会话时的默认动作;
+//   - FORWARD 是「补齐断线期间的缺口」,客户端带着自己已有的最大 seq 回来,
+//     只取之后的部分。
+//
+// 只做 BACKWARD 的话,客户端断线重连后要么全量重拉,要么自己算出缺口 ——
+// 而「自己算缺口」需要它知道 seq 是连续的,那是服务端的约定。
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  // 取 seq 更小的方向。seq=0 表示从最新一条开始。
+  DIRECTION_BACKWARD = 1;
+  // 取 seq 更大的方向。seq=0 表示从最旧一条开始。
+  DIRECTION_FORWARD = 2;
+}
+
+// Message 是历史里的一条消息。
+//
+// 不含 conv_id:请求里已经指定了。不含 raw_offset 之类的内部排障字段 ——
+// 它们对客户端没有意义,暴露出去反而会成为事实上的协议。
+message Message {
+  // seq 是会话内序号。客户端用它去重(与推送的 seq 比较)和排序。
+  int64 seq = 1;
+  // sender 是发送者;kind=conv_event 时是发起者(actor),不是被操作的人。
+  int64 sender = 2;
+  // 空 = 用户消息;"conv_event" = 会话状态变更,body 是 ConvEvent。
+  string kind = 3;
+  bytes body = 4;
+  // ts 是定序时间(Unix 毫秒)。
+  int64 ts = 5;
+}
+
+message ListRequest {
+  // uid 是调用方认证后的身份,由上层填入。它只用于成员校验,不参与查询。
+  int64 uid = 1;
+  string conv = 2;
+  Direction direction = 3;
+  // seq 是锚点,不包含在结果里。
+  //   BACKWARD: 取 seq 严格小于它的记录;0 表示从最新开始
+  //   FORWARD:  取 seq 严格大于它的记录;0 表示从最旧开始
+  int64 seq = 4;
+  // limit 是本次最多返回多少条。0 取默认值(50),超过上限(200)按上限截断。
+  // 上限存在是因为单条消息的 body 没有大小限制,一次拉太多会撞上 gRPC 的
+  // 默认消息上限(4MB),而那是一个看不出原因的失败。
+  int32 limit = 5;
+}
+
+message ListResponse {
+  // msgs 一律按 seq 升序排列,与 direction 无关。
+  //
+  // 服务端统一排序而不是按方向返回:客户端拿到一段消息后总是从上往下渲染,
+  // 让它为两个方向各写一套渲染逻辑,只会把这个约定散到每个客户端里。
+  repeated Message msgs = 1;
+  // has_more 表示沿同一方向还有更多。
+  bool has_more = 2;
+}
+
+service HistoryService {
+  // List 取一段历史。
+  //
+  // 权限:单聊要求 uid 是双方之一,群聊要求当前在群。会话不存在、已解散、
+  // 或调用方不是成员时一律返回 PermissionDenied —— 分开报错等于告诉调用方
+  // "这个会话存在但你看不了",那本身就是信息泄露。
+  //
+  // 失败语义:gRPC status 表示查询失败(可重试)或拒绝(不可重试),没有
+  // "部分成功"这种结果。
+  rpc List(ListRequest) returns (ListResponse);
+}

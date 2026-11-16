@@ -15,6 +15,11 @@ package linkx.gateway.v1;
 
 option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
 
+// 历史消息的字段形状在「客户端协议」和「HistoryService」之间是同一份。
+// 复用而不是各定义一遍:多一份定义就多一处会漂的地方,而漂了之后是客户端
+// 渲染缺字段 —— 那种错在编译期和服务端日志里都看不出来。
+import "linkx/history/v1/history.proto";
+
 // Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
 // 所以取值上限 255。0 保留给"未指定",不能用作真实命令。
 enum Cmd {
@@ -26,8 +31,10 @@ enum Cmd {
   CMD_PING = 5;      // C→S 空 payload
   CMD_PONG = 6;      // S→C 空 payload
   CMD_ERROR = 7;     // S→C Error
-  CMD_PUSH = 8;      // S→C Push(留给 pusher)
+  CMD_PUSH = 8;      // S→C Push
   CMD_KICK = 9;      // S→C Kick,随后连接被排空关闭
+  CMD_HISTORY = 10;        // C→S HistoryRequest
+  CMD_HISTORY_RESULT = 11; // S→C HistoryResult
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -41,6 +48,7 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL = 5;     // 下游故障
   ERROR_CODE_KICKED = 6;       // 同 uid 同 device 顶号
   ERROR_CODE_UNSUPPORTED_PROTO = 7; // AuthRequest.proto 超出服务端支持范围
+  ERROR_CODE_FORBIDDEN = 8;         // 不是这个会话的成员,不能读它的历史
 
   // 100 以上是业务拒绝段,由消息服务判定后经网关透传。
   // 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
@@ -107,4 +115,29 @@ message Push {
 
 message Kick {
   string reason = 1;
+}
+
+// HistoryRequest 拉一段历史。
+//
+// 走这条长连接而不是单独的 HTTP 接口,是因为「打开会话」这个动作之前必须
+// 先有一条已认证的连接 —— 单独开一个入口就要重新做一遍认证,而且客户端会
+// 为了一次性请求多付一次 TCP/TLS 握手。
+//
+// 代价是响应受帧大小限制(MaxPayload,默认 64KB)。所以除 limit 之外,
+// 网关还会按字节再截一次;客户端看到 has_more 就继续翻,不要假设
+// 「要多少给多少」。
+message HistoryRequest {
+  string conv = 1;
+  // direction 与锚点 seq 的语义见 linkx.history.v1.ListRequest。
+  // 不填 = BACKWARD,取最近的。
+  linkx.history.v1.Direction direction = 2;
+  int64 seq = 3;
+  // limit 是本页最多多少条,0 取默认 50,上限 200。
+  int32 limit = 4;
+}
+
+message HistoryResult {
+  // msgs 一律按 seq 升序,与 direction 无关。
+  repeated linkx.history.v1.Message msgs = 1;
+  bool has_more = 2;
 }

@@ -17,6 +17,7 @@
   "presence_ttl": "90s",
   "presence_refresh": "30s",
   "send_timeout": "5s",
+  "history_timeout": "5s",
   "auth_timeout": "10s",
   "max_unauth": 10000,
   "max_unauth_per_ip": 200,

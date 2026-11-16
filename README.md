@@ -13,6 +13,7 @@ gateway ──gRPC──> core(形态 A)
                     ├─ conv      ConvService(状态写入)+ relay(outbox → raw)
                     ├─ sequencer 去重 + 会话内 seq
                     ├─ store     消费 kafka-seq,落进 conv_msg
+                    ├─ history   HistoryService:读 conv_msg,先校验成员
                     └─ pusher    下行推送(conv_msg 的读者,Redis 路由)
                           │
                     raw ──┴──> kafka-seq
@@ -48,6 +49,8 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
 | `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
 | `store/` | 消费 kafka-seq,落进 `conv_msg` | 可用,无历史查询接口 |
+| `history/` | `HistoryService`:分页 + 成员校验 | 可用 |
+| `historyclient/` | 把 `HistoryService` 包成 `gateway.History` | 可用 |
 | `pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
 | `pushclient/` | 把 `GatewayPushService` 包成 `pusher.Client`(按地址池化连接) | 可用 |
 | `seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
@@ -58,7 +61,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `cmd/core/` | 形态 A:ingress + sequencer | 可用 |
 | `cmd/ingress/` | 形态 B | **未实现** |
 | `cmd/sequencer/` | 形态 B | **未实现** |
-| `cmd/store/` | 形态 B:落库 | 可用 |
+| `cmd/store/` | 形态 B:落库 + 历史查询 | 可用 |
 | `cmd/pusher/` | 形态 B:下行推送 | 可用 |
 
 ## 依赖
@@ -127,6 +130,9 @@ gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行
 - **pusher ↔ gateway**:gRPC 反向,见
   [`proto/linkx/gateway/v1/push.proto`](proto/linkx/gateway/v1/push.proto)。
   下行没有业务拒绝这一档:推不动就是推不动,不回错误码。
+- **gateway ↔ history**:gRPC,见
+  [`proto/linkx/history/v1/history.proto`](proto/linkx/history/v1/history.proto)。
+  客户端拉历史走 `CMD_HISTORY` 帧,网关转给这个服务;`uid` 由网关从连接上取。
 
 `IngressService.Send` 是「校验 → 写 raw → 等 seq」的完整用例。校验是它的第一步,
 不是独立服务:规则变化靠滚动发布,校验必须早于任何写操作(一旦分配 seq 再拒绝,
@@ -260,9 +266,8 @@ ConvService.AddMember
 - **`conv_msg` 没有归档策略**。消息只增不减,所有会话共享一张表。上量后需要
   按时间或 conv 分区,以及冷数据归档。分区键取决于实际查询模式,现在没有数据
   支撑,先不猜。
-- **没有拉历史的接口**。`store.LoadRange` / `store.Load` 已经就绪,但没有 gRPC
-  封装,客户端还拿不到历史。整条链路「推送是尽力而为」的前提就是客户端能按
-  seq 拉回来,所以这一条是下一个必须补的。
+- **拉历史没有本地缓存**。每次打开会话打一次 PG。`(conv_id, seq)` 是主键,
+  走的是索引扫描,但热点会话翻页会把同一段数据反复读出来。
 - **`ConvService` 没有鉴权**。假设内网可信,任何能连上 gRPC 的调用方都能以
   任意 uid 建群、踢人。上生产前要加 mTLS 或调用方身份校验。
 - **pusher 不缓存成员列表**。每条群消息查一次 `conv_member`。大群里这是
@@ -298,6 +303,26 @@ Kafka 的 offset 一旦提交就回不去。代价是提交失败时重新消费
 
 **畸形记录跳过但提交。** 缺 seq、缺 sender 的记录无法落库(主键缺值),
 留着它会永远卡在这个分区。计数在 `Stats().Invalid`。
+
+### 拉历史
+
+客户端发 `CMD_HISTORY`,网关转给 `HistoryService`,结果用 `CMD_HISTORY_RESULT`
+回来(帧头 Seq 与请求一致)。走长连接而不是单独的 HTTP 入口:打开会话之前
+必然已经有一条认证过的连接。
+
+```
+BACKWARD(默认)  seq=0 从最新开始   往上翻
+FORWARD         seq=0 从最旧开始   补齐断线缺口
+```
+
+`msgs` 一律升序,与方向无关。响应会被截两次:`limit` 管条数(默认 50,上限
+200),网关再按帧预算截一次字节(默认 64KB 一帧)。客户端看到 `has_more`
+就继续翻,不要假设「要多少给多少」。
+
+**权限在服务端判,不在网关判。** 网关只把连接上的 uid 填进请求;
+`history.Service` 查「是不是成员」——单聊看 conv_id 里的双方,群聊要求
+**当前在群**(退群等于放弃这个会话,包括历史)。会话不存在、不是成员、已退群
+一律返回 `FORBIDDEN`:分开报错等于确认了「这个群存在」。
 
 **消费组必须与 sequencer 不同。** 共用一个组会让两个消费者互相抢分区:
 store 拿到一半、sequencer 拿到另一半,两边都缺数据。

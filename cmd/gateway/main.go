@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/gateway"
+	"github.com/plsenp/linkx/historyclient"
 	"github.com/plsenp/linkx/ingressclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
@@ -48,11 +49,15 @@ func run(path string) error {
 	slog.SetDefault(log)
 
 	// 到消息服务的 gRPC 连接。它是长连接复用的,不是每客户端一条。
+	//
+	// IngressService 与 HistoryService 都在 core 上,共用这一条连接 ——
+	// 两条独立的连接只会让 keepalive、重连状态、连接数各维护一份。
 	mc, err := ingressclient.Dial(cfg.CoreAddr)
 	if err != nil {
 		return err
 	}
 	defer mc.Close()
+	hc := historyclient.NewFromConn(mc.Conn())
 
 	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
 	rootCtx, cancel := context.WithCancel(context.Background())
@@ -68,7 +73,9 @@ func run(path string) error {
 		Auth:           gateway.StaticTokens(cfg.Tokens),
 		Sender:         mc,
 		Presence:       pres,
+		History:        hc,
 		SendTimeout:    cfg.SendTimeout.Std(),
+		HistoryTimeout: cfg.HistoryTimeout.Std(),
 		AuthTimeout:    cfg.AuthTimeout.Std(),
 		MaxUnauth:      cfg.MaxUnauth,
 		MaxUnauthPerIP: cfg.MaxUnauthPerIP,
@@ -236,6 +243,7 @@ type config struct {
 	PresenceRefresh appconfig.Duration `json:"presence_refresh"`
 
 	SendTimeout     appconfig.Duration `json:"send_timeout"`
+	HistoryTimeout  appconfig.Duration `json:"history_timeout"`
 	AuthTimeout     appconfig.Duration `json:"auth_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	MaxUnauth       int                `json:"max_unauth"`
@@ -259,6 +267,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.SendTimeout <= 0 {
 		c.SendTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.HistoryTimeout <= 0 {
+		c.HistoryTimeout = appconfig.Duration(5 * time.Second)
 	}
 	if c.AuthTimeout <= 0 {
 		c.AuthTimeout = appconfig.Duration(10 * time.Second)

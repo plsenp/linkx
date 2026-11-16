@@ -25,9 +25,13 @@ type Config struct {
 	// Presence 维护「谁在线、在哪个网关」。为 nil 时网关不参与在线状态,
 	// 推送方就找不到这个实例上的连接 —— 只发不收的部署可以留空。
 	Presence Presence
+	// History 提供历史查询。为 nil 时客户端拉历史会收到 CodeInternal:
+	// 网关照样收发消息,只是翻不了历史。
+	History History
 
 	MaxPayload     int           // 单帧 payload 上限,默认 64KB
 	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
+	HistoryTimeout time.Duration // 历史查询的上限,默认 5s
 	AuthTimeout    time.Duration // 接入后必须完成认证的时限,默认 10s
 	MaxUnauth      int           // 全进程未认证连接上限,默认 10000
 	MaxUnauthPerIP int           // 每 IP 未认证连接上限,默认 200
@@ -48,6 +52,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.SendTimeout <= 0 {
 		c.SendTimeout = 5 * time.Second
+	}
+	if c.HistoryTimeout <= 0 {
+		c.HistoryTimeout = 5 * time.Second
 	}
 	if c.AuthTimeout <= 0 {
 		c.AuthTimeout = 10 * time.Second
@@ -101,11 +108,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	})))
 
 	h := NewHandler(ctx, HandlerConfig{
-		Auth:        cfg.Auth,
-		Sender:      cfg.Sender,
-		Presence:    cfg.Presence,
-		SendTimeout: cfg.SendTimeout,
-		Logger:      cfg.Logger,
+		Auth:           cfg.Auth,
+		Sender:         cfg.Sender,
+		Presence:       cfg.Presence,
+		History:        cfg.History,
+		SendTimeout:    cfg.SendTimeout,
+		HistoryTimeout: cfg.HistoryTimeout,
+		MaxPayload:     cfg.MaxPayload,
+		Logger:         cfg.Logger,
 	})
 
 	opts := append([]gwx.Option{gwx.WithTransport(tr, cd)}, serverOptions(h, cfg)...)

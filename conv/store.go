@@ -74,6 +74,31 @@ func (s *Store) ActiveMembers(ctx context.Context, convID string) ([]int64, erro
 	return uids, nil
 }
 
+// CanAccess 判断 uid 能否读这个会话的历史。
+//
+// 单聊不查库:conv_id 里就是双方 uid。群聊要求**当前在群** —— 退群等于
+// 放弃这个会话,包括它的历史;允许退群后继续读,「退群」就只剩下不再收到
+// 新消息这一层意思了。
+//
+// 会话不存在返回 (false, nil) 而不是错误:调用方对「不存在」和「不是成员」
+// 应该给同一个答复。分开报错等于确认了「这个群存在」,那本身就是信息泄露。
+func (s *Store) CanAccess(ctx context.Context, convID string, uid int64) (bool, error) {
+	if uid <= 0 {
+		return false, nil
+	}
+	if a, b, ok := ParsePair(convID); ok {
+		return uid == a || uid == b, nil
+	}
+	v, err := s.LoadMemberView(ctx, convID, uid)
+	if errors.Is(err, ErrConvNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v.Active(), nil
+}
+
 // ---- 写 ----
 
 // CreateConv 建群,并把 owner 加为群主。

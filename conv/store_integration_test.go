@@ -315,3 +315,56 @@ func TestMuteRequiresActiveMember(t *testing.T) {
 		t.Fatalf("mute non-member: changed=%v err=%v, want false/nil", changed, err)
 	}
 }
+
+// TestCanAccess 历史读取的权限判定。
+//
+// 它与校验规则读同一张表但结论不同:校验问「能不能发」(在群 + 未禁言),
+// 这里问「能不能读」(在群)。禁言的人照样能翻历史,退群的人不能。
+func TestCanAccess(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+
+	const group = "g:access"
+	if err := h.st.CreateConv(ctx, group, 1001); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := h.st.AddMember(ctx, group, 1001, 1002); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+	// 1003 曾经在群里,后来退了 —— 「有过记录」不等于「能读」。
+	if err := h.st.AddMember(ctx, group, 1001, 1003); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+	if _, err := h.st.RemoveMember(ctx, group, 1003, 1003, false); err != nil {
+		t.Fatalf("remove member: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		uid  int64
+		conv string
+		want bool
+	}{
+		{"group owner", 1001, group, true},
+		{"group member", 1002, group, true},
+		{"left the group", 1003, group, false},
+		{"never a member", 1004, group, false},
+		{"unknown group", 1001, "g:none", false},
+		{"pair sender", 1001, "p:1001:1002", true},
+		{"pair peer", 1002, "p:1001:1002", true},
+		{"pair outsider", 1003, "p:1001:1002", false},
+		{"pair with self is not a pair", 1001, "p:1001:1001", false},
+		{"zero uid", 0, group, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := h.st.CanAccess(ctx, c.conv, c.uid)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != c.want {
+				t.Fatalf("CanAccess(%s, %d) = %v, want %v", c.conv, c.uid, got, c.want)
+			}
+		})
+	}
+}

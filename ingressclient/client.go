@@ -36,6 +36,15 @@ func Dial(addr string, opts ...grpc.DialOption) (*Client, error) {
 
 func (c *Client) Close() error { return c.conn.Close() }
 
+// Conn 暴露底层连接,供同一进程复用给别的服务。
+//
+// 网关同时要用 IngressService 和 HistoryService,而两者在同一个 core 进程上
+// (形态 A)。为它们各建一条连接等于把同一个 TCP 连接维护两遍 —— 连接数、
+// 重连状态、keepalive 都会有两份。
+//
+// 不要用它去 Close:生命周期归本 Client。
+func (c *Client) Conn() *grpc.ClientConn { return c.conn }
+
 // NewFromConn 用已有连接构造 Client。测试用 bufconn 注入时走这里,生产用 Dial。
 func NewFromConn(conn *grpc.ClientConn) *Client {
 	return &Client{conn: conn, svc: ingressv1.NewIngressServiceClient(conn)}

@@ -145,6 +145,37 @@ func (s *Store) MaxSeq(ctx context.Context, convID string) (int64, error) {
 	return n, nil
 }
 
+// LoadAfter 正序取 seq 严格大于 afterSeq 的最早 limit 条。
+//
+// 与 LoadRange 的方向相反:那个用来往上翻历史,这个用来补齐缺口 ——
+// 客户端带着自己已有的最大 seq 回来,只取之后的部分。
+func (s *Store) LoadAfter(ctx context.Context, convID string, afterSeq int64, limit int32) ([]Message, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.q.LoadMsgAfter(ctx, msgstore.LoadMsgAfterParams{
+		ConvID:   convID,
+		AfterSeq: afterSeq,
+		RowLimit: limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: load after %s>%d: %w", convID, afterSeq, err)
+	}
+	out := make([]Message, len(rows))
+	for i, r := range rows {
+		out[i] = Message{
+			Conv:      r.ConvID,
+			Seq:       r.Seq,
+			Sender:    r.Sender,
+			Kind:      r.Kind,
+			Body:      r.Body,
+			Ts:        r.Ts,
+			RawOffset: r.RawOffset,
+		}
+	}
+	return out, nil
+}
+
 // Load 取单条。测试与排障用。
 func (s *Store) Load(ctx context.Context, convID string, seq int64) (Message, error) {
 	r, err := s.q.LoadMsg(ctx, msgstore.LoadMsgParams{ConvID: convID, Seq: seq})

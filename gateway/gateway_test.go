@@ -78,11 +78,14 @@ func start(t *testing.T, cfg Config, sender Sender) (*Handler, *gatewaytest.Tran
 		cfg.Auth = testConfig().Auth
 	}
 	h := NewHandler(context.Background(), HandlerConfig{
-		Auth:        cfg.Auth,
-		Sender:      cfg.Sender,
-		Presence:    cfg.Presence,
-		SendTimeout: time.Second,
-		Logger:      cfg.Logger,
+		Auth:           cfg.Auth,
+		Sender:         cfg.Sender,
+		Presence:       cfg.Presence,
+		History:        cfg.History,
+		SendTimeout:    time.Second,
+		HistoryTimeout: time.Second,
+		MaxPayload:     cfg.MaxPayload,
+		Logger:         cfg.Logger,
 	})
 	_, tr := gatewaytest.Start(t, serverOptions(h, cfg)...)
 	return h, tr

@@ -24,8 +24,11 @@ const (
 	CmdPing    = uint16(gatewayv1.Cmd_CMD_PING)     // C→S 空
 	CmdPong    = uint16(gatewayv1.Cmd_CMD_PONG)     // S→C 空
 	CmdError   = uint16(gatewayv1.Cmd_CMD_ERROR)    // S→C Error
-	CmdPush    = uint16(gatewayv1.Cmd_CMD_PUSH)     // S→C Push,留给 pusher
+	CmdPush    = uint16(gatewayv1.Cmd_CMD_PUSH)     // S→C Push,由 pusher 触发
 	CmdKick    = uint16(gatewayv1.Cmd_CMD_KICK)     // S→C Kick,随后关闭
+	CmdHistory = uint16(gatewayv1.Cmd_CMD_HISTORY)  // C→S HistoryRequest
+	// CmdHistoryResult 是历史查询的应答,帧头 Seq 与请求一致。
+	CmdHistoryResult = uint16(gatewayv1.Cmd_CMD_HISTORY_RESULT)
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。
@@ -39,6 +42,9 @@ const (
 	// CodeUnsupportedProto 只出现在认证阶段:客户端声明的 proto 超出服务端上限。
 	// 客户端应按它提示"请升级 App",而不是重试。
 	CodeUnsupportedProto = gatewayv1.ErrorCode_ERROR_CODE_UNSUPPORTED_PROTO
+	// CodeForbidden 表示调用方不是该会话的成员。与业务拒绝段(100+)分开:
+	// 那个是「你在这个群里但发不了」,这个是「你根本不在这个会话里」。
+	CodeForbidden = gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN
 )
 
 // maxProtocolVersion 是服务端能安全解释的协议版本上限。

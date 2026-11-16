@@ -46,6 +46,8 @@
 | 7 | `CMD_ERROR` | S→C | `Error{code, msg}` |
 | 8 | `CMD_PUSH` | S→C | `Push{conv, seq, body, sender, ts, kind}`,由 `GatewayPushService` 投递 |
 | 9 | `CMD_KICK` | S→C | `Kick{reason}`,随后排空关闭 |
+| 10 | `CMD_HISTORY` | C→S | `HistoryRequest{conv, direction, seq, limit}` |
+| 11 | `CMD_HISTORY_RESULT` | S→C | `HistoryResult{msgs, has_more}`,帧头 Seq 与请求一致 |
 
 `CMD_PONG` / `CMD_ERROR` / `CMD_KICK` 走高优先级写队列,不被业务消息积压拖住
 (见 `gwx.WithPriority`)。
@@ -65,6 +67,7 @@
 | 5 | `INTERNAL` | 下游故障 | 退避后重试 |
 | 6 | `KICKED` | 同 uid 同 device 顶号 | 不要立刻重连,否则两边互踢 |
 | 7 | `UNSUPPORTED_PROTO` | 客户端协议版本超上限 | 提示升级 App,别重试 |
+| 8 | `FORBIDDEN` | 不是这个会话的成员,不能读它的历史 | 不要重试,也别提示「网络错误」 |
 
 `TIMEOUT` 是唯一需要"盲目重发"的:网关无法确定那条记录是否已经被分配 seq,
 重发安全,不重发才可能丢消息。
@@ -109,6 +112,37 @@ gwx 关闭连接**。理由:这条记录可能已经进了 raw,继续处理后�
 
 protobuf 的字段 tag 只多 1.9%,换来加字段不破坏旧客户端、跨语言 IDL 和后续
 gRPC 复用。
+
+## 拉历史
+
+历史查询走同一条长连接(`CMD_HISTORY`),不开单独的 HTTP 入口:打开会话之前
+必然已经有一条认证过的连接,而单独开入口要重做一遍认证,客户端还要多付一次
+TCP/TLS 握手。
+
+```
+C→S  CMD_HISTORY       HistoryRequest{conv, direction, seq, limit}
+S→C  CMD_HISTORY_RESULT HistoryResult{msgs[], has_more}      (帧头 Seq 与请求一致)
+```
+
+`uid` 不在请求里:网关从连接上取,不接受客户端自报 —— 历史是用户数据,
+自报等于没有权限。权限判定在 `history.Service`(单聊要求是双方之一,群聊
+要求当前在群),网关只负责把 `PermissionDenied` 翻成 `FORBIDDEN`。
+
+**响应会被截两次**。`limit` 管条数(默认 50,上限 200),网关还会按帧预算
+再截一次字节:默认 `MaxPayload` 是 64KB,一页 200 条大 body 会超。客户端看到
+`has_more` 就继续翻,别假设「要多少给多少」。
+
+两个方向都支持:
+
+| direction | seq | 用途 |
+|---|---|---|
+| `BACKWARD`(默认) | 0 = 从最新开始 | 往上翻历史 |
+| `FORWARD` | 0 = 从最旧开始 | 补齐断线期间的缺口 |
+
+`msgs` 一律升序,与方向无关 —— 客户端只有一套渲染顺序,不必为两个方向各写一遍。
+
+单条消息就撑满整帧时返回 `INTERNAL` 而不是空页:空页会让客户端拿同一个锚点
+无限重试。
 
 ## 下行推送
 

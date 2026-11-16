@@ -11,10 +11,13 @@ import (
 	"time"
 
 	"github.com/plsenp/gwx"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/plsenp/linkx/deliver"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 )
 
 // sidOf 把 128 位会话 ID 转成十六进制串,只用于日志关联。
@@ -50,14 +53,32 @@ type Presence interface {
 	Unregister(ctx context.Context, uid int64, sid string) error
 }
 
+// History 读一段历史消息。
+//
+// 返回的 error 是 gRPC status:handler 靠它区分「拒绝」(PermissionDenied,
+// 不重试)和「故障」(其余,可以重试)。把这两类压成同一个 error 会让一次
+// 数据库抖动变成「你被踢出群了」。
+type History interface {
+	List(ctx context.Context, req *historyv1.ListRequest) (*historyv1.ListResponse, error)
+}
+
 // HandlerConfig 是 Handler 的依赖。
 type HandlerConfig struct {
 	Auth   Authenticator
 	Sender Sender
 	// Presence 为 nil 时跳过在线状态维护(只发不收的部署、或本地联调)。
-	Presence    Presence
+	Presence Presence
+	// History 为 nil 时历史查询返回 CodeInternal。缺了它网关仍然收发,
+	// 只是客户端翻不了历史。
+	History     History
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
-	Logger      *slog.Logger
+	// HistoryTimeout 是单次历史查询的上限,默认 5s。
+	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。
+	HistoryTimeout time.Duration
+	// MaxPayload 是单帧 payload 上限,历史应答要按它截断。
+	// 默认 64KB,与 codec 的默认值一致。
+	MaxPayload int
+	Logger     *slog.Logger
 }
 
 // Handler 实现 gwx.Handler 的上行链路。
@@ -71,7 +92,10 @@ type Handler struct {
 	auth     Authenticator
 	sender   Sender
 	presence Presence
+	history  History
 	timeout  time.Duration
+	histTmo  time.Duration
+	maxFrame int
 	log      *slog.Logger
 
 	authed, sent, failed atomic.Int64
@@ -83,6 +107,12 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 	if cfg.SendTimeout <= 0 {
 		cfg.SendTimeout = 5 * time.Second
 	}
+	if cfg.HistoryTimeout <= 0 {
+		cfg.HistoryTimeout = 5 * time.Second
+	}
+	if cfg.MaxPayload <= 0 {
+		cfg.MaxPayload = defaultMaxPayload
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -91,7 +121,10 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		auth:     cfg.Auth,
 		sender:   cfg.Sender,
 		presence: cfg.Presence,
+		history:  cfg.History,
 		timeout:  cfg.SendTimeout,
+		histTmo:  cfg.HistoryTimeout,
+		maxFrame: cfg.MaxPayload,
 		log:      cfg.Logger,
 	}
 }
@@ -155,6 +188,8 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 	switch f.Cmd {
 	case CmdSend:
 		return h.handleSend(c, f)
+	case CmdHistory:
+		return h.handleHistory(c, f)
 	case CmdPing:
 		h.reply(c, f.Seq, CmdPong, nil)
 		return nil
@@ -252,6 +287,93 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 	h.sent.Add(1)
 	h.reply(c, f.Seq, CmdSendAck, &gatewayv1.SendAck{Cmid: req.Cmid, Seq: res.Seq, Dup: res.Dup})
 	return nil
+}
+
+// historyFrameReserve 是从帧预算里留出来的余量:帧头(11B)、HistoryResult
+// 自身的外层包装、has_more 字段。留 1KB 是为了不必逐字节算准 —— 截断宁早
+// 不晚,少给一条的代价是客户端多翻一页。
+const historyFrameReserve = 1024
+
+// handleHistory 把历史查询转给 HistoryService,并按帧大小截断应答。
+func (h *Handler) handleHistory(c gwx.Conn, f *gwx.Frame) error {
+	if h.history == nil {
+		h.replyError(c, f.Seq, CodeInternal, "history is not available on this gateway")
+		return nil
+	}
+	var req gatewayv1.HistoryRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed history payload")
+		return nil
+	}
+	if req.Conv == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, "conv is required")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.histTmo)
+	defer cancel()
+	resp, err := h.history.List(ctx, &historyv1.ListRequest{
+		// uid 取自连接,不接受客户端自报:历史是用户数据,自报等于没有权限。
+		Uid:       c.UID(),
+		Conv:      req.Conv,
+		Direction: req.Direction,
+		Seq:       req.Seq,
+		Limit:     req.Limit,
+	})
+	if err != nil {
+		code := CodeInternal
+		switch status.Code(err) {
+		case codes.PermissionDenied:
+			// 拒绝不是故障:不打 Warn,否则一个越权扫描的脚本就能把日志写满。
+			code = CodeForbidden
+		case codes.InvalidArgument:
+			code = CodeBadRequest
+		default:
+			h.log.Warn("history query failed",
+				"conv", req.Conv, "uid", c.UID(), "err", err)
+		}
+		h.replyError(c, f.Seq, code, "history query failed")
+		return nil
+	}
+
+	msgs, truncated := h.clipHistory(resp.GetMsgs())
+	if len(msgs) == 0 && len(resp.GetMsgs()) > 0 {
+		// 单条消息就撑满了整帧。这种数据本身是异常的(ingress 侧也拦
+		// MaxPayload),但不能返回空页 —— 客户端会拿同一个锚点无限重试。
+		h.log.Error("history message exceeds frame budget",
+			"conv", req.Conv, "seq", resp.GetMsgs()[0].GetSeq(),
+			"size", len(resp.GetMsgs()[0].GetBody()), "max", h.maxFrame)
+		h.replyError(c, f.Seq, CodeInternal, "history message too large to deliver")
+		return nil
+	}
+
+	h.reply(c, f.Seq, CmdHistoryResult, &gatewayv1.HistoryResult{
+		Msgs: msgs,
+		// 服务端还有下一批,或者这一批被帧上限截断了 —— 对客户端来说都是
+		// 「继续翻」。区分这两者只会让它多一个不需要处理的分支。
+		HasMore: resp.GetHasMore() || truncated,
+	})
+	return nil
+}
+
+// clipHistory 按帧预算截断。
+//
+// 逐条累加估算大小,而不是交给 codec.Encode 去报错:编码失败发生在 reply
+// 内部,那时没有任何优雅降级的余地,只能整帧丢弃,客户端看到的是一个超时。
+//
+// 每条消息的固定开销(seq/sender/ts 三个 varint、kind、各字段 tag)按 48
+// 字节估,比实际偏大。截断宁早不晚。
+func (h *Handler) clipHistory(msgs []*historyv1.Message) ([]*historyv1.Message, bool) {
+	budget := h.maxFrame - historyFrameReserve
+	used := 0
+	for i, m := range msgs {
+		cost := len(m.GetBody()) + len(m.GetKind()) + 48
+		if used+cost > budget {
+			return msgs[:i], true
+		}
+		used += cost
+	}
+	return msgs, false
 }
 
 func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, m proto.Message) {

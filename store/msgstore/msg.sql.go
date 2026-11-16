@@ -45,6 +45,64 @@ func (q *Queries) LoadMsg(ctx context.Context, arg LoadMsgParams) (LoadMsgRow, e
 	return i, err
 }
 
+const loadMsgAfter = `-- name: LoadMsgAfter :many
+SELECT conv_id, seq, sender, kind, body, ts, raw_offset
+FROM conv_msg
+WHERE conv_id = $1 AND seq > $2
+ORDER BY seq ASC
+LIMIT $3
+`
+
+type LoadMsgAfterParams struct {
+	ConvID   string
+	AfterSeq int64
+	RowLimit int32
+}
+
+type LoadMsgAfterRow struct {
+	ConvID    string
+	Seq       int64
+	Sender    int64
+	Kind      string
+	Body      []byte
+	Ts        int64
+	RawOffset int64
+}
+
+// 正序取一段:seq 严格大于 after_seq 的最早 limit 条。
+//
+// 与 LoadMsgRange 的方向相反,用途也不同:那个是「往上翻历史」,这个是
+// 「补齐断线期间的缺口」—— 客户端带着自己已有的最大 seq 回来,只取之后的。
+// 没有它的话,客户端重连后要么全量重拉,要么自己假设 seq 连续(那是服务端的
+// 约定,不该成为客户端的前提)。
+func (q *Queries) LoadMsgAfter(ctx context.Context, arg LoadMsgAfterParams) ([]LoadMsgAfterRow, error) {
+	rows, err := q.db.Query(ctx, loadMsgAfter, arg.ConvID, arg.AfterSeq, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LoadMsgAfterRow{}
+	for rows.Next() {
+		var i LoadMsgAfterRow
+		if err := rows.Scan(
+			&i.ConvID,
+			&i.Seq,
+			&i.Sender,
+			&i.Kind,
+			&i.Body,
+			&i.Ts,
+			&i.RawOffset,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const loadMsgRange = `-- name: LoadMsgRange :many
 
 SELECT conv_id, seq, sender, kind, body, ts, raw_offset

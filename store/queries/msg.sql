@@ -24,3 +24,16 @@ WHERE conv_id = sqlc.arg(conv_id) AND seq = sqlc.arg(seq);
 SELECT COALESCE(MAX(seq), 0)::bigint AS max_seq
 FROM conv_msg
 WHERE conv_id = sqlc.arg(conv_id);
+
+-- name: LoadMsgAfter :many
+-- 正序取一段:seq 严格大于 after_seq 的最早 limit 条。
+--
+-- 与 LoadMsgRange 的方向相反,用途也不同:那个是「往上翻历史」,这个是
+-- 「补齐断线期间的缺口」—— 客户端带着自己已有的最大 seq 回来,只取之后的。
+-- 没有它的话,客户端重连后要么全量重拉,要么自己假设 seq 连续(那是服务端的
+-- 约定,不该成为客户端的前提)。
+SELECT conv_id, seq, sender, kind, body, ts, raw_offset
+FROM conv_msg
+WHERE conv_id = sqlc.arg(conv_id) AND seq > sqlc.arg(after_seq)
+ORDER BY seq ASC
+LIMIT sqlc.arg(row_limit);

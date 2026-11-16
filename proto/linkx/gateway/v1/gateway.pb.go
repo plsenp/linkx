@@ -467,7 +467,7 @@ func (x *Error) GetMsg() string {
 	return ""
 }
 
-// Push 是 pusher 的下行消息,当前未实现。
+// Push 是 pusher 的下行消息。
 type Push struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
@@ -475,8 +475,18 @@ type Push struct {
 	Seq    int64  `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
 	Body   []byte `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
 	Sender string `protobuf:"bytes,4,opt,name=sender,proto3" json:"sender,omitempty"`
-	// ts 是服务端的单调时间包络(毫秒),不是墙钟。
-	Ts            int64 `protobuf:"varint,5,opt,name=ts,proto3" json:"ts,omitempty"`
+	// ts 是服务端的定序时间(Unix 毫秒),由 pusher 从 kafka-seq 的记录时间
+	// 取。它只用于展示排序的兜底 —— 客户端要算时延必须用自己的时钟对齐,
+	// 不能拿它和服务端墙钟相减。
+	Ts int64 `protobuf:"varint,5,opt,name=ts,proto3" json:"ts,omitempty"`
+	// kind 区分用户消息与会话事件,取值与 deliver.Kind 一致:
+	//   ""           用户消息,body 是业务载荷
+	//   "conv_event" 状态变更,body 是 linkx.conv.v1.ConvEvent
+	//
+	// 它只能由服务端填:gateway 的 SendRequest 没有对应字段,客户端无法
+	// 伪造一条「X 退群了」注入消息流。用 string 而不是 enum 是为了和
+	// kafka header 里的取值原样对应,省掉一层映射表。
+	Kind          string `protobuf:"bytes,6,opt,name=kind,proto3" json:"kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -546,6 +556,13 @@ func (x *Push) GetTs() int64 {
 	return 0
 }
 
+func (x *Push) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
 type Kick struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
@@ -611,13 +628,14 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x03dup\x18\x03 \x01(\bR\x03dup\"J\n" +
 	"\x05Error\x12/\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x1b.linkx.gateway.v1.ErrorCodeR\x04code\x12\x10\n" +
-	"\x03msg\x18\x02 \x01(\tR\x03msg\"h\n" +
+	"\x03msg\x18\x02 \x01(\tR\x03msg\"|\n" +
 	"\x04Push\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\fR\x04body\x12\x16\n" +
 	"\x06sender\x18\x04 \x01(\tR\x06sender\x12\x0e\n" +
-	"\x02ts\x18\x05 \x01(\x03R\x02ts\"\x1e\n" +
+	"\x02ts\x18\x05 \x01(\x03R\x02ts\x12\x12\n" +
+	"\x04kind\x18\x06 \x01(\tR\x04kind\"\x1e\n" +
 	"\x04Kick\x12\x16\n" +
 	"\x06reason\x18\x01 \x01(\tR\x06reason*\xa0\x01\n" +
 	"\x03Cmd\x12\x13\n" +
@@ -643,7 +661,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x17ERROR_CODE_NOT_IN_GROUP\x10d\x12\x14\n" +
 	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
 	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +
-	"\x19ERROR_CODE_CONV_NOT_FOUND\x10gB8Z6github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x19ERROR_CODE_CONV_NOT_FOUND\x10gB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once

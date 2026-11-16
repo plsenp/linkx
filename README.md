@@ -41,7 +41,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 
 | 目录 | 内容 | 状态 |
 |---|---|---|
-| `gateway/` | 长连接接入:认证、协议、ack、心跳 | 可用,无下行推送 |
+| `gateway/` | 长连接接入:认证、协议、ack、心跳、下行扇出(`GatewayPushService`) | 可用 |
 | `presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
 | `ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
 | `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
@@ -88,9 +88,13 @@ go run . -config core.json
 
 # 3. gateway
 cd cmd/gateway
-cp config.example.json gateway.json       # 改 core_addr / tokens
+cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr
 go run . -config gateway.json
 ```
+
+gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行推送,
+对集群内的 pusher)。`gateway_addr` 要填成 pusher 能拨到的 `host:port`,端口
+与 `grpc_listen` 一致——它被写进 Redis,pusher 拿到什么就拨什么。
 
 `instance_id` 必须每个 core 实例不同:它是 kafkarun 的静态成员 ID,用于重启后
 保住分区归属、避免 rebalance。
@@ -110,6 +114,9 @@ go run . -config gateway.json
   [`proto/linkx/ingress/v1/ingress.proto`](proto/linkx/ingress/v1/ingress.proto)。
   业务拒绝走 `SendResponse.error`(正常返回),传输故障走 gRPC status ——
   两者的重试语义不同,不能混。
+- **pusher ↔ gateway**:gRPC 反向,见
+  [`proto/linkx/gateway/v1/push.proto`](proto/linkx/gateway/v1/push.proto)。
+  下行没有业务拒绝这一档:推不动就是推不动,不回错误码。
 
 `IngressService.Send` 是「校验 → 写 raw → 等 seq」的完整用例。校验是它的第一步,
 不是独立服务:规则变化靠滚动发布,校验必须早于任何写操作(一旦分配 seq 再拒绝,
@@ -349,8 +356,75 @@ gwx 的 `Registry.Sessions(uid, device)` 在本地做。少存一个字段就少
 - **网关崩溃后,TTL 内推送还会打到它。** 那段时间的推送会失败,消息仍在
   `conv_msg` 里,客户端重连后按 seq 拉取。TTL 越短窗口越小,续期越频繁;
   默认 90s 是「崩一次晚一分半才干净」与「每 30s 一次续期」的折中。
-- **`gateway_addr` 必须是对外可达地址。** 填 `127.0.0.1` 会让推送打回自己。
-  配置里没填而启用了 Redis 时,gateway 拒绝启动。
+- **`gateway_addr` 是对 pusher 可达的 gRPC 地址。** 端口与 `grpc_listen` 一致,
+  主机部分必须是别的进程能连上的地址——填 `127.0.0.1` 会让推送打回自己,
+  填 `0.0.0.0` 会拨到一个不存在的目标。启用 Redis 却没填时,gateway 拒绝启动;
+  填了不带端口的值也在启动时拒绝(否则失败信息只出现在 pusher 那边)。
+
+## 下行推送
+
+```
+kafka-seq ──> pusher ──> Redis(online:<uid> 查网关) ──> 按网关分组
+                │                                        │
+                └────── 一条消息 × 一批 uid ────> GatewayPushService.Push
+                                                         │
+                                    Registry.Sessions(uid, device) → 本地扇出
+```
+
+**gateway 侧已就绪,pusher 未实现。** 这一段描述的是两者之间的契约。
+
+### 为什么按 uid 寻址,不按 sid 直投
+
+`online:<uid>` 的 field 是 sid、值是网关地址,看起来可以直接按 sid 投。不行:
+那是注册那一刻的快照。连接断开后 TTL 还要兜底一段时间(默认 90s),这期间
+按 sid 直投会打到已经不存在的会话上。按 uid 查 `Registry` 拿到的是实时视图。
+
+代价是每个 uid 一次分片锁下的 map 查找,而不是一次哈希猜中——但猜错的那次
+会写进一个死连接。
+
+### 为什么 RPC 是批量的
+
+一条群消息的收件人是几百上千。一次 RPC 只推一个 uid,单条消息就是几百次
+RPC,而每次 RPC 的大部分字节都是同一条消息体。所以形状是「一条消息 ×
+一批 uid」:
+
+- 消息体只序列化一次,同一批收件人共享;
+- pusher 按网关分组,每个网关只发一次;
+- 响应只给三个计数,不给逐 uid 结果——大群里逐 uid 的响应比消息本身还大,
+  而 pusher 拿到结果也做不了什么(重试由 `(conv, seq)` 幂等性兜底)。
+
+### gateway 侧怎么扇出
+
+`Registry.Sessions(uid, device)` 拿到本地连接,全部收齐后调**一次**
+`gwx.Broadcast`:它按 codec 分组,整组只编码一次、共享同一份字节。逐 uid
+各调一次会把同一份 payload 编码 N 遍,群消息的 N 是几百上千。
+
+`Device` 为空推给所有端。过滤在网关做而不是 pusher 做:presence 里只有 sid
+(不带设备),设备名就在 `Registry` 的会话上,本地过滤是一次 map 查找。
+
+### 失败语义
+
+| 情况 | 表现 | 处置 |
+|---|---|---|
+| 单条连接写失败(慢消费者/正在关闭) | 计入 `failed`,RPC 仍成功 | 不重试。连接大概率马上断,客户端重连后拉历史 |
+| presence 说在线、本机没有 | 计入 `offline` | **观测信号**,不是控制流。持续偏高说明 TTL 太长,或有网关刚崩过 |
+| payload 超 codec 上限 | `InvalidArgument` | 上游 bug。预检掉,而不是让 Broadcast 对每条连接各失败一次 |
+| 网关整体不可达 | gRPC error | 退避重试。重复推送安全,客户端按 `(conv, seq)` 去重 |
+
+推送是尽力而为:可靠投递由 `(conv, seq)` 的持久化 + 客户端重连拉历史保证,
+不靠这条通路。所以没有任何「推送失败 → 重试 → 还是失败」的升级路径。
+
+### 顺序
+
+`Push` 内部串行处理 uids,但**不保证与另一次 `Push` 之间的顺序**。同一会话
+的消息必须由 pusher 串行推送——因为分区键是 conv_id,同一会话天然落在同一个
+分区、同一个消费者的同一条串行流里,只要不并发调用就成立。
+
+### 关停顺序
+
+先 `GracefulStop` 推送端口,再排空长连接。反过来的话连接正在逐个消失而推送
+还在进来,每次 `Push` 都把这些 uid 记成 `offline`——关停期间的监控会凭空多出
+一批「presence 脏了」。
 
 ## 代码生成
 

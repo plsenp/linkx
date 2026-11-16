@@ -10,17 +10,20 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/redis/rueidis"
+	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/ingressclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
 func main() {
@@ -75,13 +78,33 @@ func run(path string) error {
 		return err
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() { errCh <- srv.Serve(rootCtx) }()
+
+	// ---- gRPC:对 pusher 暴露 GatewayPushService ----
+	//
+	// 它与长连接是两个独立端口:长连接端口要过 L4 负载均衡、扛几十万并发连接,
+	// 推送端口只服务集群内的 pusher。混在一个端口上的话,推送量就被迫跟连接数
+	// 共享同一套限流与超时策略。
+	glis, err := net.Listen("tcp", cfg.GRPCListen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
+	}
+	gs := grpc.NewServer()
+	gatewayv1.RegisterGatewayPushServiceServer(gs, srv.PushService())
+	go func() {
+		// GracefulStop / Stop 之后 Serve 返回 ErrServerStopped,那不是故障。
+		// 不在这里过滤的话,下面的 select 会把它当成「子系统挂了」先接走,
+		// 而真正在排空的长连接结果就没人等了。
+		if err := gs.Serve(glis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			errCh <- fmt.Errorf("grpc: %w", err)
+		}
+	}()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Info("gateway started", "listen", cfg.Listen, "core", cfg.CoreAddr,
-		"presence", pres != nil, "gateway_addr", cfg.GatewayAddr)
+	log.Info("gateway started", "listen", cfg.Listen, "grpc", cfg.GRPCListen,
+		"core", cfg.CoreAddr, "presence", pres != nil, "gateway_addr", cfg.GatewayAddr)
 
 	select {
 	case err := <-errCh:
@@ -93,8 +116,22 @@ func run(path string) error {
 		log.Info("signal received, draining")
 	}
 
+	// 关停顺序:先停止接推送,再排空长连接。
+	//
+	// 反过来的话,连接正在逐个消失而推送还在进来,每次 Push 都会把这些 uid
+	// 记成 offline —— 关停期间的监控数据会凭空多出一批「presence 脏了」。
 	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
 	defer scancel()
+
+	grpcDone := make(chan struct{})
+	go func() { gs.GracefulStop(); close(grpcDone) }()
+	select {
+	case <-grpcDone:
+	case <-shutdownCtx.Done():
+		log.Warn("grpc graceful stop timed out, forcing")
+		gs.Stop()
+	}
+
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete, forcing close", "err", err)
 	}
@@ -171,8 +208,12 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 
 type config struct {
 	Listen string `json:"listen"`
-	// GatewayAddr 是本实例对外可达的地址,写进 Redis 供推送方转发。
-	// 必须是别的进程能连上的地址 —— 填 127.0.0.1 会让所有推送打回自己。
+	// GRPCListen 是 GatewayPushService 的监听地址。它和 Listen 是两个端口:
+	// 长连接端口对外、要扛并发连接,推送端口只服务集群内的 pusher。
+	GRPCListen string `json:"grpc_listen"`
+	// GatewayAddr 是本实例对 pusher 可达的 gRPC 地址,写进 Redis 供推送方
+	// 据此拨号。端口必须与 GRPCListen 一致,但不填 0.0.0.0/:9091 ——
+	// pusher 拿到什么就拨什么,填了通配地址就全打回自己。
 	GatewayAddr string `json:"gateway_addr"`
 	// CoreAddr 是消息服务的 gRPC 地址。形态 A 指向 core 进程,形态 B 指向 ingress 服务。
 	CoreAddr string           `json:"core_addr"`
@@ -205,6 +246,16 @@ type config struct {
 func (c *config) setDefaults() error {
 	if c.Listen == "" {
 		c.Listen = ":8080"
+	}
+	if c.GRPCListen == "" {
+		c.GRPCListen = ":9091"
+	}
+	// gateway_addr 要写进 Redis 让 pusher 拨号。漏了端口的值看起来完全正常
+	// (10.0.0.5 像地址),但拨号必然失败,而且失败信息只出现在 pusher 那边。
+	if c.GatewayAddr != "" {
+		if _, _, err := net.SplitHostPort(c.GatewayAddr); err != nil {
+			return fmt.Errorf("gateway_addr 必须带端口(如 10.0.0.5:9091): %w", err)
+		}
 	}
 	if c.SendTimeout <= 0 {
 		c.SendTimeout = appconfig.Duration(5 * time.Second)

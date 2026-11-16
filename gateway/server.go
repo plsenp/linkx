@@ -34,12 +34,17 @@ type Config struct {
 	Logger         *slog.Logger
 }
 
+// defaultMaxPayload 是单帧 payload 的默认上限,也是 codec 与下行推送服务
+// 共用的那一份定义 —— 两边不一致会让"能发出去"和"能推回来"变成两个不同的
+// 数字,排查起来毫无线索。
+const defaultMaxPayload = 64 << 10
+
 func (c *Config) setDefaults() {
 	if c.Listen == "" {
 		c.Listen = ":8080"
 	}
 	if c.MaxPayload <= 0 {
-		c.MaxPayload = 64 << 10
+		c.MaxPayload = defaultMaxPayload
 	}
 	if c.SendTimeout <= 0 {
 		c.SendTimeout = 5 * time.Second
@@ -67,9 +72,10 @@ func (c *Config) setDefaults() {
 // 裸 TCP 帧与 WebSocket 共用同一个端口和同一套 Frame 语义:前者首字节是长度字段,
 // 后者走 HTTP Upgrade,由 mux 分流。
 type Server struct {
-	h   *Handler
-	srv *gwx.Server
-	log *slog.Logger
+	h          *Handler
+	srv        *gwx.Server
+	log        *slog.Logger
+	maxPayload int
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
@@ -108,7 +114,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("gateway: build server: %w", err)
 	}
 
-	return &Server{h: h, srv: srv, log: cfg.Logger}, nil
+	return &Server{h: h, srv: srv, log: cfg.Logger, maxPayload: cfg.MaxPayload}, nil
 }
 
 // serverOptions 是除 transport 之外的 gwx 装配项。单独拆出来是为了让测试
@@ -154,3 +160,11 @@ func (s *Server) Stats() (authed, sent, failed int64) { return s.h.Stats() }
 
 // Online 返回当前连接数(含未认证)。
 func (s *Server) Online() int64 { return s.srv.Online() }
+
+// PushService 返回下行推送服务,供进程入口注册到 gRPC。
+//
+// 从 Server 上取而不是让入口自己拼装:codec 的 payload 上限在 New 里才定下来
+// (配置值 + 默认值),入口那边看不到,自己传一个就等于写了第二份定义。
+func (s *Server) PushService() *PushService {
+	return NewPushService(s.srv.Registry(), s.maxPayload, s.log)
+}

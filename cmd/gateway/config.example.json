@@ -1,6 +1,7 @@
 {
   "listen": ":8080",
-  "gateway_addr": "10.0.0.5:8080",
+  "grpc_listen": ":9091",
+  "gateway_addr": "10.0.0.5:9091",
   "core_addr": "127.0.0.1:9090",
   "tokens": {
     "dev-token-alice": 1001,

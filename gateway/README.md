@@ -44,7 +44,7 @@
 | 5 | `CMD_PING` | C→S | 空 |
 | 6 | `CMD_PONG` | S→C | 空 |
 | 7 | `CMD_ERROR` | S→C | `Error{code, msg}` |
-| 8 | `CMD_PUSH` | S→C | `Push{conv, seq, body, sender, ts}`(未启用) |
+| 8 | `CMD_PUSH` | S→C | `Push{conv, seq, body, sender, ts, kind}`,由 `GatewayPushService` 投递 |
 | 9 | `CMD_KICK` | S→C | `Kick{reason}`,随后排空关闭 |
 
 `CMD_PONG` / `CMD_ERROR` / `CMD_KICK` 走高优先级写队列,不被业务消息积压拖住
@@ -110,10 +110,36 @@ gwx 关闭连接**。理由:这条记录可能已经进了 raw,继续处理后�
 protobuf 的字段 tag 只多 1.9%,换来加字段不破坏旧客户端、跨语言 IDL 和后续
 gRPC 复用。
 
+## 下行推送
+
+`GatewayPushService` 是本进程对内的 gRPC 接口(`push.proto`),由一个独立端口
+服务,不与长连接端口复用:长连接要过 L4、扛并发连接,推送只服务集群内的
+pusher,两者的限流与超时策略完全不同。
+
+```
+PushRequest{msg: Push, uids: []int64, device: string} → PushResponse{delivered, failed, offline}
+```
+
+实现只有一条关键路径:按 uid 查 `Registry.Sessions`,把命中的连接收齐,调
+**一次** `gwx.Broadcast`(它按 codec 分组,整组只编码一次)。
+
+三个刻意的取舍:
+
+- **按 uid 不按 sid**。presence 里的 sid 是注册那一刻的快照,连接断了 TTL 还在
+  兜底,直投会打到死会话上。`Registry` 是实时视图。
+- **批量**。一条群消息几百个收件人;一次 RPC 一个 uid 的话,RPC 次数和消息体的
+  重复序列化都不堪。响应只给三个计数,不给逐 uid 结果。
+- **单条连接写失败不升级成 RPC 错误**。推送是尽力而为,可靠投递靠 `(conv, seq)`
+  落库 + 客户端重连拉历史。所以 `failed` 不是「重试」的信号,只是观测。
+
+`offline` 同理:它统计「presence 说在本机、`Registry` 里没有」的 uid 数,是脏
+数据信号,不是「用户不在线」的判据。
+
+关停时先 `GracefulStop` 推送端口再排空长连接,免得排空期间每次推送都被记成
+`offline`。
+
 ## 当前边界
 
-- **没有下行推送**。`CMD_PUSH` 只定义了消息,pusher 要消费 kafka-seq,
-  用 `presence.Lookup(uid)` 拿到网关列表,再反向调网关。这条通路还没建。
 - 没有限流、没有消息大小之外的配额检查(可以做成 gwx 中间件)。
 - ingress 的 Kafka/NATS 只做了编译级 + 派发逻辑单测,没有端到端集成测试。
 

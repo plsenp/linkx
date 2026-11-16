@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+// pusher → gateway 的下行通路。
+//
+// 与 gateway.proto 分开定义,理由和 ingress.proto 一样:那个文件是
+// 「客户端 ↔ 网关」的线上协议(帧头、reply subject、连接内 seq),
+// 这个是「pusher ↔ 网关」的服务间契约。两者变更的驱动方不同 ——
+// 前者跟着客户端版本走,后者跟着服务端拓扑走。
+
+package linkx.gateway.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
+
+import "linkx/gateway/v1/gateway.proto";
+
+// PushRequest 是「把这一条消息推给这批人」。
+//
+// 形状是「一条消息 × 一批 uid」,不是「一批消息 × 一批 uid」:
+// 一次 RPC 对应 kafka-seq 里的一条记录,收件人集合是这条记录的扇出目标。
+// 反过来(消息也批量)会让不同消息的收件人集合互相交叉,响应里就无法
+// 归因哪条推失败了。
+message PushRequest {
+  // msg 是这条消息的线上载荷。同一批 uid 共用一份,网关只序列化一次。
+  Push msg = 1;
+
+  // uids 是本网关需要投递的收件人。它们必须已经由 pusher 按网关分组 ——
+  // 网关不会替人查别的网关。重复的 uid 会被合并。
+  repeated int64 uids = 2;
+
+  // device 为空表示推给该用户的所有端;非空只推指定设备。
+  //
+  // 过滤放在网关侧而不是 pusher 侧:presence 里只有 sid(不携带设备),
+  // 而设备名就在 Registry 的会话上,本地过滤是一次 map 查找。让 pusher
+  // 去维护「uid → 设备列表」等于把 Registry 复制一份到进程外。
+  string device = 3;
+}
+
+message PushResponse {
+  // delivered 是成功入队的**连接数**,不是 uid 数。一个 uid 多端在线时
+  // 会在这里计多次 —— 它衡量的是网关的工作量,不是收件人数。
+  int32 delivered = 1;
+
+  // failed 是入队失败的连接数(慢消费者、正在关闭)。这些连接大概率马上
+  // 就断,不需要重试:客户端重连后靠拉历史补齐。
+  int32 failed = 2;
+
+  // offline 是本网关找不到任何连接的 uid 数。
+  //
+  // 它不是「用户不在线」的判据 —— 那由 presence 判定。它是「presence 说
+  // 这个人在我这台机器上,实际却没有」的观测信号:持续偏高说明 TTL 兜底
+  // 时间太长(网关被 kill 过),或者注册与注销之间有竞态。
+  int32 offline = 3;
+}
+
+// GatewayPushService 是网关对内的推送接口。
+//
+// 归属在网关而不是 pusher:只有网关知道自己进程上有哪些连接,扇出必须
+// 在本地做。pusher 只负责决定「这条消息该发给哪些 uid、那些 uid 在哪些
+// 网关上」,那是全局视图,网关没有。
+service GatewayPushService {
+  // Push 把同一条消息扇出给本网关上的指定用户。
+  //
+  // 失败语义:
+  //   - 单条连接写入失败不算 RPC 错误,只计入 failed —— 推送是尽力而为,
+  //     可靠投递由 (conv, seq) 的持久化 + 客户端拉历史保证;
+  //   - RPC 返回 error 只表示网关内部故障(请求非法、进程正在关停)。
+  //     调用方按传输错误退避重试,重复推送是安全的(客户端按 seq 去重)。
+  //
+  // 顺序:本方法内部串行处理 uids,但不保证与另一次 Push 之间的顺序。
+  // 同一会话的消息必须由调用方串行推送 —— 见 pusher 的消费模型。
+  rpc Push(PushRequest) returns (PushResponse);
+}

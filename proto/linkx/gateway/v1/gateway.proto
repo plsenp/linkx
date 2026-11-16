@@ -13,7 +13,7 @@ syntax = "proto3";
 
 package linkx.gateway.v1;
 
-option go_package = "github.com/plsenp/linkx/gen/linkx/gateway/v1;gatewayv1";
+option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
 
 // Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
 // 所以取值上限 255。0 保留给"未指定",不能用作真实命令。
@@ -84,15 +84,25 @@ message Error {
   string msg = 2;
 }
 
-// Push 是 pusher 的下行消息,当前未实现。
+// Push 是 pusher 的下行消息。
 message Push {
   string conv = 1;
   // seq 是会话内序号,客户端按它去重与排序。
   int64 seq = 2;
   bytes body = 3;
   string sender = 4;
-  // ts 是服务端的单调时间包络(毫秒),不是墙钟。
+  // ts 是服务端的定序时间(Unix 毫秒),由 pusher 从 kafka-seq 的记录时间
+  // 取。它只用于展示排序的兜底 —— 客户端要算时延必须用自己的时钟对齐,
+  // 不能拿它和服务端墙钟相减。
   int64 ts = 5;
+  // kind 区分用户消息与会话事件,取值与 deliver.Kind 一致:
+  //   ""           用户消息,body 是业务载荷
+  //   "conv_event" 状态变更,body 是 linkx.conv.v1.ConvEvent
+  //
+  // 它只能由服务端填:gateway 的 SendRequest 没有对应字段,客户端无法
+  // 伪造一条「X 退群了」注入消息流。用 string 而不是 enum 是为了和
+  // kafka header 里的取值原样对应,省掉一层映射表。
+  string kind = 6;
 }
 
 message Kick {

@@ -98,6 +98,12 @@ func (c *Client) Push(ctx context.Context, gateway string, m seqmsg.Message, uid
 		Uids: uids,
 	})
 	if err != nil {
+		// 传输层失败,丢掉这条池化连接。不丢的话,gRPC 的重连退避会把一次
+		// 网关故障放大成一个持续的投递失败窗口:退避期间所有推送 fail-fast
+		// 失败,哪怕网关早就恢复了 —— 多网关端到端里实测,重启后的两条消息
+		// 都撞在退避窗口里白白丢掉。丢掉它,下一条推送重新拨号,网关已恢复
+		// 时立即成功;丢失窗口收敛为网关真实不可达的那一段。
+		c.drop(gateway, e)
 		return pusher.Result{}, fmt.Errorf("pushclient: %s: %w", gateway, err)
 	}
 	return pusher.Result{
@@ -105,6 +111,17 @@ func (c *Client) Push(ctx context.Context, gateway string, m seqmsg.Message, uid
 		Failed:    resp.GetFailed(),
 		Offline:   resp.GetOffline(),
 	}, nil
+}
+
+// drop 只在这条连接还是登记的那条时才丢弃:并发推送可能已经换了新连接。
+// 关闭一条并发在用的连接没有额外伤害 —— 在途 RPC 本来就在报错。
+func (c *Client) drop(addr string, e *entry) {
+	c.mu.Lock()
+	if c.conns[addr] == e {
+		delete(c.conns, addr)
+	}
+	c.mu.Unlock()
+	_ = e.conn.Close()
 }
 
 // get 取(或建)某台网关的连接。

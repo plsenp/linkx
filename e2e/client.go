@@ -308,6 +308,123 @@ func (c *client) historyErr(req *gatewayv1.HistoryRequest) gatewayv1.ErrorCode {
 	return e.Code
 }
 
+// ---- 以下方法给 multi 套件用:崩溃场景里「失败」经常是预期行为, ----
+// ---- 不能像主套件那样直接 fail + 退出。                      ----
+
+// tryExpect 与 expect 相同,但超时/断连返回 nil 而不是 fail。
+func (c *client) tryExpect(cmd uint16, seq uint32, timeout time.Duration) *gwx.Frame {
+	match := matchReq(cmd, seq)
+	if f := c.takePending(match); f != nil {
+		return f
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil
+		}
+		select {
+		case f := <-c.in:
+			if match(f) {
+				return f
+			}
+			c.stash(f)
+		case <-time.After(remain):
+			return nil
+		case <-c.dead:
+			return nil
+		}
+	}
+}
+
+// sendMsgE 是 sendMsg 的非致命版:轮询重发场景里,超时是要重试的,
+// 不是要退出的。
+func (c *client) sendMsgE(conv, cmid string, body []byte) (int64, error) {
+	rseq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
+		Conv: conv, Cmid: cmid, Body: body,
+	}))
+	f := c.tryExpect(cmdSendAck, rseq, 6*time.Second)
+	if f == nil {
+		return 0, fmt.Errorf("send %s: no ack", cmid)
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		return 0, fmt.Errorf("send %s: error %v %s", cmid, e.GetCode(), e.GetMsg())
+	}
+	var ack gatewayv1.SendAck
+	if err := proto.Unmarshal(f.Payload, &ack); err != nil {
+		return 0, fmt.Errorf("send %s: %v", cmid, err)
+	}
+	return ack.Seq, nil
+}
+
+// tryExpectPush 是 expectPush 的非致命版。
+func (c *client) tryExpectPush(conv string, timeout time.Duration) *gatewayv1.Push {
+	isPush := func(f *gwx.Frame) bool {
+		if f.Cmd != cmdPush {
+			return false
+		}
+		var p gatewayv1.Push
+		return proto.Unmarshal(f.Payload, &p) == nil && p.GetConv() == conv
+	}
+	if f := c.takePending(isPush); f != nil {
+		var p gatewayv1.Push
+		if err := proto.Unmarshal(f.Payload, &p); err != nil {
+			return &gatewayv1.Push{}
+		}
+		return &p
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil
+		}
+		select {
+		case f := <-c.in:
+			if isPush(f) {
+				var p gatewayv1.Push
+				if err := proto.Unmarshal(f.Payload, &p); err != nil {
+					return &gatewayv1.Push{}
+				}
+				return &p
+			}
+			c.stash(f)
+		case <-time.After(remain):
+			return nil
+		case <-c.dead:
+			return nil
+		}
+	}
+}
+
+// expectDead 等连接断开。崩溃场景里「连接死了」是预期,不是 fail。
+func (c *client) expectDead(timeout time.Duration) bool {
+	select {
+	case <-c.dead:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// hasPush 检查缓存里是否已经有某条推送(查重用)。
+func (c *client) hasPush(conv string, seq int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range c.pending {
+		if f.Cmd != cmdPush {
+			continue
+		}
+		var p gatewayv1.Push
+		if proto.Unmarshal(f.Payload, &p) == nil && p.GetConv() == conv && p.GetSeq() == seq {
+			return true
+		}
+	}
+	return false
+}
+
 func mustMarshal(m proto.Message) []byte {
 	b, err := proto.Marshal(m)
 	if err != nil {

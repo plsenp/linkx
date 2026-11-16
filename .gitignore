@@ -6,3 +6,4 @@ e2e/bin/
 /core
 /gateway
 /pusher
+e2e/logs/

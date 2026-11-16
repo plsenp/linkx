@@ -20,7 +20,7 @@ K=/opt/kafka/bin/kafka-topics.sh
 
 if [ "$1" != "--keep" ]; then
   echo "== 停止服务 =="
-  killall -TERM core gateway pusher 2>/dev/null || true
+  killall -TERM core gateway ingress sequencer store pusher 2>/dev/null || true
   sleep 3
 fi
 

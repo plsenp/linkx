@@ -42,9 +42,16 @@ var failed int
 
 func main() {
 	hold := flag.Duration("hold", 0, "只认证并保持连接这么久,用于观察在线状态")
+	multi := flag.Bool("multi", false, "多网关 + 崩溃场景套件(形态 B 拓扑,必须先 reset.sh)")
 	flag.Parse()
 	if *hold > 0 {
 		holdConn(*hold)
+		return
+	}
+	if *multi {
+		if !runMulti() {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -358,5 +365,8 @@ func fail(format string, args ...any) {
 
 func fatal(what string, err error) {
 	fmt.Printf("  ✗ %s: %v\n", what, err)
+	// multi 套件托管着 sequencer / gateway2 的进程句柄,退出前必须收掉,
+	// 否则一次失败会留下一组孤儿进程占着端口和消费组。
+	runCleanups()
 	os.Exit(1)
 }

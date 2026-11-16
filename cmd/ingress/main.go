@@ -1,0 +1,270 @@
+// Command ingress 是形态 B 里的入口服务进程,也是网关 core_addr 指向的地方。
+// 它对网关暴露两个服务,对业务后端暴露第三个:
+//
+//	IngressService  校验 → 写 raw → 等 seq(消息入口)
+//	HistoryService  拉历史(gateway 用同一条 gRPC 连接调 Send 与历史)
+//	ConvService     会话状态管理接口(建群 / 踢人 / 禁言 / 转让)+ relay
+//
+// 为什么三个服务挤在一个进程里,而不是「各拆各的」:
+//
+//   - 校验读 conv 状态,ConvService 写 conv 状态。同一进程意味着管理操作
+//     返回时,后续消息的校验一定读到新状态 —— read-your-writes 不依赖
+//     外部传播。relay 也在:它把 outbox 事件投到 raw,与 IngressService
+//     共享同一个 raw producer 和 NATS 连接,分开部署只会多付两份连接
+//     与两条跨进程路径,换不来任何独立扩容(三个都围绕 conv 状态,压力
+//     同源)。
+//   - gateway 只有一个 core_addr,IngressService 和 HistoryService 共用
+//     一条 gRPC 连接。这个地址必须同时提供两个服务,所以 History 在这。
+//     它是无状态读,水平扩容与 ingress 实例数一致 —— 这正是形态 B 需要
+//     的方向:入口压力涨了就加 ingress 实例,而不是加一组新进程。
+//
+// History 不在这里强依赖 store 消费者:它直接读 PG 的 conv_msg,
+// 消费者停了表照样能查,只是看不到最新落库的几条。
+//
+// 关停顺序:先停 gRPC(不再接新消息、不再受理管理操作)→ 停 relay
+// (不再扫 outbox)→ 关 ingress 的 raw producer 与 NATS。请求内的投递
+// 都是同步的(ProduceSync),关掉时不存在「已受理但没发出去」的记录。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+
+	"github.com/plsenp/linkx/conv"
+	"github.com/plsenp/linkx/history"
+	"github.com/plsenp/linkx/ingress"
+	appconfig "github.com/plsenp/linkx/internal/config"
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	"github.com/plsenp/linkx/store"
+)
+
+func main() {
+	var cfgPath string
+	flag.StringVar(&cfgPath, "config", "ingress.json", "配置文件路径")
+	flag.Parse()
+	if err := run(cfgPath); err != nil {
+		slog.Error("ingress stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(path string) error {
+	var cfg config
+	if err := appconfig.Load(path, &cfg); err != nil {
+		return err
+	}
+	if err := cfg.setDefaults(); err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
+	slog.SetDefault(log)
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// ---- PG:conv 状态(校验 / 管理 / 历史)与消息(历史) ----
+	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	if err != nil {
+		return fmt.Errorf("pg: %w", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(rootCtx); err != nil {
+		return fmt.Errorf("pg ping: %w", err)
+	}
+
+	// ---- ingress:写 raw + 等 seq。Kafka 与 NATS 连接在这里建立, ----
+	// ---- IngressService、ConvService 的 relay 共用这一个实例。    ----
+	ing, err := ingress.New(ingress.Config{
+		Brokers: cfg.KafkaBrokers,
+		Topic:   cfg.RawTopic,
+		NATSURL: cfg.NATSURL,
+		Logger:  log,
+	})
+	if err != nil {
+		return err
+	}
+	defer ing.Close()
+
+	// 校验读的状态与 ConvService 写的状态是同一个 Store —— 这不是巧合,
+	// 是第 5 节「每份状态只有一个写入方」的落地方式。
+	convStore := conv.NewStore(pool)
+
+	var validator ingress.Validator
+	if cfg.validationOn() {
+		validator = ingress.NewRules(ingress.RulesConfig{Status: convStore})
+	} else {
+		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
+		// 只在本地联调时关,不留成生产的默认值。
+		log.Warn("业务校验已关闭:所有消息跳过成员与封禁检查")
+	}
+
+	// ---- gRPC:对网关与业务后端的入口面 ----
+	lis, err := net.Listen("tcp", cfg.GRPCListen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
+	}
+	gs := grpc.NewServer()
+
+	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
+		Deliverer:   ing,
+		Validator:   validator,
+		SendTimeout: cfg.SendTimeout.Std(),
+		Logger:      log,
+	}))
+
+	// ---- relay:把 outbox 事件投到 raw,先于 ConvService 构造 ----
+	// ---- (管理接口在返回前要用它做同步投递)。                 ----
+	relay := conv.NewRelay(conv.RelayConfig{
+		Store:    convStore,
+		Deliver:  ing,
+		Interval: cfg.OutboxInterval.Std(),
+		Logger:   log,
+	})
+	convv1.RegisterConvServiceServer(gs, conv.NewService(conv.ServiceConfig{
+		Store:       convStore,
+		Pusher:      relay,
+		SyncTimeout: cfg.EventSyncTimeout.Std(),
+		Logger:      log,
+	}))
+
+	// ---- 历史:直接读 conv_msg,与 store 消费者解耦 ----
+	msgStore := store.New(pool)
+	histSvc, err := history.New(history.Config{
+		Loader: msgStore,
+		Access: convStore,
+		Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	historyv1.RegisterHistoryServiceServer(gs, histSvc)
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- gs.Serve(lis) }()
+	go func() { errCh <- relay.Run(rootCtx) }()
+
+	log.Info("ingress started",
+		"grpc", cfg.GRPCListen, "raw", cfg.RawTopic,
+		"validation", cfg.validationOn())
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var runErr error
+	drained := 0
+	select {
+	case err := <-errCh:
+		drained = 1
+		if err != nil && !errors.Is(err, context.Canceled) {
+			runErr = fmt.Errorf("subsystem exited: %w", err)
+		}
+	case <-sigCtx.Done():
+		log.Info("signal received, draining")
+	}
+
+	// 关停:gRPC 先停(不再接单)→ relay 停(不再扫 outbox)→ 关 producer。
+	// relay 与 IngressService 共享 producer,关 producer 前必须等 relay 退出。
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
+	defer scancel()
+
+	stopped := make(chan struct{})
+	go func() { gs.GracefulStop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-shutdownCtx.Done():
+		log.Warn("grpc graceful stop timed out, forcing")
+		gs.Stop()
+	}
+
+	cancel()
+	// 等剩下的子系统退出。上面的 select 已经消费过一个就少等一个,
+	// 不然正常信号关停会白等到超时。
+	for i := 0; i < 2-drained; i++ {
+		select {
+		case err := <-errCh:
+			if runErr == nil && err != nil && !errors.Is(err, context.Canceled) {
+				runErr = fmt.Errorf("subsystem exited: %w", err)
+			}
+		case <-shutdownCtx.Done():
+			log.Warn("shutdown budget exhausted")
+			return runErr
+		}
+	}
+
+	log.Info("ingress stopped")
+	return runErr
+}
+
+// ---- 配置 ----
+
+type config struct {
+	GRPCListen string `json:"grpc_listen"`
+	PGDSN      string `json:"pg_dsn"`
+	NATSURL    string `json:"nats_url"`
+	LogLevel   string `json:"log_level"`
+
+	KafkaBrokers []string `json:"kafka_brokers"`
+	RawTopic     string   `json:"raw_topic"`
+
+	SendTimeout      appconfig.Duration `json:"send_timeout"`
+	OutboxInterval   appconfig.Duration `json:"outbox_interval"`
+	EventSyncTimeout appconfig.Duration `json:"event_sync_timeout"`
+	ShutdownTimeout  appconfig.Duration `json:"shutdown_timeout"`
+
+	Validation struct {
+		// 指针区分「没配」和「配了 false」。忘配的部署应该落到
+		// 「严格」这一侧,而不是静默放行。
+		Enabled *bool `json:"enabled"`
+	} `json:"validation"`
+}
+
+func (c *config) setDefaults() error {
+	if c.GRPCListen == "" {
+		c.GRPCListen = ":9090"
+	}
+	if c.NATSURL == "" {
+		c.NATSURL = "nats://127.0.0.1:4222"
+	}
+	if c.RawTopic == "" {
+		c.RawTopic = "raw"
+	}
+	if c.SendTimeout <= 0 {
+		c.SendTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.OutboxInterval <= 0 {
+		c.OutboxInterval = appconfig.Duration(time.Second)
+	}
+	if c.EventSyncTimeout <= 0 {
+		c.EventSyncTimeout = appconfig.Duration(2 * time.Second)
+	}
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.PGDSN == "" {
+		return errors.New("pg_dsn 不能为空")
+	}
+	if len(c.KafkaBrokers) == 0 {
+		return errors.New("kafka_brokers 不能为空")
+	}
+	return nil
+}
+
+func (c *config) validationOn() bool {
+	return c.Validation.Enabled == nil || *c.Validation.Enabled
+}

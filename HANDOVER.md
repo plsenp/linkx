@@ -25,9 +25,10 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 
 规模：34 个 commit，约 1.5 万行 Go，171 个 Test 函数，8 张 PG 表，2 个 Kafka topic。
 
-**它已经能跑。** 形态 A 的两个进程(gateway + core,pusher 内嵌)+ 四个中间件
-拼起来跑过端到端验证，18 条断言全绿(见 `e2e/`)。但只在单网关、单消费者的
-配置下跑过，见第 10 节。
+**它已经能跑。** 两种部署形态都拼起来跑过端到端验证（同一套 18 条断言，
+见 `e2e/`）：形态 A 两个进程（gateway + core，store/pusher 内嵌），形态 B
+五个进程（gateway / ingress / sequencer / store / pusher）。但都只在单网关、
+单实例消费者的配置下跑过，见第 10 节。
 
 ---
 
@@ -42,8 +43,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | `sequencer/` | 可用 | — |
 | `store/` + `history/` | 可用 | `conv_msg` 无归档 |
 | `pusher/` + `pushclient/` | 可用 | 无成员缓存，单分区串行 |
-| `cmd/gateway` `cmd/core` `cmd/store` `cmd/pusher` | 可用 | — |
-| `cmd/ingress` `cmd/sequencer` | **不存在** | 形态 B 拆不开 |
+| `cmd/gateway` `cmd/core` `cmd/ingress` `cmd/sequencer` `cmd/store` `cmd/pusher` | 可用 | — |
 | `e2e/` | 可用 | 手工跑，没进 CI |
 
 两条概括：
@@ -51,8 +51,11 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 1. **形态 A 是两个进程**（gateway + core）。pusher 内嵌在 core 里
    (`pusher.enabled`,默认开),代价是 core 必须配 `redis.addr` —— 缺了
    启动直接失败,而不是静默不推。
-2. **形态 B 差两个入口**。`IngressService` 和 sequencer 的逻辑都在库里，
-   但没有 `cmd/ingress` 和 `cmd/sequencer`。拆出来是复制 `cmd/core` 的装配代码。
+2. **形态 B 是五个进程**（ingress / sequencer / store / pusher / gateway）,
+   两种形态都已经各自跑过同一套端到端断言。gateway 的 `core_addr` 指向
+   ingress 进程 —— Send / 历史 / 会话管理三个服务都在它上面,这是网关唯一
+   要连的下游地址。迁移时 store / pusher 沿用相同消费组,offset 与检查点
+   天然连续,切换期间的消息不会漏。
 
 ---
 
@@ -169,6 +172,8 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 |---|---|---|
 | gateway | 独立进程 | 独立进程 |
 | ingress / sequencer / conv / history / store / pusher | 一个 `core` 进程 | 各自独立 |
+| 对网关的入口面（Send / 历史 / 会话管理） | `core` 里 | `cmd/ingress` |
+| sequencer | `core` 里 | `cmd/sequencer` |
 | store 消费者 | `core` 里（`store.enabled`） | `cmd/store` |
 | pusher | `core` 里（`pusher.enabled`） | `cmd/pusher` |
 
@@ -179,15 +184,18 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 所以 `redis.addr` 缺失时 core 拒绝启动。不推送的部署显式置
 `pusher.enabled = false`，Redis 就不是必需的。
 
+**gateway 在两种形态下零配置差异**。`core_addr` 指向 core 或 ingress 进程,
+两者都监听 9090、提供同样的三个 gRPC 服务 —— 形态切换只动 core 侧。
+
 端口分配：
 
 | 进程 | 端口 | 用途 |
 |---|---|---|
 | `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService |
+| `cmd/ingress` | 9090 | 同上，形态 B 的入口面，与 core 二选一 |
 | `cmd/gateway` | 8080 | 长连接（对客户端） |
 | `cmd/gateway` | 9091 | GatewayPushService（对 pusher） |
-| `cmd/store` | 9093 | HistoryService（形态 B 用） |
-| `cmd/pusher` | 无 | 只出不进 |
+| `cmd/sequencer` `cmd/store` `cmd/pusher` | 无 | 纯消费者，只出不进 |
 
 `e2e/` 里中间件的端口全在 5xxxx 段（PG 55432 / Redis 56379 / NATS 54222 /
 Kafka 57909），避免和本机 dev 服务撞。
@@ -323,10 +331,12 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ### 起一套本地环境
 
-见 `e2e/README.md`。一句话版：`docker compose up -d` → 编译两个服务和 e2e 客户端 →
-`./reset.sh --keep` 建表和 topic → 两个终端起服务（gateway + core，pusher 内嵌）→
-`./bin/e2e`。想验形态 B 的独立 pusher，把 core 的 `pusher.enabled` 置 false 再起
-`cmd/pusher`，消费组不变。
+见 `e2e/README.md`。一句话版：`docker compose up -d` → 编译 + `./reset.sh --keep`
+建表和 topic → 起服务 → `./bin/e2e`。两种形态同一套断言:
+
+- 形态 A:两个终端(core 内嵌 store/pusher + gateway);
+- 形态 B:五个终端(ingress + sequencer + store + pusher + gateway,
+  gateway 的 core_addr 指向 ingress,配置在 e2e/ 下现成)。
 
 **重跑必须 `reset.sh`**。`conv_id` 和 `uid` 是写死的，上一次留下的群成员关系会让
 下一次断言失去意义。而且清库之后 sequencer 会从 raw offset 0 重新消费，
@@ -364,7 +374,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
   → 关 ingress 与连接。
 - **gateway**：先 `GracefulStop` 推送端口，再排空长连接。反过来会让排空期间每次
   `Push` 都把 uid 记成 `offline`，监控凭空多出一批「presence 脏了」。
-- **cmd/store**：先停 gRPC，再停消费。反过来会留下「服务在、数据不更新」的假象。
+- **cmd/store**：纯消费者。cancel 之后未提交的那批下次启动重放，主键去重兜住。
 
 ---
 
@@ -373,11 +383,14 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 ### 测过的
 
 - `go test -race ./...` 全绿，171 个 Test 函数。
-- **端到端跑通过**（`e2e/`，18 条断言）：建群、事件 seq 先于消息、双向推送、
-  历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发 10 条 seq 无空洞、
-  分页翻到头、帧预算截断。pusher 接进 core 后复跑过一次（两进程形态，全绿；
-  core 关停时输出 pusher 统计：22 收件人全部送达，0 failed / 0 offline / 0 dead）。
-  独立 pusher 的三进程形态在接入前也跑过。
+- **端到端两种形态都跑通过**（`e2e/`，同一套 18 条断言）：建群、事件 seq 先于
+  消息、双向推送、历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发
+  10 条 seq 无空洞、分页翻到头、帧预算截断。
+  - 形态 A（core 内嵌 store/pusher + gateway，两进程）全绿；core 关停时输出
+    pusher 统计：22 收件人全部送达，0 failed / 0 offline / 0 dead。
+  - 形态 B（ingress / sequencer / store / pusher / gateway，五进程）同一套
+    断言全绿 —— 跨进程的 NATS 回 seq、独立消费、Redis 在线路由都在真实
+    进程边界上验过。五个进程 SIGTERM 全部干净退出。
 - 在线状态手工验过两条：连接关闭后 key 立刻消失（`DBSIZE`=0）；`kill -9` 网关后
   约 12s TTL 兜底清掉。
 - 关键路径做过反向验证（把修复去掉，确认测试会红）：device 过滤、uid 去重、
@@ -401,12 +414,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    uid 建群、踢人。上生产前必须加 mTLS 或调用方身份校验。**这是最高优先级**。
 2. **多网关 + 崩溃场景的端到端验证**。现在这套东西第一次跑就抓出了一个真 bug，
    说明「以为对的地方」还有。
-3. **`cmd/ingress` / `cmd/sequencer`**。形态 B 的拆分，是复制 `cmd/core` 的装配。
-4. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
+3. **`conv_msg` 归档策略**。只增不减，所有会话一张表。分区键取决于实际查询模式，
    现在没有数据支撑，别猜。
-5. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
+4. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
    必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
-6. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
+5. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
 
 已知但当前接受、不打算改的：
@@ -463,4 +475,5 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 | `3cc6b07` | `pending` 从 dedupKey 单键改成 `(key, seq)`。1s 窗口下 20% 复现 |
 | `fcf2a95` | 状态变更在管理接口返回前同步推进 raw，消除「先发消息后显示入群」 |
 | `e84a654` | 历史帧预算截断方向修正。端到端才发现的真 bug |
-| 本次 | pusher 内嵌进 core，形态 A 收敛成两个进程。端到端 18 条断言复跑全绿 |
+| `498dc5f` | pusher 内嵌进 core，形态 A 收敛成两个进程。端到端 18 条断言复跑全绿 |
+| 本次 | 形态 B 落地：新增 cmd/ingress、cmd/sequencer；cmd/store 退成纯消费者（9093 的 HistoryService 没有调用方，历史由 cmd/ingress 提供）。形态 B 端到端 18 条断言全绿 |

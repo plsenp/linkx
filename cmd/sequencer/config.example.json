@@ -1,0 +1,20 @@
+{
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
+  "nats_url": "nats://127.0.0.1:4222",
+  "kafka_brokers": ["127.0.0.1:9092"],
+  "raw_topic": "raw",
+  "seq_topic": "kafka-seq",
+  "consumer_group": "linkx-sequencer",
+  "instance_id": "sequencer-1",
+  "session_timeout": "10s",
+  "shutdown_timeout": "15s",
+  "log_level": "info",
+  "sequencer": {
+    "dedup_window": "5m",
+    "snapshot_interval": "4s",
+    "shutdown_timeout": "10s",
+    "persist_timeout": "15s",
+    "max_convs": 1048576,
+    "queue_batches": 256
+  }
+}

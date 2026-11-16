@@ -1,11 +1,14 @@
 # 端到端验证
 
-形态 A 的两个进程(core / gateway)× 四个中间件(PG / Redis / NATS / Kafka)
-拼起来跑一遍。它验的是单元测试覆盖不到的那层:**协议在两端解释是否一致、
-异步链路的时序、配置装配**。
+两个部署形态 × 四个中间件(PG / Redis / NATS / Kafka),同一个断言套件
+(`bin/e2e`,18 条)。它验的是单元测试覆盖不到的那层:**协议在两端解释是否
+一致、异步链路的时序、配置装配**。
 
-pusher 内嵌在 core 里(`pusher.enabled`,默认开);想验证形态 B 的独立部署,
-把 core.json 里 `pusher.enabled` 置 false,再起 `bin/pusher`(见 `pusher.json`)。
+- **形态 A**:core(内嵌 store 消费者与 pusher)+ gateway,两个进程。
+- **形态 B**:ingress + sequencer + store + pusher + gateway,五个进程,
+  各自独立扩缩容。
+
+两种形态用的断言完全一样 —— 形态换的只是进程边界,行为不该有任何差别。
 
 这里的东西不是 CI 用例:它需要一个能跑容器和长驻进程的环境。CI 上要跑的话
 得先有 compose 或者 testcontainers,那是另一件事。
@@ -21,24 +24,35 @@ docker compose up -d
 until docker exec linkx-e2e-kafka-1 /opt/kafka/bin/kafka-topics.sh \
       --bootstrap-server localhost:29092 --list >/dev/null 2>&1; do sleep 2; done
 
-# 2. 编译
-go build -o bin/core    ../cmd/core
-go build -o bin/gateway ../cmd/gateway
-go build -o bin/e2e     .          # 想跑形态 B 再编 ../cmd/pusher
+# 2. 编译。形态 A 只要前两个 + e2e;形态 B 还要后三个。
+go build -o bin/core      ../cmd/core
+go build -o bin/gateway   ../cmd/gateway
+go build -o bin/ingress   ../cmd/ingress
+go build -o bin/sequencer ../cmd/sequencer
+go build -o bin/store     ../cmd/store
+go build -o bin/pusher    ../cmd/pusher
+go build -o bin/e2e       .
 
 # 3. 建表 + 建 topic(64 分区,LogAppendTime)
 ./reset.sh --keep
 
-# 4. 两个服务各开一个终端
+# 4a. 形态 A:两个进程,各开一个终端
 ./bin/core    -config core.json     # 内嵌 store 消费者与 pusher
 ./bin/gateway -config gateway.json
 
-# 5. 跑
+# 4b. 形态 B:五个进程。core 不起;gateway 的 core_addr 指向 ingress(:9090)
+./bin/ingress   -config ingress.json    # Send / 历史 / 会话管理,网关的下游
+./bin/sequencer -config sequencer.json  # raw → kafka-seq
+./bin/store     -config store.json      # 落库
+./bin/pusher    -config pusher.json     # 推送
+./bin/gateway   -config gateway.json
+
+# 5. 跑(两种形态都是这 18 条)
 ./bin/e2e
 ```
 
-`reset.sh` 不带 `--keep` 时会先 `killall` core / gateway / pusher —— 适合「跑第二遍」
-(pusher 通常没在跑,killall 找不到就跳过)。
+`reset.sh` 不带 `--keep` 时会先 `killall` core / gateway / ingress / sequencer /
+store / pusher —— 适合「跑第二遍」,没在跑的会跳过。
 它重建 topic 不只是为了清数据:重跑时 PG 里的 sequencer 检查点被清掉,
 它会从 raw offset 0 重新消费,**旧的 raw 记录会被当成新消息重新分配 seq**。
 
@@ -50,9 +64,13 @@ go build -o bin/e2e     .          # 想跑形态 B 再编 ../cmd/pusher
 | Redis(≥7.4) | 56379 |
 | NATS | 54222 |
 | Kafka(KRaft) | 57909 |
-| core gRPC | 9090 |
+| core gRPC(形态 A) | 9090 |
+| ingress gRPC(形态 B) | 9090 |
 | gateway 长连接 | 8080 |
 | gateway 推送 gRPC | 9091 |
+
+形态 A 的 core 与形态 B 的 ingress 都监听 9090:gateway 的 `core_addr` 不用改,
+两种形态切换对网关零配置。sequencer / store / pusher 没有监听端口,只消费。
 
 ## 验的清单
 

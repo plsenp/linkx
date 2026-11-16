@@ -1,0 +1,15 @@
+{
+  "grpc_listen": ":9090",
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
+  "nats_url": "nats://127.0.0.1:4222",
+  "kafka_brokers": ["127.0.0.1:9092"],
+  "raw_topic": "raw",
+  "send_timeout": "5s",
+  "outbox_interval": "1s",
+  "event_sync_timeout": "2s",
+  "shutdown_timeout": "15s",
+  "log_level": "info",
+  "validation": {
+    "enabled": true
+  }
+}

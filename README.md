@@ -34,7 +34,8 @@ gateway ──> Redis(online:<uid>):谁在线、在哪几个网关 → pusher �
 | 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
 gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService`
-目前只有 `cmd/core` 实现了一份;`cmd/ingress` 尚未拆出来。
+两种形态都齐了,装配代码各一份:形态 A 在 `cmd/core`,形态 B 在 `cmd/ingress`
+——同一个装配逻辑,不同的进程边界。
 
 **打包不减中间件**:形态 A 仍然需要 Kafka + PG + NATS + Redis。少的是进程数,
 不是依赖;模块之间仍然走 Kafka 与 NATS,不做内存直连——否则 A 和 B 的行为会分叉。
@@ -60,9 +61,9 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
 | `cmd/core/` | 形态 A:ingress + conv + sequencer + history + store + pusher | 可用 |
-| `cmd/ingress/` | 形态 B | **未实现** |
-| `cmd/sequencer/` | 形态 B | **未实现** |
-| `cmd/store/` | 形态 B:落库 + 历史查询 | 可用 |
+| `cmd/ingress/` | 形态 B:IngressService + ConvService + HistoryService + relay(对网关的入口面) | 可用 |
+| `cmd/sequencer/` | 形态 B:定序(raw → kafka-seq) | 可用 |
+| `cmd/store/` | 形态 B:落库消费者(纯消费,无端口) | 可用 |
 | `cmd/pusher/` | 形态 B:下行推送 | 可用 |
 | `e2e/` | 端到端验证:compose + 断言用例(手工跑,不是 CI) | 可用 |
 
@@ -90,24 +91,59 @@ psql "$PG_DSN" -f migrations/0003_conv.sql
 psql "$PG_DSN" -f migrations/0004_outbox.sql
 psql "$PG_DSN" -f migrations/0005_owner_unique.sql
 psql "$PG_DSN" -f migrations/0006_msg.sql
+```
 
-# 2. core:先起,把 gRPC 端口准备好。store 与 pusher 默认内嵌
+### 形态 A:两个进程
+
+```bash
+# core:先起,把 gRPC 端口准备好。store 与 pusher 默认内嵌
 cd cmd/core
 cp config.example.json core.json          # 改 pg_dsn / kafka / nats / instance_id / redis
 go run . -config core.json
 
-# 3. gateway
+# gateway
 cd cmd/gateway
 cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr / redis
 go run . -config gateway.json
+```
 
-# 4. pusher —— 形态 B 才需要。形态 A 里 core 默认内嵌它(pusher.enabled)
-#    拆出去的话:core.json 置 pusher.enabled=false,cmd/pusher 的消费组
-#    填同一个 "linkx-pusher" —— 沿用已提交的 offset,重启期间的消息不会漏推
+### 形态 B:五个进程
+
+把 core 换成四个独立消费者进程(`store.enabled` 与 `pusher.enabled` 置 false,
+或干脆不起 core)。**gateway 的 `core_addr` 指向 ingress 进程** —— 它是网关
+唯一要连的下游地址,Send / 历史 / 会话管理三个服务都在上面。
+
+```bash
+# ingress:校验 + 会话状态 + 历史(对网关的整个入口面)
+cd cmd/ingress
+cp config.example.json ingress.json       # 改 pg_dsn / kafka / nats
+go run . -config ingress.json
+
+# sequencer:定序。多实例时 instance_id 必须各不相同
+cd cmd/sequencer
+cp config.example.json sequencer.json
+go run . -config sequencer.json
+
+# store:落库消费者(无端口,纯消费)
+cd cmd/store
+cp config.example.json store.json
+go run . -config store.json
+
+# pusher:推送消费者
 cd cmd/pusher
 cp config.example.json pusher.json        # 改 kafka / pg / redis
 go run . -config pusher.json
+
+# gateway:core_addr 指向 ingress 的 gRPC 端口
+cd cmd/gateway
+cp config.example.json gateway.json
+go run . -config gateway.json
 ```
+
+形态 B 的扩容就是多起实例:sequencer 靠不同的 `instance_id` 保住分区归属;
+store 与 pusher 是普通消费组,rebalance 自动分摊。从形态 A 迁到 B 时,独立
+store / pusher 沿用与 core 内相同的消费组(`linkx-store` / `linkx-pusher`),
+已提交的 offset 与检查点天然连续,切换期间的消息不会漏。
 
 **`pusher.enabled` 默认开启,且 `redis.addr` 缺失时 core 拒绝启动。**
 这是有意的:推送失效的表象是「用户收不到消息」,等用户报障发现,比启动失败

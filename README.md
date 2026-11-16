@@ -63,6 +63,7 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 | `cmd/sequencer/` | 形态 B | **未实现** |
 | `cmd/store/` | 形态 B:落库 + 历史查询 | 可用 |
 | `cmd/pusher/` | 形态 B:下行推送 | 可用 |
+| `e2e/` | 端到端验证:compose + 断言用例(手工跑,不是 CI) | 可用 |
 
 ## 依赖
 
@@ -279,6 +280,10 @@ ConvService.AddMember
   所以先不做。
 - **pusher 没进 core**。形态 A 的设计是「一个 core 进程」,但 pusher 需要
   Redis 而 core 目前没连 Redis。独立进程跑通了,装配是纯配置工作。
+- **推送可能早于落库**。store 与 pusher 是并行读同一个 kafka-seq 的两个消费者,
+  所以客户端收到推送时,那条消息不一定已经出现在 `conv_msg` 里。这不是 bug,
+  是这条链路的固有性质:补缺口(FORWARD)不能「拉一次就断定没漏」,要再确认
+  一次;`e2e/` 里的 `historyUntil` 就是这个模式。
 
 
 

@@ -203,9 +203,43 @@ func TestHistoryClipsOversizedPage(t *testing.T) {
 	if !got.GetHasMore() {
 		t.Fatal("has_more = false, want true for a truncated page")
 	}
-	// 截断必须从尾部砍:客户端是按升序继续翻的,砍掉开头会让它永远
-	// 拿不到最早的那几条。
+	// BACKWARD 必须保留最新的那几条:客户端拿这一页里最小的 seq 继续往回翻,
+	// 砍掉头部的话那些 seq 比客户端手里的最小值还小,再也不会被请求到。
+	n := len(got.GetMsgs())
+	if last := got.GetMsgs()[n-1].GetSeq(); last != 20 {
+		t.Fatalf("last seq = %d, want 20 (BACKWARD keeps the latest)", last)
+	}
+}
+
+// TestHistoryClipKeepsOldestForForward FORWARD 的截断方向相反:客户端往后翻,
+// 砍掉更大的那几条,否则它们会被跳过。
+func TestHistoryClipKeepsOldestForForward(t *testing.T) {
+	body := make([]byte, 1024)
+	msgs := make([]*historyv1.Message, 0, 20)
+	for i := 0; i < 20; i++ {
+		msgs = append(msgs, &historyv1.Message{Seq: int64(i + 1), Body: body})
+	}
+	cfg := testConfig()
+	cfg.MaxPayload = 4096
+	cfg.History = &fakeHistory{resp: &historyv1.ListResponse{Msgs: msgs}}
+	_, tr := start(t, cfg, &fakeSender{})
+	p := connect(t, tr, "1.1.1.1:1")
+	auth(t, p, "tk-1", "ios")
+
+	if err := p.Send(&gwx.Frame{
+		Cmd: CmdHistory, Seq: 9, Payload: mustEncode(t, &gatewayv1.HistoryRequest{
+			Conv: "g:1", Limit: 20,
+			Direction: historyv1.Direction_DIRECTION_FORWARD,
+		}),
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	f := recv(t, p)
+	got := historyResultOf(t, f.Payload)
+	if len(got.GetMsgs()) == 0 || !got.GetHasMore() {
+		t.Fatalf("result = %d msgs has_more=%v", len(got.GetMsgs()), got.GetHasMore())
+	}
 	if first := got.GetMsgs()[0].GetSeq(); first != 1 {
-		t.Fatalf("first seq = %d, want 1 (clip from the tail)", first)
+		t.Fatalf("first seq = %d, want 1 (FORWARD keeps the oldest)", first)
 	}
 }

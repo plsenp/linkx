@@ -336,7 +336,8 @@ func (h *Handler) handleHistory(c gwx.Conn, f *gwx.Frame) error {
 		return nil
 	}
 
-	msgs, truncated := h.clipHistory(resp.GetMsgs())
+	keepLatest := req.GetDirection() != historyv1.Direction_DIRECTION_FORWARD
+	msgs, truncated := h.clipHistory(resp.GetMsgs(), keepLatest)
 	if len(msgs) == 0 && len(resp.GetMsgs()) > 0 {
 		// 单条消息就撑满了整帧。这种数据本身是异常的(ingress 侧也拦
 		// MaxPayload),但不能返回空页 —— 客户端会拿同一个锚点无限重试。
@@ -363,15 +364,34 @@ func (h *Handler) handleHistory(c gwx.Conn, f *gwx.Frame) error {
 //
 // 每条消息的固定开销(seq/sender/ts 三个 varint、kind、各字段 tag)按 48
 // 字节估,比实际偏大。截断宁早不晚。
-func (h *Handler) clipHistory(msgs []*historyv1.Message) ([]*historyv1.Message, bool) {
+//
+// **砍哪一头取决于翻页方向。** 客户端拿到一页后会用「这一页里最小的 seq」
+// 继续往回翻(BACKWARD),所以必须保留最新的那几条、砍掉更早的:反过来砍的话,
+// 被砍掉的那几条 seq 比客户端手里的最小值还小,再也不会被请求到。FORWARD
+// 则相反,客户端往后翻,要保留最小的、砍掉更大的。
+func (h *Handler) clipHistory(msgs []*historyv1.Message, keepLatest bool) ([]*historyv1.Message, bool) {
 	budget := h.maxFrame - historyFrameReserve
+	cost := func(m *historyv1.Message) int {
+		return len(m.GetBody()) + len(m.GetKind()) + 48
+	}
+
+	if keepLatest {
+		used := 0
+		for i := len(msgs) - 1; i >= 0; i-- {
+			used += cost(msgs[i])
+			if used > budget {
+				return msgs[i+1:], true
+			}
+		}
+		return msgs, false
+	}
+
 	used := 0
 	for i, m := range msgs {
-		cost := len(m.GetBody()) + len(m.GetKind()) + 48
-		if used+cost > budget {
+		used += cost(m)
+		if used > budget {
 			return msgs[:i], true
 		}
-		used += cost
 	}
 	return msgs, false
 }

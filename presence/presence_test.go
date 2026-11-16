@@ -17,27 +17,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/redis/rueidis"
 
 	"github.com/plsenp/linkx/presence"
 )
 
-func testClient(t *testing.T) *redis.Client {
+func testClient(t *testing.T) rueidis.Client {
 	t.Helper()
 	addr := os.Getenv("REDIS_TEST_ADDR")
 	if addr == "" {
 		t.Skip("REDIS_TEST_ADDR 未设置,跳过 presence 集成测试")
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	t.Cleanup(func() { _ = rdb.Close() })
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("ping redis: %v", err)
+	rdb, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{addr}})
+	if err != nil {
+		t.Fatalf("connect redis %s: %v", addr, err)
 	}
+	t.Cleanup(rdb.Close)
 	return rdb
 }
 
 // testRegistry 每个用例一个独立前缀:同一测试重复跑(count=2)不会互相干扰。
-func testRegistry(t *testing.T, rdb *redis.Client, gateway string, opts ...func(*presence.Config)) *presence.Registry {
+func testRegistry(t *testing.T, rdb rueidis.CommandClient, gateway string, opts ...func(*presence.Config)) *presence.Registry {
 	t.Helper()
 	cfg := presence.Config{
 		Client:  rdb,
@@ -57,6 +57,11 @@ func testRegistry(t *testing.T, rdb *redis.Client, gateway string, opts ...func(
 		t.Fatalf("presence.New: %v", err)
 	}
 	return reg
+}
+
+// hTTL 读单个 field 的剩余 TTL:>=0 有 TTL,-1 有 field 无 TTL,-2 不存在。
+func hTTL(ctx context.Context, rdb rueidis.CommandClient, key, field string) ([]int64, error) {
+	return rdb.Do(ctx, rdb.B().Httl().Key(key).Fields().Numfields(1).Field(field).Build()).AsIntSlice()
 }
 
 func TestCheckAcceptsSupportedRedis(t *testing.T) {
@@ -257,7 +262,7 @@ func TestRefreshRepairsMissingField(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	// 模拟 Redis 侧数据丢失。
-	if err := rdb.Del(ctx, prefix+"7001").Err(); err != nil {
+	if err := rdb.Do(ctx, rdb.B().Del().Key(prefix+"7001").Build()).Error(); err != nil {
 		t.Fatalf("del: %v", err)
 	}
 
@@ -272,7 +277,7 @@ func TestRefreshRepairsMissingField(t *testing.T) {
 	}
 
 	// 补写的 field 必须带 TTL,否则就是一个永不过期的幽灵在线。
-	ttls, err := rdb.HTTL(ctx, prefix+"7001", "sid-a").Result()
+	ttls, err := hTTL(ctx, rdb, prefix+"7001", "sid-a")
 	if err != nil {
 		t.Fatalf("httl: %v", err)
 	}
@@ -292,7 +297,8 @@ func TestRefreshRepairsMissingTTL(t *testing.T) {
 	ctx := context.Background()
 
 	// 绕过 Register 直接写一个没有 TTL 的 field。
-	if err := rdb.HSet(ctx, prefix+"8001", "sid-a", "10.0.0.1:8080").Err(); err != nil {
+	if err := rdb.Do(ctx, rdb.B().Hset().Key(prefix+"8001").
+		FieldValue().FieldValue("sid-a", "10.0.0.1:8080").Build()).Error(); err != nil {
 		t.Fatalf("hset: %v", err)
 	}
 	// 让 Registry 认为这条连接是自己注册的。
@@ -300,17 +306,17 @@ func TestRefreshRepairsMissingTTL(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	// Register 会把 TTL 设上;再清掉,模拟 pipeline 只执行了一半。
-	if _, err := rdb.HPersist(ctx, prefix+"8001", "sid-a").Result(); err != nil {
-		// HPERSIST 不存在则用 PERSIST(整个 key)。7.4 有 HPERSIST。
+	if err := rdb.Do(ctx, rdb.B().Hpersist().Key(prefix+"8001").
+		Fields().Numfields(1).Field("sid-a").Build()).Error(); err != nil {
 		t.Fatalf("hpersist: %v", err)
 	}
-	if ttls, _ := rdb.HTTL(ctx, prefix+"8001", "sid-a").Result(); len(ttls) != 1 || ttls[0] != -1 {
+	if ttls, _ := hTTL(ctx, rdb, prefix+"8001", "sid-a"); len(ttls) != 1 || ttls[0] != -1 {
 		t.Fatalf("precondition: field should have no TTL, got %v", ttls)
 	}
 
 	reg.RefreshOnce(ctx)
 
-	ttls, err := rdb.HTTL(ctx, prefix+"8001", "sid-a").Result()
+	ttls, err := hTTL(ctx, rdb, prefix+"8001", "sid-a")
 	if err != nil {
 		t.Fatalf("httl: %v", err)
 	}
@@ -353,6 +359,8 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		{"no client", presence.Config{Gateway: "a:1"}},
 		{"no gateway", presence.Config{Client: rdb}},
 		{"refresh >= ttl", presence.Config{Client: rdb, Gateway: "a:1", TTL: time.Second, Refresh: time.Second}},
+		// HEXPIRE 只认整数秒,亚秒 TTL 会被截断成 0 —— 那等于注册完立刻过期。
+		{"ttl below 1s", presence.Config{Client: rdb, Gateway: "a:1", TTL: 500 * time.Millisecond}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -65,9 +65,10 @@ proto 由 `cmd/core` 与 `cmd/ingress` 各实现一份。
 - PostgreSQL:`migrations/` 里的八张表(sequencer 三张 + 会话三张 + outbox + 消息)+ 64 行 seed。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
-- Redis(≥ 7.4):在线状态。需要 hash field 级 TTL(`HEXPIRE`),7.4 才有。
-  gateway 启动时用探针验证,不支持直接拒绝启动——降级成「推送永远找不到人」
-  比不启动更难查。不配 `redis.addr` 则不启用,网关仍然收发。
+- Redis(≥ 7.4):在线状态,客户端用 [rueidis](https://github.com/redis/rueidis)。
+  需要 hash field 级 TTL(`HEXPIRE`),7.4 才有。gateway 启动时用探针验证,
+  不支持直接拒绝启动——降级成「推送永远找不到人」比不启动更难查。
+  不配 `redis.addr` 则不启用,网关仍然收发。
 
 ## 跑起来
 
@@ -338,6 +339,7 @@ gwx 的 `Registry.Sessions(uid, device)` 在本地做。少存一个字段就少
 | 认证时 Redis 抖动 | 放行,打 Warn,条目留在本地账本等续期补写 | 在线状态是推送路由,不是访问控制。为它拒绝认证比丢推送严重得多 |
 | 注销时 Redis 抖动 | 打 Warn,等 TTL | 本地账本必须立刻删,否则续期会把一条已关的连接续成「活着」 |
 | Redis < 7.4 | **启动失败** | 能力缺失,重试不会变好。静默降级会留下一个「看起来在跑、推送永远找不到人」的网关 |
+| 启动时连不上 | **启动失败** | rueidis 在 `NewClient` 时就要拨号问拓扑,没有懒连接。运行时断开会自动重连,只有「启动那一刻恰好不可用」会走到这里 |
 
 启动时连不上 Redis 只打 Warn 并继续:每次操作都会重试,Redis 恢复后自动接管。
 如果这里退出,Redis 的一次重启会让所有网关节点起不来。

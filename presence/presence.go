@@ -12,6 +12,18 @@
 // TTL 是崩溃兜底,不是刷新机制:连接正常关闭时由 OnClose 显式删除,TTL 只在
 // 网关进程被 kill、来不及注销时生效。所以 TTL 可以设得比较长(默认 90s),
 // 续期开销也就低(30s 一次)。
+//
+// # 为什么依赖的是 rueidis.CommandClient 而不是完整客户端
+//
+// 只要 B / Do / DoMulti 三个方法。presence 不需要订阅、不需要 Dedicated
+// 连接、不需要客户端缓存;窄接口让测试可以塞 rueidis 的 mock,也避免把
+// 「哪家的 Redis 客户端」这件事扩散到调用方。
+//
+// # 为什么用 rueidis
+//
+// 一套 API 同时支持单机、Sentinel 和 Cluster(go-redis 要区分 *Client 和
+// *ClusterClient 两种类型,配置换拓扑时得改代码)。另外 DoMulti 把「一起发、
+// 一起收」写进了类型系统里 —— 不是靠调用方记得去 Exec 一个 pipeline 对象。
 package presence
 
 import (
@@ -23,7 +35,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/redis/rueidis"
 )
 
 // ErrFieldTTLUnsupported 表示 Redis 不支持 hash field 级过期(需要 >= 7.4)。
@@ -35,7 +47,10 @@ var ErrFieldTTLUnsupported = errors.New("presence: hash field TTL is not support
 
 // Config 是 Registry 的依赖。
 type Config struct {
-	Client *redis.Client
+	// Client 用 rueidis 的窄接口 CommandClient(只有 B / Do / DoMulti),
+	// 而不是完整 Client:presence 不需要订阅、Dedicated、客户端缓存。
+	// 窄接口也让测试可以塞 mock。
+	Client rueidis.CommandClient
 	// Gateway 是本网关对外可达的地址。推送方拿到它之后据此转发 ——
 	// 也就是说这个值必须是别的进程能连上的地址,不能是 127.0.0.1。
 	Gateway string
@@ -59,9 +74,10 @@ type Config struct {
 // 是为了两件事 —— 周期续期,以及 Redis 抖动时注册失败后的自动补写。
 // 账本里的条目消失只有一条路径:对应的连接关闭并调用了 Unregister。
 type Registry struct {
-	rdb       *redis.Client
+	rdb       rueidis.CommandClient
 	gw        string
 	ttl       time.Duration
+	ttlSec    int64 // TTL 的秒数,HEXPIRE 只认整数秒
 	refresh   time.Duration
 	opTimeout time.Duration
 	prefix    string
@@ -92,6 +108,11 @@ func New(cfg Config) (*Registry, error) {
 	if cfg.Refresh >= cfg.TTL {
 		return nil, fmt.Errorf("presence: refresh (%v) must be shorter than ttl (%v)", cfg.Refresh, cfg.TTL)
 	}
+	// HEXPIRE 的精度是秒。小于 1s 的 TTL 会被截断成 0,那会让 field 立刻过期 ——
+	// 与其静默截断,不如在构造时拒绝。
+	if cfg.TTL < time.Second {
+		return nil, fmt.Errorf("presence: ttl (%v) must be at least 1s (HEXPIRE is second-granular)", cfg.TTL)
+	}
 	if cfg.OpTimeout <= 0 {
 		cfg.OpTimeout = 300 * time.Millisecond
 	}
@@ -106,6 +127,7 @@ func New(cfg Config) (*Registry, error) {
 		rdb:       cfg.Client,
 		gw:        cfg.Gateway,
 		ttl:       cfg.TTL,
+		ttlSec:    int64(cfg.TTL / time.Second),
 		refresh:   cfg.Refresh,
 		opTimeout: cfg.OpTimeout,
 		prefix:    cfg.KeyPrefix,
@@ -126,19 +148,21 @@ func (r *Registry) Check(ctx context.Context) error {
 	defer cancel()
 
 	key := "linkx:presence:probe:" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	if err := r.rdb.HSet(ctx, key, "f", "1").Err(); err != nil {
+	if err := r.rdb.Do(ctx, r.rdb.B().Hset().Key(key).FieldValue().FieldValue("f", "1").Build()).Error(); err != nil {
 		return fmt.Errorf("presence: redis probe failed: %w", err)
 	}
 	defer func() {
 		dctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		_ = r.rdb.Del(dctx, key).Err()
+		_ = r.rdb.Do(dctx, r.rdb.B().Del().Key(key).Build()).Error()
 	}()
 
-	ttls, err := r.rdb.HExpire(ctx, key, 10*time.Second, "f").Result()
+	ttls, err := r.rdb.Do(ctx,
+		r.rdb.B().Hexpire().Key(key).Seconds(10).Fields().Numfields(1).Field("f").Build(),
+	).AsIntSlice()
 	if err != nil {
-		// 命令不存在时 go-redis 返回的错误里带 "unknown command"。
-		// 这里不解析字符串:能把 HSET 做成功却没有 HEXPIRE,只可能是版本问题。
+		// 命令不存在时服务端返回 unknown command,能被 HSET 成功的连接
+		// 却答不出 HEXPIRE,只可能是版本问题。
 		return fmt.Errorf("%w: %v", ErrFieldTTLUnsupported, err)
 	}
 	if len(ttls) != 1 || ttls[0] < 0 {
@@ -162,16 +186,19 @@ func (r *Registry) Register(ctx context.Context, uid int64, sid string) error {
 	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
 
-	// HSET 与 HEXPIRE 放进同一个 pipeline:一次往返,且服务端按序执行,
-	// 所以不会出现「field 写进去了但没设 TTL」之外的中间态 —— 而那个中间态
-	// 只在 pipeline 被拦腰截断时出现,此时续期循环会补上 TTL(-1 会被当作
-	// 待修复处理,见 refreshOne)。
+	// DoMulti 把两条命令一起发出、一起收结果,中间不等第一个的返回 ——
+	// 也就是一次往返。顺序由服务端保证(单线程执行),HSET 一定先于 HEXPIRE。
+	//
+	// 不用两个连续的 Do:rueidis 的自动 pipeline 只在「同时有多个在途命令」
+	// 时生效,串行 Do 仍然是两次往返。
 	key := r.key(uid)
-	pipe := r.rdb.Pipeline()
-	pipe.HSet(ctx, key, sid, r.gw)
-	pipe.HExpire(ctx, key, r.ttl, sid)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("presence: register uid %d sid %s: %w", uid, sid, err)
+	for _, res := range r.rdb.DoMulti(ctx,
+		r.rdb.B().Hset().Key(key).FieldValue().FieldValue(sid, r.gw).Build(),
+		r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).Fields().Numfields(1).Field(sid).Build(),
+	) {
+		if err := res.Error(); err != nil {
+			return fmt.Errorf("presence: register uid %d sid %s: %w", uid, sid, err)
+		}
 	}
 	return nil
 }
@@ -185,7 +212,7 @@ func (r *Registry) Unregister(ctx context.Context, uid int64, sid string) error 
 
 	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
-	if err := r.rdb.HDel(ctx, r.key(uid), sid).Err(); err != nil {
+	if err := r.rdb.Do(ctx, r.rdb.B().Hdel().Key(r.key(uid)).Field(sid).Build()).Error(); err != nil {
 		return fmt.Errorf("presence: unregister uid %d sid %s: %w", uid, sid, err)
 	}
 	return nil
@@ -200,7 +227,8 @@ func (r *Registry) Lookup(ctx context.Context, uid int64) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
 
-	vals, err := r.rdb.HVals(ctx, r.key(uid)).Result()
+	// key 不存在时 HVALS 返回空数组,不是错误 —— 这正是「用户不在线」的表示。
+	vals, err := r.rdb.Do(ctx, r.rdb.B().Hvals().Key(r.key(uid)).Build()).AsStrSlice()
 	if err != nil {
 		return nil, fmt.Errorf("presence: lookup uid %d: %w", uid, err)
 	}
@@ -306,7 +334,9 @@ func (r *Registry) refreshOne(ctx context.Context, uid int64, sids []string) err
 	defer cancel()
 
 	key := r.key(uid)
-	ttls, err := r.rdb.HExpire(ctx, key, r.ttl, sids...).Result()
+	ttls, err := r.rdb.Do(ctx,
+		r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).Fields().Numfields(int64(len(sids))).Field(sids...).Build(),
+	).AsIntSlice()
 	if err != nil {
 		return err
 	}
@@ -321,13 +351,17 @@ func (r *Registry) refreshOne(ctx context.Context, uid int64, sids []string) err
 		return nil
 	}
 
-	pipe := r.rdb.Pipeline()
+	cmds := make([]rueidis.Completed, 0, len(missing)+1)
 	for _, sid := range missing {
-		pipe.HSet(ctx, key, sid, r.gw)
+		cmds = append(cmds, r.rdb.B().Hset().Key(key).FieldValue().FieldValue(sid, r.gw).Build())
 	}
-	pipe.HExpire(ctx, key, r.ttl, missing...)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("presence: rewrite %d missing fields for uid %d: %w", len(missing), uid, err)
+	cmds = append(cmds, r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).
+		Fields().Numfields(int64(len(missing))).Field(missing...).Build())
+
+	for _, res := range r.rdb.DoMulti(ctx, cmds...) {
+		if err := res.Error(); err != nil {
+			return fmt.Errorf("presence: rewrite %d missing fields for uid %d: %w", len(missing), uid, err)
+		}
 	}
 	r.log.Info("presence rewrote missing fields", "uid", uid, "fields", len(missing))
 	return nil

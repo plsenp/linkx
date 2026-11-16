@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/redis/rueidis"
 
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/ingressclient"
@@ -126,11 +126,17 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 		return nil, errors.New("gateway_addr 不能为空:推送方要靠它把消息转发到本实例")
 	}
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr:     cfg.Redis.Addr,
-		Password: cfg.Redis.Password,
-		DB:       cfg.Redis.DB,
+	// rueidis 在 NewClient 时就会拨号(它要先问出拓扑才能决定用单机还是集群
+	// 客户端),所以连不上会直接返回错误 —— 这里的失败处理见下面。
+	rdb, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress: []string{cfg.Redis.Addr},
+		Username:    cfg.Redis.Username,
+		Password:    cfg.Redis.Password,
+		SelectDB:    cfg.Redis.DB,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("presence: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
+	}
 	reg, err := presence.New(presence.Config{
 		Client:    rdb,
 		Gateway:   cfg.GatewayAddr,
@@ -140,13 +146,13 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 		Logger:    log,
 	})
 	if err != nil {
-		_ = rdb.Close()
+		rdb.Close()
 		return nil, err
 	}
 
 	if err := reg.Check(ctx); err != nil {
 		if errors.Is(err, presence.ErrFieldTTLUnsupported) {
-			_ = rdb.Close()
+			rdb.Close()
 			return nil, err
 		}
 		log.Warn("presence: redis 启动时不可用,后续操作会自动重试", "err", err)
@@ -156,7 +162,7 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 	// 的 Unregister 还能用 —— 那是最需要删干净的时刻。
 	go func() {
 		_ = reg.Run(ctx)
-		_ = rdb.Close()
+		rdb.Close()
 	}()
 	return reg, nil
 }
@@ -174,7 +180,9 @@ type config struct {
 
 	// Redis 为空时不启用在线状态:网关仍然收发,只是推送方找不到它的连接。
 	Redis struct {
-		Addr      string `json:"addr"`
+		Addr string `json:"addr"`
+		// Username 给 Redis 6 的 ACL 用;只有密码的部署留空即可。
+		Username  string `json:"username"`
 		Password  string `json:"password"`
 		DB        int    `json:"db"`
 		KeyPrefix string `json:"key_prefix"`

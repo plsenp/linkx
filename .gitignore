@@ -2,3 +2,4 @@
 CHANGELOG.md
 *.test
 .workbuddy/
+e2e/bin/

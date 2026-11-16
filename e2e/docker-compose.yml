@@ -1,0 +1,55 @@
+# linkx 端到端验证用的最小依赖。
+#
+# 端口用 5xxxx 段,避免和本机已有的 dev 服务撞上。
+# Kafka 用 KRaft 单节点:验证链路不需要真实多副本,而引入 Zookeeper
+# 会让启动时间从 10s 变成 40s。
+services:
+  pg:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: linkx
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d linkx"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    # 必须 >= 7.4:gateway 用 HEXPIRE 做 hash field 级 TTL。
+    image: redis:7.4-alpine
+    ports:
+      - "56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  nats:
+    image: nats:alpine
+    ports:
+      - "54222:4222"
+
+  kafka:
+    image: apache/kafka:3.7.0
+    environment:
+      KAFKA_PROCESS_ROLES: broker,controller
+      # 两个 listener:容器内的工具(kafka-topics.sh)走 INTERNAL,宿主机上的
+      # 服务走 EXTERNAL。只配一个的话,容器内执行工具会拿到宿主机地址的
+      # metadata,然后连不上 —— 表现是 kafka-topics.sh 一直卡住。
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,EXTERNAL://:29094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://localhost:29092,EXTERNAL://127.0.0.1:57909
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:29093
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - "57909:29094"

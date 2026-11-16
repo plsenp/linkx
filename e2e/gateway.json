@@ -1,0 +1,27 @@
+{
+  "listen": ":8080",
+  "grpc_listen": ":9091",
+  "gateway_addr": "127.0.0.1:9091",
+  "core_addr": "127.0.0.1:9090",
+  "tokens": {
+    "tk-alice": 1001,
+    "tk-bob": 1002,
+    "tk-carol": 1003
+  },
+  "redis": {
+    "addr": "127.0.0.1:56379",
+    "username": "",
+    "password": "",
+    "db": 0,
+    "key_prefix": "online:"
+  },
+  "presence_ttl": "10s",
+  "presence_refresh": "3s",
+  "send_timeout": "5s",
+  "history_timeout": "5s",
+  "auth_timeout": "10s",
+  "max_unauth": 10000,
+  "max_unauth_per_ip": 200,
+  "log_level": "debug",
+  "shutdown_timeout": "15s"
+}

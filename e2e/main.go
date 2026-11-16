@@ -1,0 +1,362 @@
+// Command e2e 是对整条链路的手工验收:两个客户端连上网关,建群、发消息、
+// 收推送、拉历史、退群后被拒。
+//
+// 它不替代单元测试 —— 它验的是「四个进程 + 四个中间件拼起来还能不能用」,
+// 那件事单测一件也覆盖不了。
+//
+// 用法见同目录的 README.md。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+)
+
+const (
+	gatewayAddr = "127.0.0.1:8080"
+	coreAddr    = "127.0.0.1:9090"
+
+	tkAlice = "tk-alice" // uid 1001
+	tkBob   = "tk-bob"   // uid 1002
+	tkCarol = "tk-carol" // uid 1003
+
+	uidAlice = 1001
+	uidBob   = 1002
+	uidCarol = 1003
+
+	convID = "g:e2e"
+)
+
+var failed int
+
+func main() {
+	hold := flag.Duration("hold", 0, "只认证并保持连接这么久,用于观察在线状态")
+	flag.Parse()
+	if *hold > 0 {
+		holdConn(*hold)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// ---- 1. 建群(直接打 ConvService,客户端没有这个能力) ----
+	conn, err := grpc.NewClient(coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		fatal("dial core", err)
+	}
+	conv := convv1.NewConvServiceClient(conn)
+
+	_, err = conv.CreateConv(ctx, &convv1.CreateConvRequest{ConvId: convID, OwnerUid: uidAlice})
+	if err != nil {
+		fatal("create conv", err)
+	}
+	ok("建群 %s,群主 %d", convID, uidAlice)
+
+	// ---- 2. 两个客户端连上网关 ----
+	alice, err := dial(gatewayAddr)
+	if err != nil {
+		fatal("connect alice", err)
+	}
+	defer alice.Close()
+	bob, err := dial(gatewayAddr)
+	if err != nil {
+		fatal("connect bob", err)
+	}
+	defer bob.Close()
+
+	alice.auth(tkAlice, "ios")
+	bob.auth(tkBob, "android")
+	ok("alice(%d) / bob(%d) 认证通过", alice.uid, bob.uid)
+
+	// ---- 3. 加人 ----
+	if _, err := conv.AddMember(ctx, &convv1.AddMemberRequest{
+		ConvId: convID, ActorUid: uidAlice, Uid: uidBob,
+	}); err != nil {
+		fatal("add member", err)
+	}
+	ok("bob 入群")
+
+	// ---- 4. 时间线:入群事件 + 用户消息 ----
+	//
+	// 事件是管理接口返回前同步推进 raw 的(见 conv.Relay),所以它一定比
+	// 后面发的消息先拿到 seq。这条顺序是「先发消息后显示入群」那个 bug 的
+	// 回归点,必须验。
+	ev := bob.expectPush(convID, time.Second)
+	if ev.GetKind() != "conv_event" {
+		fail("第一条推送 kind=%q, want conv_event(入群事件)", ev.GetKind())
+	} else {
+		var ce convv1.ConvEvent
+		if err := proto.Unmarshal(ev.GetBody(), &ce); err != nil {
+			fail("解 ConvEvent: %v", err)
+		} else if ce.GetType() != convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED ||
+			ce.GetTargetUid() != uidBob {
+			fail("入群事件 = %v/%d, want MEMBER_JOINED/%d", ce.GetType(), ce.GetTargetUid(), uidBob)
+		} else {
+			ok("bob 收到入群事件 seq=%d", ev.GetSeq())
+		}
+	}
+	// alice 是 actor,同样会收到这条事件。
+	alice.expectPush(convID, time.Second)
+
+	// ---- 5. 发一条消息 ----
+	seq := alice.sendMsg(convID, "c1", []byte("hello from alice"))
+	ok("alice 发送,ack seq=%d", seq)
+
+	// 两个人都该收到:发送者的其他端也要同步,这里 alice 只有一个端,
+	// 收自己发的消息是预期行为(客户端按 seq 去重)。
+	ap := alice.expectPush(convID, 3*time.Second)
+	bp := bob.expectPush(convID, 3*time.Second)
+
+	checkPush := func(name string, got *gatewayv1.Push) {
+		if got.GetSeq() != seq {
+			fail("%s 收到 seq=%d, want %d", name, got.GetSeq(), seq)
+			return
+		}
+		if string(got.GetBody()) != "hello from alice" {
+			fail("%s body=%q", name, got.GetBody())
+			return
+		}
+		if got.GetSender() != "1001" {
+			fail("%s sender=%q, want \"1001\"", name, got.GetSender())
+			return
+		}
+		if got.GetKind() != "" {
+			fail("%s kind=%q, want empty", name, got.GetKind())
+			return
+		}
+		ok("%s 收到推送 seq=%d body=%q", name, got.GetSeq(), got.GetBody())
+	}
+	checkPush("alice", ap)
+	checkPush("bob", bp)
+	if ap.GetTs() == 0 || bp.GetTs() == 0 {
+		fail("推送缺 ts: alice=%d bob=%d", ap.GetTs(), bp.GetTs())
+	}
+
+	// ---- 6. 历史:bob 应看到 [入群事件, 消息] ----
+	page := bob.historyUntil(convID, 2, 3*time.Second)
+	if len(page.GetMsgs()) != 2 {
+		fail("bob 历史 %d 条, want 2(入群事件 + 消息)", len(page.GetMsgs()))
+	} else {
+		m0, m1 := page.GetMsgs()[0], page.GetMsgs()[1]
+		if m0.GetKind() != "conv_event" {
+			fail("历史第 1 条 kind=%q, want conv_event", m0.GetKind())
+		}
+		if m1.GetSeq() != seq || string(m1.GetBody()) != "hello from alice" {
+			fail("历史第 2 条 = seq %d body %q", m1.GetSeq(), m1.GetBody())
+		}
+		if m0.GetSeq() >= m1.GetSeq() {
+			fail("历史顺序错:事件 seq=%d 消息 seq=%d", m0.GetSeq(), m1.GetSeq())
+		}
+		if m0.GetSeq() != 1 || m1.GetSeq() != 2 {
+			fail("seq 应从 1 连续:事件=%d 消息=%d", m0.GetSeq(), m1.GetSeq())
+		}
+		ok("bob 拉历史 2 条,seq 连续(事件=%d 消息=%d)", m0.GetSeq(), m1.GetSeq())
+	}
+
+	// ---- 7. 非成员拉历史 → FORBIDDEN ----
+	carol, err := dial(gatewayAddr)
+	if err != nil {
+		fatal("connect carol", err)
+	}
+	defer carol.Close()
+	carol.auth(tkCarol, "web")
+	code := carol.historyErr(&gatewayv1.HistoryRequest{Conv: convID})
+	if code != gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN {
+		fail("carol 拉历史错误码 = %v, want FORBIDDEN", code)
+	} else {
+		ok("非成员 carol 拉历史被拒(FORBIDDEN)")
+	}
+
+	// ---- 8. 退群后:发消息被拒,历史也读不到 ----
+	if _, err := conv.RemoveMember(ctx, &convv1.RemoveMemberRequest{
+		ConvId: convID, ActorUid: uidBob, Uid: uidBob,
+	}); err != nil {
+		fatal("remove member", err)
+	}
+	ok("bob 退群")
+	bob.expectPush(convID, 2*time.Second) // MEMBER_LEFT 事件
+
+	code = bob.historyErr(&gatewayv1.HistoryRequest{Conv: convID})
+	if code != gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN {
+		fail("退群后拉历史错误码 = %v, want FORBIDDEN", code)
+	} else {
+		ok("退群后拉历史被拒")
+	}
+
+	// ---- 9. 单聊不落库,但历史可读 ----
+	pairSeq := alice.sendMsg("p:1001:1002", "p1", []byte("dm"))
+	ok("alice 发单聊,ack seq=%d", pairSeq)
+	pairPage := alice.historyUntil("p:1001:1002", 1, 3*time.Second)
+	if len(pairPage.GetMsgs()) != 1 || string(pairPage.GetMsgs()[0].GetBody()) != "dm" {
+		fail("单聊历史 = %+v", pairPage.GetMsgs())
+	} else {
+		ok("单聊历史可读(1 条)")
+	}
+
+	// ---- 10. 幂等:同一 cmid 重发拿回原 seq ----
+	dupSeq := alice.sendMsg(convID, "c1", []byte("hello from alice"))
+	if dupSeq != seq {
+		fail("重发同 cmid 拿到 seq=%d, want %d", dupSeq, seq)
+	} else {
+		ok("重发同 cmid 命中幂等,拿回 seq=%d", dupSeq)
+	}
+	// 命中去重不会再推一次,但也可能有一条在途 —— 不强制断言。
+
+	// ---- 11. 断线补缺口(FORWARD) ----
+	// alice 还在群里,用她的连接验方向语义。
+	gap := alice.history(&gatewayv1.HistoryRequest{
+		Conv:      convID,
+		Direction: historyv1.Direction_DIRECTION_FORWARD,
+		Seq:       0,
+		Limit:     50,
+	})
+	if len(gap.GetMsgs()) < 2 {
+		fail("FORWARD 从 0 开始只有 %d 条", len(gap.GetMsgs()))
+	} else if first := gap.GetMsgs()[0].GetSeq(); first != 1 {
+		fail("FORWARD 首条 seq=%d, want 1", first)
+	} else {
+		ok("FORWARD 从 0 拉到 %d 条,首条 seq=%d", len(gap.GetMsgs()), first)
+	}
+
+	// bob 已退群,FORWARD 也不该给。
+	if code := bob.historyErr(&gatewayv1.HistoryRequest{
+		Conv: convID, Direction: historyv1.Direction_DIRECTION_FORWARD,
+	}); code != gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN {
+		fail("退群后 FORWARD 没被拒:%v", code)
+	}
+
+	// ---- 12. 同一会话连续发，seq 必须连续无空洞 ----
+	const burst = 10
+	first := int64(0)
+	for i := 0; i < burst; i++ {
+		sq := alice.sendMsg(convID, fmt.Sprintf("burst-%d", i), []byte("b"))
+		if i == 0 {
+			first = sq
+		} else if sq != first+int64(i) {
+			fail("第 %d 条 seq=%d, want %d(会话内必须连续)", i, sq, first+int64(i))
+		}
+	}
+	ok("连续发 %d 条,seq = %d..%d 无空洞", burst, first, first+burst-1)
+	// ack 只代表定序完成,落库是另一个消费者的事。分页断言前先等它追平。
+	if got := len(alice.historyUntil(convID, int(first)+burst-1, 5*time.Second).GetMsgs()); got < int(first)+burst-1 {
+		fail("落库追平失败:只有 %d 条", got)
+	}
+
+	// ---- 13. 分页:BACKWARD 一页一页往前翻,能翻到 seq=1 ----
+	cursor := int64(0)
+	var collected []int64
+	for page := 0; page < 20; page++ {
+		r := alice.history(&gatewayv1.HistoryRequest{
+			Conv: convID, Seq: cursor, Limit: 3,
+			Direction: historyv1.Direction_DIRECTION_BACKWARD,
+		})
+		msgs := r.GetMsgs()
+		if len(msgs) == 0 {
+			break
+		}
+		for _, m := range msgs {
+			collected = append(collected, m.GetSeq())
+		}
+		cursor = msgs[0].GetSeq()
+		if !r.GetHasMore() {
+			break
+		}
+	}
+	if len(collected) == 0 {
+		fail("分页没拿到任何消息")
+	} else {
+		// collected 是按「页」倒着积累的,每页内部升序。
+		last := collected[len(collected)-1]
+		if last != 1 {
+			fail("翻到最后一页,最小 seq=%d, want 1", last)
+		} else {
+			ok("分页 limit=3 翻完 %d 条,最小 seq=1", len(collected))
+		}
+	}
+
+	// ---- 14. 帧预算截断:4 条 20KB 的消息装不进一帧 ----
+	big := make([]byte, 20<<10)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	for i := 0; i < 4; i++ {
+		alice.sendMsg(convID, fmt.Sprintf("big-%d", i), big)
+	}
+	// 同理,四条约 80KB 要等它们全部落库再断言截断 —— 否则截断的假象
+	// 可能只是「还没写完」。
+	alice.historyUntil(convID, int(first)+burst-1+4, 5*time.Second)
+	maxSeq := first + int64(burst) - 1 + 4
+	r := alice.history(&gatewayv1.HistoryRequest{Conv: convID, Limit: 10})
+	n := len(r.GetMsgs())
+	total := 0
+	for _, m := range r.GetMsgs() {
+		total += len(m.GetBody())
+	}
+	switch {
+	case n >= 10:
+		fail("20KB × 4 拉了 %d 条,应该被帧预算截断", n)
+	case !r.GetHasMore():
+		fail("截断时必须置 has_more,否则客户端会以为拉完了")
+	case total > 64<<10:
+		fail("一帧塞了 %d 字节,超过 64KB 上限", total)
+	case r.GetMsgs()[n-1].GetSeq() != maxSeq:
+		// BACKWARD 砍掉的是更早的那些:客户端拿这一页最小的 seq 往回翻,
+		// 砍掉最新的会让它永远拿不到。
+		fail("截断后最大 seq=%d,want %d(BACKWARD 必须保留最新的)",
+			r.GetMsgs()[n-1].GetSeq(), maxSeq)
+	default:
+		ok("帧预算截断:limit=10 实际 %d 条 / %d KB,保留到 seq=%d",
+			n, total>>10, r.GetMsgs()[n-1].GetSeq())
+	}
+
+	fmt.Println()
+	if failed > 0 {
+		fmt.Printf("✗ %d 项失败\n", failed)
+		os.Exit(1)
+	}
+	fmt.Println("✓ 全部通过")
+}
+
+// holdConn 认证后保持连接,什么都不做。
+//
+// 用来在外部观察在线状态:连接活着时 Redis 里应该有 online:<uid>,
+// 网关被 kill -9 之后应该靠 TTL 自己消失。
+func holdConn(d time.Duration) {
+	c, err := dial(gatewayAddr)
+	if err != nil {
+		fatal("connect", err)
+	}
+	defer c.Close()
+	c.auth(tkAlice, "ios")
+	ok("uid %d 认证通过,保持 %v", c.uid, d)
+	time.Sleep(d)
+	fmt.Println("  连接关闭")
+}
+
+// ---- 断言 ----
+
+func ok(format string, args ...any) {
+	fmt.Printf("  ✓ "+format+"\n", args...)
+}
+
+func fail(format string, args ...any) {
+	failed++
+	fmt.Printf("  ✗ "+format+"\n", args...)
+}
+
+func fatal(what string, err error) {
+	fmt.Printf("  ✗ %s: %v\n", what, err)
+	os.Exit(1)
+}

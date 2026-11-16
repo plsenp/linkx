@@ -1,0 +1,101 @@
+# 端到端验证
+
+四个进程(core / gateway / pusher)× 四个中间件(PG / Redis / NATS / Kafka)
+拼起来跑一遍。它验的是单元测试覆盖不到的那层:**协议在两端解释是否一致、
+异步链路的时序、配置装配**。
+
+这里的东西不是 CI 用例:它需要一个能跑容器和长驻进程的环境。CI 上要跑的话
+得先有 compose 或者 testcontainers,那是另一件事。
+
+## 起环境
+
+```bash
+cd e2e
+
+# 1. 中间件。端口都在 5xxxx 段,避免和本机 dev 服务撞上。
+docker compose up -d
+# Kafka 要十几秒才 accept 连接,等它:
+until docker exec linkx-e2e-kafka-1 /opt/kafka/bin/kafka-topics.sh \
+      --bootstrap-server localhost:29092 --list >/dev/null 2>&1; do sleep 2; done
+
+# 2. 编译
+go build -o bin/core    ../cmd/core
+go build -o bin/gateway ../cmd/gateway
+go build -o bin/pusher  ../cmd/pusher
+go build -o bin/e2e     .
+
+# 3. 建表 + 建 topic(64 分区,LogAppendTime)
+./reset.sh --keep
+
+# 4. 三个服务各开一个终端
+./bin/core    -config core.json
+./bin/gateway -config gateway.json
+./bin/pusher  -config pusher.json
+
+# 5. 跑
+./bin/e2e
+```
+
+`reset.sh` 不带 `--keep` 时会先 `killall` 这三个二进制 —— 适合「跑第二遍」。
+它重建 topic 不只是为了清数据:重跑时 PG 里的 sequencer 检查点被清掉,
+它会从 raw offset 0 重新消费,**旧的 raw 记录会被当成新消息重新分配 seq**。
+
+## 端口
+
+| 组件 | 端口 |
+|---|---|
+| PostgreSQL | 55432 |
+| Redis(≥7.4) | 56379 |
+| NATS | 54222 |
+| Kafka(KRaft) | 57909 |
+| core gRPC | 9090 |
+| gateway 长连接 | 8080 |
+| gateway 推送 gRPC | 9091 |
+
+## 验的清单
+
+| # | 场景 | 关注点 |
+|---|---|---|
+| 1 | 建群、加人 | ConvService 与投递链路的状态是同一份 |
+| 2 | 入群事件的 seq 小于随后发的消息 | 「先发消息后显示入群」的回归点 |
+| 3 | 推送给发送者和接收者 | 多端同步;发送者自己也会收到 |
+| 4 | 拉历史 = 事件 + 消息 | 两条路径写的是同一张表 |
+| 5 | 非成员拉历史 → FORBIDDEN | 权限在服务端判,网关只透传 uid |
+| 6 | 退群后拉历史 → FORBIDDEN | 退群 = 放弃这个会话 |
+| 7 | 单聊不落 conv 表但历史可读 | conv_id 解析与成员校验是两条路 |
+| 8 | 同 cmid 重发拿回原 seq | sequencer 去重 |
+| 9 | FORWARD 从 0 拉 | 断线补缺口 |
+| 10 | 连续发 10 条 seq 无空洞 | 会话内定序 |
+| 11 | limit=3 翻页翻到 seq=1 | 分页边界与 has_more |
+| 12 | 4 条 20KB 触发帧预算截断 | 截断方向必须保留最新的 |
+
+第 12 条是端到端才发现的:网关的 `clipHistory` 原来一律从尾部砍,而 BACKWARD
+翻页是往回翻的 —— 被砍掉的那些 seq 比客户端手里的最小值还小,再也不会被
+请求到。现在按方向砍,单元测试里也补了 FORWARD 的反向用例。
+
+## 手工验过的两件事
+
+`e2e -hold 40s` 认证后保持连接,期间从外部观察 Redis:
+
+```bash
+docker exec linkx-e2e-redis-1 redis-cli --scan --pattern 'online:*'
+# online:1001
+docker exec linkx-e2e-redis-1 redis-cli HVALS online:1001
+# 127.0.0.1:9091        ← gateway_addr
+docker exec linkx-e2e-redis-1 redis-cli HTTL online:1001 FIELDS 1 <sid>
+# 8                     ← presence_ttl=10s、refresh=3s
+```
+
+- **连接关闭后 key 立刻消失**(走 HDEL,不等 TTL):全客户端退出后 `DBSIZE` = 0。
+- **`kill -9` 网关后 TTL 兜底**:在线记录在约 12s 后消失(TTL 10s)。
+
+## 一个必须知道的时序
+
+`SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是
+第三个(pusher)。三者并行读同一个 kafka-seq,所以:
+
+> 客户端收到推送时,那条消息不一定已经出现在历史里。
+
+这不是 bug,是这条链路的固有性质。`e2e` 里拉历史前会轮询等落库追平
+(`historyUntil`),真实客户端也必须能容忍这一点 —— 补缺口时拉一次就断定
+「没漏」是错的。

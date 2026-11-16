@@ -1,0 +1,317 @@
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/plsenp/gwx"
+	"github.com/plsenp/gwx/transport/codec"
+	"google.golang.org/protobuf/proto"
+
+	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+)
+
+const (
+	cmdAuth          = uint16(gatewayv1.Cmd_CMD_AUTH)
+	cmdAuthOK        = uint16(gatewayv1.Cmd_CMD_AUTH_OK)
+	cmdSend          = uint16(gatewayv1.Cmd_CMD_SEND)
+	cmdSendAck       = uint16(gatewayv1.Cmd_CMD_SEND_ACK)
+	cmdPush          = uint16(gatewayv1.Cmd_CMD_PUSH)
+	cmdError         = uint16(gatewayv1.Cmd_CMD_ERROR)
+	cmdHistory       = uint16(gatewayv1.Cmd_CMD_HISTORY)
+	cmdHistoryResult = uint16(gatewayv1.Cmd_CMD_HISTORY_RESULT)
+)
+
+// client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。
+//
+// 它刻意不复用服务端的任何东西(除了 codec),这样「协议在两边解释一致」
+// 才是被验证的,而不是被同一份代码保证的。
+type client struct {
+	conn net.Conn
+	cd   gwx.Codec
+	uid  int64
+
+	mu      sync.Mutex
+	seq     uint32
+	pending []*gwx.Frame // 收到但还没人等的帧(Push 是异步的,会插在中间)
+
+	in   chan *gwx.Frame
+	dead chan struct{}
+}
+
+func dial(addr string) (*client, error) {
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	cd, err := codec.NewLengthField(codec.LengthFieldConfig{
+		MaxPayload: 1 << 20,
+		CmdSize:    1,
+		SeqSize:    4,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	c := &client{
+		conn: conn,
+		cd:   cd,
+		in:   make(chan *gwx.Frame, 128),
+		dead: make(chan struct{}),
+	}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *client) Close() {
+	_ = c.conn.Close()
+	<-c.dead
+}
+
+func (c *client) readLoop() {
+	defer close(c.dead)
+	for {
+		var hdr [4]byte
+		if _, err := io.ReadFull(c.conn, hdr[:]); err != nil {
+			return
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		buf := make([]byte, 4+n)
+		copy(buf, hdr[:])
+		if _, err := io.ReadFull(c.conn, buf[4:]); err != nil {
+			return
+		}
+		f, _, err := c.cd.Decode(buf)
+		if err != nil {
+			return
+		}
+		select {
+		case c.in <- f:
+		case <-time.After(2 * time.Second):
+			// 测试客户端不处理背压:等不到消费者就丢掉,免得 readLoop 卡死
+			// 让连接假死。
+			fmt.Printf("  ! 客户端接收缓冲满,丢弃 cmd=%d\n", f.Cmd)
+		}
+	}
+}
+
+func (c *client) send(cmd uint16, payload []byte) uint32 {
+	c.mu.Lock()
+	c.seq++
+	seq := c.seq
+	c.mu.Unlock()
+
+	b, err := c.cd.Encode(&gwx.Frame{Cmd: cmd, Seq: seq, Payload: payload})
+	if err != nil {
+		fatal("encode", err)
+	}
+	if _, err := c.conn.Write(b); err != nil {
+		fatal("write", err)
+	}
+	return seq
+}
+
+// takePending 在缓存里找第一个满足 pred 的帧并移除。
+//
+// 不能「取队头 -> 不匹配就放回队尾」:那样缓存里只有一条不相关的帧时,
+// 每次都会取到同一帧,真正的目标永远排在它后面 —— 表现是明明服务端已经
+// 回了,客户端却一直等到超时。
+func (c *client) takePending(pred func(*gwx.Frame) bool) *gwx.Frame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, f := range c.pending {
+		if pred(f) {
+			c.pending = append(c.pending[:i], c.pending[i+1:]...)
+			return f
+		}
+	}
+	return nil
+}
+
+func (c *client) stash(f *gwx.Frame) {
+	c.mu.Lock()
+	c.pending = append(c.pending, f)
+	c.mu.Unlock()
+}
+
+func matchReq(cmd uint16, seq uint32) func(*gwx.Frame) bool {
+	return func(f *gwx.Frame) bool {
+		// 错误帧也是这个请求的应答,交给调用方判断。
+		return f.Seq == seq && (f.Cmd == cmd || f.Cmd == cmdError)
+	}
+}
+
+// expect 等一个 (cmd, seq) 匹配的帧。不匹配的存起来 —— Push 随时可能插进来。
+func (c *client) expect(cmd uint16, seq uint32, timeout time.Duration) *gwx.Frame {
+	match := matchReq(cmd, seq)
+	if f := c.takePending(match); f != nil {
+		return f
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			fail("等 cmd=%d seq=%d 超时", cmd, seq)
+			return nil
+		}
+		select {
+		case f := <-c.in:
+			if match(f) {
+				return f
+			}
+			c.stash(f)
+		case <-time.After(remain):
+			fail("等 cmd=%d seq=%d 超时", cmd, seq)
+			return nil
+		case <-c.dead:
+			fail("连接已关闭,cmd=%d seq=%d", cmd, seq)
+			return nil
+		}
+	}
+}
+
+func (c *client) auth(token, device string) {
+	seq := c.send(cmdAuth, mustMarshal(&gatewayv1.AuthRequest{
+		Token: token, Device: device, Proto: 1,
+	}))
+	f := c.expect(cmdAuthOK, seq, 3*time.Second)
+	if f == nil {
+		fatal("auth", fmt.Errorf("no AuthOK"))
+	}
+	var ok gatewayv1.AuthOK
+	if err := proto.Unmarshal(f.Payload, &ok); err != nil {
+		fatal("decode AuthOK", err)
+	}
+	if ok.Uid == 0 {
+		fatal("auth", fmt.Errorf("AuthOK 没带 uid"))
+	}
+	c.uid = ok.Uid
+}
+
+func (c *client) sendMsg(conv, cmid string, body []byte) int64 {
+	seq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
+		Conv: conv, Cmid: cmid, Body: body,
+	}))
+	f := c.expect(cmdSendAck, seq, 10*time.Second)
+	if f == nil {
+		fatal("send", fmt.Errorf("no ack"))
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fatal("send", fmt.Errorf("error frame: %v %s", e.GetCode(), e.GetMsg()))
+	}
+	var ack gatewayv1.SendAck
+	if err := proto.Unmarshal(f.Payload, &ack); err != nil {
+		fatal("decode SendAck", err)
+	}
+	return ack.Seq
+}
+
+// expectPush 等一条指定会话的推送。Push 的帧头 Seq 是 0(服务端主动发起),
+// 所以只能按 Cmd + conv 匹配。
+func (c *client) expectPush(conv string, timeout time.Duration) *gatewayv1.Push {
+	isPush := func(f *gwx.Frame) bool {
+		if f.Cmd != cmdPush {
+			return false
+		}
+		var p gatewayv1.Push
+		return proto.Unmarshal(f.Payload, &p) == nil && p.GetConv() == conv
+	}
+	unmarshal := func(f *gwx.Frame) *gatewayv1.Push {
+		var p gatewayv1.Push
+		if err := proto.Unmarshal(f.Payload, &p); err != nil {
+			fail("解 Push: %v", err)
+			return &gatewayv1.Push{}
+		}
+		return &p
+	}
+
+	if f := c.takePending(isPush); f != nil {
+		return unmarshal(f)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			fail("%d 等 %s 的推送超时", c.uid, conv)
+			return &gatewayv1.Push{}
+		}
+		select {
+		case f := <-c.in:
+			if isPush(f) {
+				return unmarshal(f)
+			}
+			c.stash(f)
+		case <-time.After(remain):
+			fail("%d 等 %s 的推送超时", c.uid, conv)
+			return &gatewayv1.Push{}
+		case <-c.dead:
+			fail("%d 连接已关闭,等推送失败", c.uid)
+			return &gatewayv1.Push{}
+		}
+	}
+}
+
+func (c *client) history(req *gatewayv1.HistoryRequest) *gatewayv1.HistoryResult {
+	seq := c.send(cmdHistory, mustMarshal(req))
+	f := c.expect(cmdHistoryResult, seq, 10*time.Second)
+	if f == nil {
+		return &gatewayv1.HistoryResult{}
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fail("拉历史返回错误 %v: %s", e.GetCode(), e.GetMsg())
+		return &gatewayv1.HistoryResult{}
+	}
+	var r gatewayv1.HistoryResult
+	if err := proto.Unmarshal(f.Payload, &r); err != nil {
+		fail("解 HistoryResult: %v", err)
+	}
+	return &r
+}
+
+// historyUntil 反复拉到条数够为止。
+//
+// 落库和推送是两个独立的消费者(store / pusher),它们并行地读同一个
+// kafka-seq —— 客户端收到推送时,那条消息不一定已经写进 conv_msg。
+// 这个等待不是测试的妥协,而是这条异步链路的真实性质:客户端拉历史时
+// 也必须能容忍「刚收到的消息还没出现在历史里」。
+func (c *client) historyUntil(conv string, want int, timeout time.Duration) *gatewayv1.HistoryResult {
+	deadline := time.Now().Add(timeout)
+	var last *gatewayv1.HistoryResult
+	for {
+		last = c.history(&gatewayv1.HistoryRequest{Conv: conv, Limit: 50})
+		if len(last.GetMsgs()) >= want || time.Now().After(deadline) {
+			return last
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (c *client) historyErr(req *gatewayv1.HistoryRequest) gatewayv1.ErrorCode {
+	seq := c.send(cmdHistory, mustMarshal(req))
+	f := c.expect(cmdError, seq, 10*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("拉历史期望错误帧,拿到 cmd=%v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}
+
+func mustMarshal(m proto.Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
+		fatal("marshal", err)
+	}
+	return b
+}

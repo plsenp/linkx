@@ -43,6 +43,7 @@ var failed int
 func main() {
 	hold := flag.Duration("hold", 0, "只认证并保持连接这么久,用于观察在线状态")
 	multi := flag.Bool("multi", false, "多网关 + 崩溃场景套件(形态 B 拓扑,必须先 reset.sh)")
+	rebal := flag.Bool("rebalance", false, "消费组扩缩容套件(形态 B 拓扑,必须先 reset.sh)")
 	flag.Parse()
 	if *hold > 0 {
 		holdConn(*hold)
@@ -50,6 +51,12 @@ func main() {
 	}
 	if *multi {
 		if !runMulti() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *rebal {
+		if !runRebalance() {
 			os.Exit(1)
 		}
 		return

@@ -1,9 +1,10 @@
 # conv_msg 的分区与归档
 
-> 状态：**设计 v2，未实施**。2026-11-17 决策：热 90 天、冷 5 年、归档器默认关、
-> 冷数据进对象存储、冷读是独立流程（普通历史只读热表）。
+> 状态：**设计 v3，未实施**。2026-11-17 两轮决策后定稿：
+> 热 90 天（滑动 + 月对齐封存）、冷 5 年（从 `ts` 起算）、归档器默认关、
+> 冷数据进 **SeaweedFS**（MinIO SDK）、冷读是 **异步导出式**。
 > 涉及：`migrations/0007`、`store/`、新增 `archive/` 与 `cmd/archiver`、
-> `history/`（新增冷读 RPC）、`gateway/`（新增帧命令）。
+> `history/`（新增导出 RPC）、`gateway/`（新增帧命令）、新增 HTTP 下载端点。
 
 ## 0. 结论
 
@@ -11,16 +12,18 @@
 |---|---|
 | 热表 `conv_msg` | `PARTITION BY HASH (conv_id)`，64 分区 |
 | 热窗口 | **滑动** 90 天 + 月对齐封存（实际热区 90–121 天，见第 3 节） |
-| 冷存储 | **对象存储**（S3 兼容），每会话每月一个压缩对象 |
-| 冷索引 | PG 两张小表：`conv_msg_cold_index`（活对象）+ `conv_msg_cold_floor`（已清理的水位） |
+| 冷存储 | **对象存储**，S3 兼容；目标部署是 **SeaweedFS** |
+| 对象存储 SDK | **`minio-go/v7`**。不用 AWS SDK（依赖树太重，本项目只要 Put/Get/Stat/Delete/Presign） |
+| 凭证 | **配置文件**（`object_store.access_key` / `secret_key`），不走环境变量 |
+| 冷索引 | PG 两张小表：`conv_msg_cold_index`（活对象）+ `conv_msg_cold_floor`（已清理水位） |
 | 归档器 | 独立进程 / core 内嵌，`archive.enabled` **默认 false** |
-| 保留 | 冷数据 5 年，到期删对象 + 删索引 + 写 floor |
+| 保留 | 冷数据 5 年，**从 `ts`（数据产生时间）起算**；到期删对象 + 删索引 + 写 floor |
 | 普通历史 | **只查热表**，单表单语句；响应带 `older` 状态 |
-| 冷读 | 独立 RPC `LoadCold` + 独立帧命令，不进普通翻页 |
+| 冷读 | **异步导出**：建任务 → worker 裁剪归档对象 → 落导出对象 → 客户端 HTTP 下载。**不阻塞普通翻页** |
 
 ## 1. 约束：代码里已经定死的事实
 
-**F1 所有读都是「会话 + seq 范围」。** 三个查询（`LoadMsgRange` / `LoadMsgAfter` / `LoadMsg`）加 `MaxMsgSeq`，条件永远是 `conv_id = ? AND seq ? ?`。分区裁剪必须发生在 `conv_id` 上。
+**F1 所有读都是「会话 + seq 范围」。** 三个查询（`LoadRange` / `LoadAfter` / `Load`）加 `MaxSeq`，条件永远是 `conv_id = ? AND seq ? ?`。分区裁剪必须发生在 `conv_id` 上。
 
 **F2 写的幂等靠 `ON CONFLICT (conv_id, seq)`。** unnest 批量插 500 行一条语句，重复消费必须仍然去重。**去重是表契约，分区方案不能削弱它。**
 
@@ -51,29 +54,50 @@ HASH 的正收益：裁剪到 1 个分区；PK 原样合法，同一会话全在
 1. **滑动边界**：每次归档运行算 `cutoff = now - 90d`，只动 `ts < cutoff` 的行。边界每天前移，从不跳跃。
 2. **月对齐封存**：归档粒度是「自然月」，只有**整个月都早于 cutoff** 才封存。今天是 11 月 17 日、cutoff 是 8 月 19 日，则 7 月及以前封存，8 月 1 日起全部留在热表——热区实际是 90–121 天。
 
-所以在第 91 天拉最近 7 天，**必然全部在热表**：边界永远不早于 90 天前，而月对齐只会让边界更靠后。跨介质只发生在「往回翻超过 ~90 天」——那正是「走另一条流程」的场景，是显式的客户端动作，不是普通翻页的意外。
+所以在第 91 天拉最近 7 天，**必然全部在热表**：边界永远不早于 90 天前，而月对齐只会让边界更靠后。跨介质只发生在「往回翻超过 ~90 天」——那正是异步导出的场景，是显式的客户端动作，不是普通翻页的意外。
 
 **归档进度落后不产生空洞。** 某行 `ts < cutoff` 但归档器还没搬到它，它就还在热表——热表是权威，冷索引是补充。任何时刻「这行在哪」由索引表是否存在对应对象决定，而索引行与热表删除在同一个 PG 事务里提交（第 6 节），不存在两边都没有的瞬间。
 
-## 4. 冷存储：对象存储
+## 4. 冷存储：SeaweedFS
 
 **布局：**
 
 ```
-<bucket>/<prefix>/<conv 前缀两位>/<conv_id>/<YYYY-MM>.<from_seq>-<to_seq>.jsonl.zst
+<bucket>/<prefix>/<conv 前缀两位>/<conv_id>/<YYYY-MM>.<from_seq>-<to_seq>.jsonl.zst   归档对象
+<bucket>/<prefix>/export/<conv 前缀两位>/<conv_id>/<task_id>.jsonl.gz                导出对象
 例：linkx-cold/v1/7f/g:10086/2026-07.1024-8891.jsonl.zst
 ```
 
-- **每会话每月一个对象**（迟到行会产生同月的第二个小对象，见第 6 节）。
-- conv 前缀两位（哈希前两位）打散目录，避免单目录百万子目录。
-- **为什么按会话而不是按时间混合**：冷读永远是「一个会话的一个 seq 段」，按会话组织意味着一次读取只打开需要的那一个对象；混合对象的每次冷读都要扫别人的数据。
-- **格式 JSONL + zstd**：每行一个消息 JSON（`seq/sender/kind/body/ts`，body 是 base64）。zstd 由 franz-go 的传递依赖 `klauspost/compress` 提供，不新增模块；JSONL 可读、可直接用命令行排查。代价是比列存大 ~2 倍、解析 CPU 更高——冷读频率低，可以接受。将来要做分析型查询再换 parquet。
-- **对象存储客户端**：定义窄接口 `BlobStore { Put, Get, Stat, Delete }`，第一实现用 `minio-go/v7`（S3 兼容，MinIO/OSS/COS 都可用）。这是项目第一个存储类外部依赖，记录在此。若目标云商的 S3 兼容不完整，只换实现、不动调用方。
+- **每会话每月一个归档对象**（迟到行会产生同月的第二个小对象，见第 6 节）。
+- conv 前缀两位（哈希前两位）打散目录。SeaweedFS 的 filer 虽然能扛平铺，但对象一多，列目录和运维排查都会退化；两位前缀是零成本的保险。
+- **为什么按会话而不是按时间混合**：冷读永远是「一个会话的一个 seq 段」，按会话组织意味着一次导出只打开需要的对象；混合对象的每次读取都要扫别人的数据。
+- **归档格式 JSONL + zstd**：每行一个消息 JSON（`seq/sender/kind/body/ts`，body 是 base64）。zstd 由 franz-go 的传递依赖 `klauspost/compress` 提供，不新增模块；JSONL 可读、可直接用命令行排查。代价是比列存大 ~2 倍、解析 CPU 更高——冷读频率低，可以接受。将来要做分析型查询再换 parquet。
+- **导出格式 JSONL + gzip**（注意与归档不同）：导出对象是给客户端解码的，gzip 在移动端、浏览器、标准库里都是白送的，zstd 不是。导出对象只活 24 小时，压缩率差异无所谓。**内部存储优化压缩率，对外交付优化可解码性。**
 
-## 5. PG 侧只加两张小表
+**SDK 选择：`github.com/minio/minio-go/v7`。**
+
+- SeaweedFS 暴露的是 S3 API，minio-go 对它验证过；MinIO 自己的客户端只做一件事，依赖树干净（`minio-go` + `klauspost/compress` + 标准库）。
+- AWS SDK v2 会拖进 `smithy-go`、`aws-sdk-go-v2/internal/*` 一大串，且它的凭据链默认会去读 IMDS/环境变量——我们要的是「配置文件写明就完事」，那套链式解析是负担。
+- 仍然套一层 `BlobStore` 窄接口，minio-go 是唯一实现。换云商只换实现。
+
+```go
+// archive/blob.go
+type BlobStore interface {
+    Put(ctx context.Context, key string, r io.Reader, size int64) error
+    Get(ctx context.Context, key string) (io.ReadCloser, error)
+    Stat(ctx context.Context, key string) (size int64, err error)
+    Delete(ctx context.Context, key string) error
+}
+```
+
+`Put` 显式带 `size`：归档对象在内存里拼完才知道多大，流式的 `-1` 会触发 multipart，对这个场景没必要。
+
+**凭证**：配置文件。`object_store.{endpoint, bucket, access_key, secret_key, region, secure, prefix}`。归档器与 API 服务读同一份（导出任务要在同一个 bucket 里写）。配置里出现 `secret_key` 是既定选择——SeaweedFS 通常是内网自建，密钥由部署方写入只读配置文件；要做密钥轮换再引入外部密钥管理，现在不做。
+
+## 5. PG 侧加三张小表
 
 ```sql
--- 活着的冷对象目录。一行 = 一个对象。
+-- 活着的冷对象目录。一行 = 一个归档对象。
 CREATE TABLE conv_msg_cold_index (
     conv_id     text   NOT NULL,
     from_seq    bigint NOT NULL,     -- 对象内最小 seq
@@ -94,10 +118,44 @@ CREATE TABLE conv_msg_cold_floor (
     purged_before_ts  bigint NOT NULL,
     updated_at        bigint NOT NULL
 );
+
+-- 导出任务。一行 = 一次客户端冷读请求。
+CREATE TABLE conv_msg_cold_export (
+    task_id          text   PRIMARY KEY,
+    conv_id          text   NOT NULL,
+    uid              bigint NOT NULL,
+    direction        smallint NOT NULL,   -- 1=BACKWARD 2=FORWARD
+    anchor_seq       bigint NOT NULL,     -- 裁剪后的实际锚点
+    max_msgs         int    NOT NULL,
+    status           smallint NOT NULL,   -- 0=PENDING 1=RUNNING 2=READY 3=FAILED
+    object_key       text,
+    rows             bigint NOT NULL DEFAULT 0,
+    bytes            bigint NOT NULL DEFAULT 0,
+    first_seq        bigint,
+    last_seq         bigint,
+    has_more_cold    boolean NOT NULL DEFAULT false,
+    token            text,                -- 下载令牌(随机 32B hex)
+    token_expires_at bigint,
+    object_expires_at bigint,
+    attempts         int    NOT NULL DEFAULT 0,
+    error            text,
+    created_at       bigint NOT NULL,
+    updated_at       bigint NOT NULL
+);
+
+-- worker 的队列扫描：只扫未终结的任务。
+CREATE INDEX conv_msg_cold_export_queue
+    ON conv_msg_cold_export (status, updated_at)
+    WHERE status IN (0, 1);
+
+-- 去重窗口：同一 (conv, uid, 参数) 10 分钟内不重复建任务。
+CREATE INDEX conv_msg_cold_export_dedup
+    ON conv_msg_cold_export (conv_id, uid, created_at DESC);
 ```
 
 - 索引表尺寸：每 conv 每月 ~1 行。100 万活跃会话 × 60 个月 = 6000 万行 × ~120B ≈ 7GB，可以接受；更大量级时改成「每 conv 一行 + 月份→段 的 JSONB」，先不做。
 - floor 每 conv 至多一行，有界。保留它只为一个目的：把「没有更早的了」和「有但已过 5 年删了」区分开（第 8 节）。
+- 导出任务表是**临时数据**，不是账本：READY 的行 7 天后删（连带对象），FAILED 的 1 天后删。表只装「进行中 + 最近一小段」，不会长大——这是它和上面两张表的根本区别。
 
 ## 6. 归档协议：对象先写，PG 后提交
 
@@ -123,7 +181,7 @@ CREATE TABLE conv_msg_cold_floor (
 
 **迟到的旧行**（store 消费者长时间落后，`ts` 属于已封存月的行晚到）：下一次运行会再次扫到该封存月，这行构成同 (conv, 月) 的第二个对象（key 里的 seq 段不同），索引多一行。冷读按 seq 段归并，无影响。数量应极少，超过阈值告警。
 
-## 7. 读路径：普通历史只碰热表，冷读是独立流程
+## 7. 读路径：普通历史只碰热表，冷读是异步导出
 
 ### 7.1 普通 `List`（查询不变 + 一个状态字段）
 
@@ -140,58 +198,144 @@ ListResponse { repeated Message msgs; bool has_more; OlderState older; bool gap_
 - 否则 floor 覆盖更早的 seq → `EXPIRED`
 - 否则 `NONE`
 
-**FORWARD 的一个例外要显式处理。** 客户端断线重连带着的 `after` 可能落在冷区（离线超过 90 天）。此时热表的 `seq > after` 从热区最小 seq 开始返回——中间隔着冷数据，直接返回就是造空洞。规则：`after < 热表该会话最小 seq` 且索引覆盖中间段时，`List(FORWARD)` 返回空页 + `older=ARCHIVED` + `gap_in_cold=true`，客户端先走冷读把缺口补到热区边界，再调普通 `List`。
+**FORWARD 的一个例外要显式处理。** 客户端断线重连带着的 `after` 可能落在冷区（离线超过 90 天）。此时热表的 `seq > after` 从热区最小 seq 开始返回——中间隔着冷数据，直接返回就是造空洞。规则：`after < 热表该会话最小 seq` 且索引覆盖中间段时，`List(FORWARD)` 返回空页 + `older=ARCHIVED` + `gap_in_cold=true`，客户端先建导出任务把缺口补到热区边界，再调普通 `List`。
 
-### 7.2 冷读 `LoadCold`（新 RPC + 新帧）
+**`ARCHIVED` 是「有，但要另走一趟」，不是「立刻给你」。** 这个区分现在由异步导出放大成了一次状态机，客户端必须接受「历史可能是异步到达的」——这是选择异步导出式换来的代价，也换来了普通翻页的延迟不被对象存储污染。
+
+### 7.2 冷读：异步导出（三个 RPC + 一个 HTTP 端点）
 
 ```proto
-rpc LoadCold(LoadColdRequest) returns (LoadColdResponse);
-LoadColdRequest  { string conv; int64 uid; int64 anchor_seq; Direction direction; int32 limit; }
-LoadColdResponse { repeated Message msgs; bool has_more_cold; }
+enum ExportStatus {
+  EXPORT_STATUS_UNSPECIFIED = 0;
+  EXPORT_STATUS_PENDING = 1;   // 已受理，排队
+  EXPORT_STATUS_RUNNING = 2;   // worker 正在从归档对象拼接
+  EXPORT_STATUS_READY = 3;     // 导出对象已落，可下载
+  EXPORT_STATUS_FAILED = 4;    // 重试耗尽，error 有原因
+}
+
+message ExportTask {
+  string task_id = 1;
+  ExportStatus status = 2;
+  int64 rows = 3;              // 导出的消息条数
+  int64 bytes = 4;             // 导出对象大小
+  int64 first_seq = 5;         // 本次覆盖的 seq 区间(闭区间)
+  int64 last_seq = 6;
+  bool has_more_cold = 7;      // 该区间之外还有更冷的，需要再建一个任务
+  string download_path = 8;    // 相对路径，如 /v1/cold/export/<task_id>
+  string download_token = 9;   // 下载令牌，仅 READY 时非空
+  int64 token_expires_at = 10;
+  int64 object_expires_at = 11;
+  string error = 12;
+}
+
+message CreateExportRequest {
+  int64 uid = 1;               // 由上层认证后填入
+  string conv = 2;
+  Direction direction = 3;
+  int64 anchor_seq = 4;        // 语义同 List.seq；0 = 从冷区边界开始
+  int32 limit = 5;             // 最多多少条，0 取默认 500，上限 5000
+}
+message CreateExportResponse { ExportTask task = 1; }
+
+message GetExportRequest { int64 uid = 1; string task_id = 2; }
+message GetExportResponse { ExportTask task = 1; }
+
+rpc CreateExport(CreateExportRequest) returns (CreateExportResponse);
+rpc GetExport(GetExportRequest) returns (GetExportResponse);
+rpc RefreshExport(GetExportRequest) returns (GetExportResponse);  // 重签 token
 ```
 
-网关侧新增 `CMD_HISTORY_COLD`(12) / `CMD_HISTORY_COLD_RESULT`(13)，`uid` 仍由网关从连接取。服务器侧流程：
+**为什么是三个 RPC 而不是一个 `LoadCold` 同步返回**（这是本轮的核心改动）：
 
-1. 权限校验与普通 `List` 完全一致（`CanAccess`）。退群等于放弃会话，冷历史同样不给。
-2. 查 `conv_msg_cold_index`：按方向取 seq 段与 anchor 相交的对象，**单次最多 3 个**。
-3. `Get` 对象（并行）→ 解压 → 按 seq 过滤 → 排序 → 截 `limit`。
-4. 冷页同样受 64KB 帧预算限制，截断方向跟翻页方向走（复用网关现有规则——那条规则是 e2e 抓出来的真 bug，冷路径不能再犯一次）。
-5. 单独超时（15s）、单独限流。冷读不进普通翻页的延迟分布。
+- 同步版要在 gRPC 响应里塞消息，就必然受 4MB 默认消息上限和 15s 超时约束，一次最多三四个对象、几百条；客户端想拉半年历史就只能翻几十次页，每次都在等对象 IO。
+- 异步版把「计算」和「交付」拆开：worker 慢慢拼，客户端拿一个文件，本地随便翻。代价是协议多三态，收益是冷路径彻底不参与热路径的延迟与容量模型。
+- 导出结果落对象存储，**顺带得到可重试性**：网络断了重下文件，不必重跑查询。
 
-**为什么不做「普通历史自动跨介质」**（v1 曾想用一条 `UNION` 查热表和 PG 冷表）：
+**网关侧帧命令**：`CMD_HISTORY_EXPORT_CREATE`(12) / `CMD_HISTORY_EXPORT_CREATE_RESULT`(13) / `CMD_HISTORY_EXPORT_GET`(14) / `CMD_HISTORY_EXPORT_GET_RESULT`(15)。`uid` 仍由网关从连接取，客户端不能自报。**大文件不走网关**——帧上限 64KB，走网关等于自己造一个分段协议。
 
-- 对象存储没有事务快照。热表的语句级快照保证在跨介质时不成立，要自己证明两段拼接不重不漏——v1 的设计推演过，FORWARD 方向存在真实的空洞窗口（归档提交落在两次查询之间）。
-- 冷读延迟是热读的两个数量级，混进同一接口会把 p99 拖垮，且失败模式不同（对象 404 / 超时要重试/降级）。
-- 分开后普通路径保持单表单语句，正确性是白送的；冷路径的幂等与状态由索引表与协议共同保证。
+**下载走独立 HTTP 端点**（`cold_http.addr`，默认 `:9095`）：
+
+```
+GET /v1/cold/export/{task_id}
+Authorization: Bearer <download_token>
+→ 200 application/gzip（流式）
+→ 404 对象已过期 / 任务不存在
+→ 403 token 无效或权限已失效
+```
+
+**为什么是服务端代理下载，不是 presigned URL**：
+
+1. 对象存储通常是内网 SeaweedFS，移动端根本够不着；把 endpoint 下发给客户端等于把部署拓扑塞进协议。
+2. 走代理，**权限在下载那一刻重新校验**（`CanAccess`）。presigned URL 签出去之后无法撤回——用户被踢出群了，URL 还剩 50 分钟有效。
+3. 代价是服务端出带宽。冷读是低频操作，这个代价可接受；真扛不住再上 CDN 或 presigned，接口形状不变。
+
+**Token 的语义**：`CreateExport`/`RefreshExport` 返回的随机串，存在任务行里，绑定 `(task_id, uid)`，TTL 1 小时。它不是身份凭证——下载端点校验 token 后仍要查 `conv_msg_cold_export.uid` 并用它做 `CanAccess`。token 只回答「这张票是不是这个任务的」，不回答「你是谁」。
+
+**导出 worker 的流程**（跑在 `cmd/archiver` 里，与归档 loop 并列）：
+
+1. 抢任务：`UPDATE ... SET status=1, updated_at=now, attempts=attempts+1 WHERE task_id IN (SELECT ... WHERE status=0 ORDER BY created_at LIMIT n FOR UPDATE SKIP LOCKED) RETURNING *`。全局并发默认 4。
+2. 权限复核：`CanAccess(conv, uid)`。失败直接 `FAILED / permission_denied`——建任务到执行之间用户可能已退群。
+3. 查 `conv_msg_cold_index` 取相交对象：BACKWARD 按 `to_seq DESC`、FORWARD 按 `from_seq ASC`，**单任务最多 8 个对象**。
+4. 逐个 `Get` → 解压 → 解析 → 按 `seq` 与方向过滤 → 累积到 `limit`（跨对象拼接，凑满即停）。同一会话的对象之间 seq **不重叠**（每次归档删掉搬走的热行，下次不会重复导出），所以不需要去重逻辑——这点与「热表 + 冷表」的拼接不同，见第 7.3 节。
+5. 排序（一律 seq 升序，与 `List` 一致）→ 序列化 → gzip → `Put` 导出对象 → `Stat` 校验。
+6. 单事务更新任务行：`status=2`、`rows`、`bytes`、`first_seq`、`last_seq`、`has_more_cold`、`object_key`、`token`、`token_expires_at = now+1h`、`object_expires_at = now+24h`。
+7. 失败：`attempts < 3` 则退回 `PENDING`（带 30s 退避，靠 `updated_at` 判断）；否则 `FAILED` + `error`。
+
+**租约与崩溃**：RUNNING 且 `updated_at` 超过 5 分钟未更新 → 视为 worker 崩溃，重置为 `PENDING`。所以 worker 在处理长任务时必须定期 `updated_at=now`（心跳，每 30s）。`attempts` 到 3 次后放弃。
+
+**去重窗口**：`CreateExport` 先查「最近 10 分钟内同 `(conv, uid, direction, anchor_seq, max_msgs)` 且 `status != FAILED` 的任务」，命中直接返回它。客户端重试、双击、断线重连都不会刷出多个任务。
+
+**裁剪 anchor**：如果 `anchor_seq` 落在热区（`> cold_max_seq`）或 0，服务端将其裁到冷区边界——客户端是在 `List` 返回 `ARCHIVED` 之后才来的，正常情况 anchor 就是冷热边界；裁剪是防御，不是常规路径。
+
+**`has_more_cold` 的语义**：本次导出已经把「8 个对象 / `limit` 条」用满，且按方向还有更冷的对象未被读取。客户端拿 `last_seq`（BACKWARD）或 `first_seq`（FORWARD）作为下一个任务的 `anchor_seq` 继续。**不设「一个任务导完全部」**：那会让单任务耗时和失败成本随会话年龄线性增长，5 年的会话能跑十几分钟。
+
+**通知**：本轮只做轮询（客户端每 1–2 秒 `GetExport`）。推送导出完成需要「系统通知」这个概念，项目现在只有会话内推送，硬塞一条 conv_event 会让用户看到一条不该有的消息。留扩展位：任务完成时写 outbox，将来接系统通知直接消费。
+
+### 7.3 为什么不做「普通历史自动跨介质」
+
+- 对象存储没有事务快照。热表的语句级快照在跨介质时不成立，要自己证明两段拼接不重不漏——v1 的设计推演过，FORWARD 方向存在真实的空洞窗口（归档提交落在两次查询之间）。异步导出天然回避这个问题：**导出的是归档对象，不是热表**，两次介质之间没有共享区间（第 7.2 节第 4 步）。
+- 冷路径延迟是热读的两个数量级，混进同一接口会把 p99 拖垮，且失败模式不同（对象 404 / 超时 / 需要重试）。分开后普通路径保持单表单语句，正确性是白送的。
 
 ## 8. 保留 5 年与 EXPIRED
 
-- 归档器每日运行；封存月到期满 5 年（按 `ts` 起算，即数据产生时间）后，purge 阶段：`Delete` 对象 → 删索引行 → `upsert` 一行 floor（`purged_before_seq = max(to_seq)`）。
+- **5 年从 `ts` 起算**（数据产生时间，不是归档时间）。归档器每日运行；封存月内所有行 `ts < now - 5y` 后，purge 阶段：`Delete` 对象 → 删索引行 → `upsert` 一行 floor（`purged_before_seq = max(to_seq)`）。
+- 用 `ts` 而不是归档时间的原因：用户看到的是「这条消息多老了」，不是「它什么时候被搬走」。归档器停摆一周，从归档时间起算会把这批数据悄悄续命一周。
 - floor 让 `older` 能回答 `EXPIRED`：请求的 anchor 比所有活对象更早、但 floor 覆盖它 → 数据存在过、已清理。
 - 5 年内不可恢复的删除（用户注销/会话解散）走另一条路径：`DELETE by conv_id`（热表裁剪到 1 个分区，冷对象按 conv 前缀直接删目录）。不在本篇范围。
 
 ## 9. 实施清单
 
-1. `migrations/0007_msg_partition.sql`：热表分区化（rename → create + 64 分区 → copy → drop）+ `ts` 索引 + 两张冷索引表。无冷表。
+1. `migrations/0007_msg_partition.sql`：热表分区化（rename → create + 64 分区 → copy → drop）+ `ts` 索引 + `conv_msg_cold_index` + `conv_msg_cold_floor` + `conv_msg_cold_export`。无冷表。
 2. `store/`：写入不变（自动路由）；`List`/`MaxSeq` 不变；新增 `OlderState` 判定查询（索引/floor 点查）。
-3. `archive/` 包 + `cmd/archiver`（含 `-once`）+ core 装配（`archive.enabled` 默认 false）。
-4. `history/`：`ListResponse` 加 `older`/`gap_in_cold`；新增 `LoadCold`。
-5. `gateway/`：`HistoryResult` 加字段；新增两条帧命令；冷页截断复用现有规则。
-6. 配置：`archive.{enabled, hot_window, retention, interval, batch}`、`object_store.{endpoint, bucket, access_key, secret_key, region, secure, prefix}`、`cold_read.{max_objects, timeout}`。
-7. e2e：compose 加 MinIO；归档专项（见第 11 节）。
+3. `archive/` 包：`BlobStore` 接口 + `minio.go` 实现、`Writer`（归档、purge）、`Exporter`（导出 worker）、`Layout`（key 拼装与解析）。
+4. `cmd/archiver`：归档 loop + 导出 loop，`-once` 跑一轮归档，`-mode=export` 只跑导出（生产可单独扩容）。
+5. `history/`：`ListResponse` 加 `older`/`gap_in_cold`；新增 `CreateExport`/`GetExport`/`RefreshExport`；新增 HTTP 下载 handler。
+6. `gateway/`：`HistoryResult` 加字段；新增四条帧命令（CREATE/GET 各一对）。
+7. 配置：`archive.{enabled, hot_window, retention, interval, batch, export_concurrency}`、`object_store.{endpoint, bucket, access_key, secret_key, region, secure, prefix}`、`cold_http.{addr, token_ttl, object_ttl}`。
+8. e2e：compose 加 SeaweedFS（`chrislusf/seaweedfs` + `-s3`）；归档专项（见第 11 节）。
 
-## 10. 待确认（实施前）
+## 10. 已确认的决策（2026-11-17）
 
-1. **对象存储目标是哪个**：MinIO（本地/自建）、OSS、COS 还是 S3？决定 `BlobStore` 的首个实现与 S3 兼容性风险。凭证放配置文件还是环境变量？
-2. **冷读同步返回**是否可接受（单次最多 3 个对象、15s 超时）？还是想要异步导出式（提交任务 → 通知/轮询）——后者适合一次拉几个月的场景，代价是协议多一条状态机。
-3. 冷数据的 **5 年从 `ts`（数据产生时间）起算**，确认？
-4. 月对齐封存（热区 90–121 天浮动）确认？若要严格 90 天，就得放弃按月组织对象，回到「按归档批次组织」，冷对象数量会涨一个量级。
+| 问题 | 结论 |
+|---|---|
+| 对象存储 | **SeaweedFS**，用 **minio-go/v7**，凭证在配置文件 |
+| 冷读形态 | **异步导出**（建任务 → 轮询 → HTTP 下载） |
+| 5 年保留起算点 | **`ts`（数据产生时间）** |
+| 封存粒度 | **月对齐**（接受热区 90–121 天浮动） |
+
+以下仍是实施时的开放项，不阻塞设计：
+
+1. 导出并发默认 4，需要按实际对象存储吞吐调；先做成配置。
+2. 单任务最多 8 个归档对象 / 5000 条，超了让客户端多建任务。数字待实测校准。
+3. 下载端点是否要 Range 支持（断点续传）。导出对象通常 < 10MB，先不做。
+4. 系统通知（导出完成推送）留 outbox 扩展位，本轮实现轮询。
 
 ## 11. 验证计划（实施时）
 
-- 归档器集成测试（`PG_TEST_DSN` + 本地 MinIO）：造数据 → 把部分行 `ts` 改成 120 天前 → 跑一轮 → 断言热表少、索引多、对象可读、总数不变。
-- 崩溃幂等：Put 后杀进程（注入失败点）→ 重启 → 断言无重复对象、无丢失行。
-- 读路径：普通 `List` 在归档前后翻页一致；`older` 三态各一个用例（NONE/ARCHIVED/EXPIRED）。
-- 冷读：BACKWARD/FORWARD 翻页、跨月对象拼接、权限拒绝、`gap_in_cold` 补缺口链路。
-- e2e：MinIO 进 compose；`hot_window` 调小 + 直接改 `ts` 制造封存月；断言 `CMD_HISTORY` 返回 `ARCHIVED`、`CMD_HISTORY_COLD` 取回、purge 后返回 `EXPIRED`。
-- 反向验证：把归档的「对象先写、PG 后提交」顺序倒过来，幂等用例必须变红。
+- **归档器集成测试**（`PG_TEST_DSN` + 本地 SeaweedFS）：造数据 → 把部分行 `ts` 改成 120 天前 → 跑一轮 → 断言热表少、索引多、对象可读、总数不变。
+- **崩溃幂等**：Put 后杀进程（注入失败点）→ 重启 → 断言无重复对象、无丢失行。
+- **读路径**：普通 `List` 在归档前后翻页一致；`older` 三态各一个用例（NONE/ARCHIVED/EXPIRED）。
+- **导出**：BACKWARD/FORWARD、跨月对象拼接、`limit` 截断、`has_more_cold` 续拉、权限拒绝（建任务时在群、执行前退群）、去重窗口、token 过期后 `RefreshExport` 重签、worker 崩溃后租约重置。
+- **下载端点**：token 有效/无效/过期三态；权限失效后拒绝（证明代理下载的鉴权不是装饰）；对象过期后 404。
+- **e2e**：SeaweedFS 进 compose；`hot_window` 调小 + 直接改 `ts` 制造封存月；断言 `CMD_HISTORY` 返回 `ARCHIVED` → 建导出任务 → 轮询到 `READY` → HTTP 下载 → 解压比对各条消息 → purge 后返回 `EXPIRED`。
+- **反向验证**：① 把归档的「对象先写、PG 后提交」顺序倒过来，幂等用例必须变红；② 把导出的 `CanAccess` 去掉，退群用例必须变红。

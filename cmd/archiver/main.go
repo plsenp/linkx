@@ -104,8 +104,10 @@ func run(path string, once bool, mode string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	if !cfg.Archive.Enabled && !once {
-		return errors.New("archive.enabled=false:归档器没有启动(要单独跑一轮用 -once)")
+	// enabled 只约束归档循环。导出循环不受它影响 —— 一个部署完全可能
+	// 「不自动归档,但要能响应客户端的冷读请求」,那是两个独立的能力。
+	if !once && (mode == "all" || mode == "archive") && !cfg.Archive.Enabled {
+		return errors.New("archive.enabled=false:归档循环没有启动(要单独跑一轮用 -once,只跑导出用 -mode=export)")
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
 	slog.SetDefault(log)

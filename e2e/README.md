@@ -1,8 +1,8 @@
 # 端到端验证
 
-两个部署形态 × 四个中间件(PG / Redis / NATS / Kafka),同一个断言套件
-(`bin/e2e`,18 条)。它验的是单元测试覆盖不到的那层:**协议在两端解释是否
-一致、异步链路的时序、配置装配**。
+两个部署形态 × 五个中间件(PG / Redis / NATS / Kafka / SeaweedFS),同一个
+断言套件(`bin/e2e`,18 条)。它验的是单元测试覆盖不到的那层:**协议在两端
+解释是否一致、异步链路的时序、配置装配**。
 
 - **形态 A**:core(内嵌 store 消费者与 pusher)+ gateway,两个进程。
 - **形态 B**:ingress + sequencer + store + pusher + gateway,五个进程,
@@ -32,6 +32,8 @@ go build -o bin/sequencer ../cmd/sequencer
 go build -o bin/store     ../cmd/store
 go build -o bin/pusher    ../cmd/pusher
 go build -o bin/e2e       .
+# 归档器:标准套件不需要它,跑归档专项时才起。
+go build -o bin/archiver  ../cmd/archiver
 
 # 3. 建表 + 建 topic(64 分区,LogAppendTime)
 ./reset.sh --keep
@@ -52,7 +54,9 @@ go build -o bin/e2e       .
 ```
 
 `reset.sh` 不带 `--keep` 时会先 `killall` core / gateway / ingress / sequencer /
-store / pusher —— 适合「跑第二遍」,没在跑的会跳过。
+store / pusher / archiver —— 适合「跑第二遍」,没在跑的会跳过。
+它同时清空 SeaweedFS 的 `linkx-cold` bucket:上一次跑留下的冷索引指向已被
+删的库,不清的话索引/floor 的断言会看到上一轮的数据。
 它重建 topic 不只是为了清数据:重跑时 PG 里的 sequencer 检查点被清掉,
 它会从 raw offset 0 重新消费,**旧的 raw 记录会被当成新消息重新分配 seq**。
 
@@ -64,6 +68,8 @@ store / pusher —— 适合「跑第二遍」,没在跑的会跳过。
 | Redis(≥7.4) | 56379 |
 | NATS | 54222 |
 | Kafka(KRaft) | 57909 |
+| SeaweedFS S3 | 58333 |
+| SeaweedFS master | 59333 |
 | core gRPC(形态 A) | 9090 |
 | ingress gRPC(形态 B) | 9090 |
 | gateway 长连接 | 8080 |
@@ -71,6 +77,26 @@ store / pusher —— 适合「跑第二遍」,没在跑的会跳过。
 
 形态 A 的 core 与形态 B 的 ingress 都监听 9090:gateway 的 `core_addr` 不用改,
 两种形态切换对网关零配置。sequencer / store / pusher 没有监听端口,只消费。
+
+## 归档器(可选)
+
+```bash
+./bin/archiver -config archiver.json -once        # 跑一轮就退出
+./bin/archiver -config archiver.json              # 常驻:归档 + 导出两个循环
+./bin/archiver -config archiver.json -mode=export # 只跑导出
+```
+
+标准套件的 18 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
+
+```sql
+-- 注意 100*86400*1000 在 PG 里是 integer 运算,会溢出报
+-- "integer out of range"。必须显式转 bigint。
+UPDATE conv_msg SET ts = ts - 100::bigint*86400*1000 WHERE conv_id = 'g:e2e';
+```
+
+`archiver.json` 的 `hot_window` 是 72h、`retention` 是 5 年 —— 前者让「两个月前」
+的数据可封存,后者保证刚归档的对象不会被同一轮 purge 掉。把 retention 调小
+(比如 `720h`)反而能让 purge 立刻生效,那是验 `EXPIRED` 的快捷方式。
 
 ## 验的清单
 

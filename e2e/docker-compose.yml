@@ -53,3 +53,28 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     ports:
       - "57909:29094"
+
+  # 冷存储。SeaweedFS 自带 S3 网关,生产也是它,所以 e2e 验的就是真实实现。
+  #
+  # -s3.config 里必须有一个显式身份:没有 config 时 SeaweedFS 允许匿名读写,
+  # 那样测出来的路径和生产(带签名)不是一回事,签名相关的 bug 会漏到线上。
+  #
+  # 单节点 -dir 落本地磁盘,不需要 filer/etcd —— 这个套件验的是归档流程,
+  # 不是 SeaweedFS 的集群能力。
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    command: >
+      server -dir=/data -s3 -s3.port=8333
+      -s3.config=/etc/seaweedfs/s3.json
+      -master.volumeSizeLimitMB=128
+    ports:
+      - "58333:8333"
+      - "59333:9333"
+    volumes:
+      - ./seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9333/cluster/status"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
+

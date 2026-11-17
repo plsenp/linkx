@@ -16,20 +16,27 @@ cd "$(dirname "$0")"
 REPO="$(cd .. && pwd)"
 PG=linkx-e2e-pg-1
 KAFKA=linkx-e2e-kafka-1
+WEED=linkx-e2e-seaweedfs-1
 K=/opt/kafka/bin/kafka-topics.sh
 
 if [ "$1" != "--keep" ]; then
   echo "== 停止服务 =="
-  killall -TERM core gateway ingress sequencer store pusher 2>/dev/null || true
+  killall -TERM core gateway ingress sequencer store pusher archiver 2>/dev/null || true
   sleep 3
 fi
 
 echo "== 重置 PG =="
 docker exec -i $PG psql -q -U postgres -d linkx -c \
-  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg CASCADE"
+  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg, conv_msg_cold_index, conv_msg_cold_floor, conv_msg_cold_export CASCADE"
 for f in "$REPO"/migrations/000*.sql; do
   docker exec -i $PG psql -q -U postgres -d linkx < "$f"
 done
+
+echo "== 清空对象存储 =="
+# 归档对象与导出对象都要清:上一次跑留下的冷索引指向已被删的库,
+# 不清的话 floor/索引的断言会看到上一轮的数据。
+docker exec $WEED sh -c 'echo "s3.bucket.delete -name linkx-cold -purge" | weed shell -master=localhost:9333' >/dev/null 2>&1 || true
+docker exec $WEED sh -c 'echo "s3.bucket.create -name linkx-cold" | weed shell -master=localhost:9333' >/dev/null 2>&1 || true
 
 echo "== 重建 topic =="
 for t in raw kafka-seq; do

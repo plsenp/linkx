@@ -510,3 +510,35 @@ func (c *client) waitExport(taskID string, timeout time.Duration) *historyv1.Exp
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// expectNoPush 在一段时间内持续观察,确认没有收到该会话的用户消息推送。
+//
+// 与 hasPush 的区别:那个只看 pending 里现成的帧,而帧要等 expect 系列
+// 调用才会从 channel 搬进 pending。要断言「没收到」,必须主动把这段时间
+// 内到达的帧都抽出来看一遍 —— 抽出来的存进 pending,不影响后续断言。
+//
+// 只看 kind="" 的用户消息:退群事件本身是该收到的(客户端要显示「你已
+// 退出群聊」),那是另一条断言。
+func (c *client) expectNoPush(conv string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return true
+		}
+		select {
+		case f := <-c.in:
+			if f.Cmd == cmdPush {
+				var p gatewayv1.Push
+				if proto.Unmarshal(f.Payload, &p) == nil && p.GetConv() == conv && p.GetKind() == "" {
+					return false
+				}
+			}
+			c.stash(f)
+		case <-time.After(remain):
+			return true
+		case <-c.dead:
+			return true
+		}
+	}
+}

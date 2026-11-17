@@ -191,6 +191,13 @@ func (f *Fanout) Stats() Stats {
 // 重试有意义;而某个网关推失败时,其他网关已经收到了,重试整条只会造成
 // 重复推送 —— 客户端按 seq 去重,但那是不必要的流量。
 func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
+	// 会话事件一到,先让成员缓存失效,再算收件人。
+	//
+	// 这一步能成立,靠的是「一个 conv 只落一个分区、只被一个 pusher 实例
+	// 按 seq 顺序处理」这个事实:看到事件的那一刻,就是「此后的消息必须
+	// 重新查库」的分界线。没有这个前提,这里就得换成跨实例广播。
+	f.invalidateMembers(m)
+
 	// 查成员与查在线共用一份预算:它们属于同一个阶段(算出「推给谁」),
 	// 失败的性质也相同 —— 都是系统级故障,可重试。
 	rctx, rcancel := context.WithTimeout(ctx, f.cfg.RouteTimeout)
@@ -242,12 +249,34 @@ func (f *Fanout) recipients(ctx context.Context, m seqmsg.Message) ([]int64, err
 		}
 		base = got
 	}
-	for _, uid := range eventTargets(m) {
-		if !slices.Contains(base, uid) {
-			base = append(base, uid)
+	extra := eventTargets(m)
+	if len(extra) == 0 {
+		// 常见路径(用户消息)零分配:base 可能是缓存的内部切片,
+		// 绝不能 append 到它上面。
+		return base, nil
+	}
+	out := make([]int64, 0, len(base)+len(extra))
+	out = append(out, base...)
+	for _, uid := range extra {
+		if !slices.Contains(out, uid) {
+			out = append(out, uid)
 		}
 	}
-	return base, nil
+	return out, nil
+}
+
+// invalidateMembers 在会话事件到达时丢掉成员缓存。
+//
+// 所有 conv_event 都失效,不只成员变更:事件类型是会长出来的(禁言、改名、
+// 转让群主……),漏掉一类的代价是「那类变更之后的消息推错人」,而多失效
+// 一次的代价只是一次查库。这两个代价不对称,所以选粗的那一侧。
+func (f *Fanout) invalidateMembers(m seqmsg.Message) {
+	if m.Kind != deliver.KindConvEvent {
+		return
+	}
+	if c, ok := f.members.(interface{ Invalidate(conv string) }); ok {
+		c.Invalidate(m.Conv)
+	}
 }
 
 // eventTargets 返回会话事件必须额外通知的 uid(发起者与被操作者)。

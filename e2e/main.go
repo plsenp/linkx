@@ -221,6 +221,19 @@ func main() {
 		ok("退群后拉历史被拒")
 	}
 
+	// ---- 8.1 退群之后不该再收到群消息 ----
+	//
+	// 这是群成员缓存的核心承诺。缓存靠「pusher 处理到 MEMBER_LEFT 事件时
+	// 丢掉该会话的条目」失效,而那条事件在流里排在下面这条消息之前 ——
+	// 失效没生效的话,bob 会继续收到他已经退出的群的消息,而那是一条
+	// 信息泄露,不是「多推了一条」。
+	afterLeave := alice.sendMsg(convID, "c-after-leave", []byte("after bob left"))
+	if bob.expectNoPush(convID, 2*time.Second) {
+		ok("退群后不再收到群消息(缓存按事件失效)")
+	} else {
+		fail("bob 已退群,却仍收到 seq=%d 的群消息", afterLeave)
+	}
+
 	// ---- 9. 单聊不落库,但历史可读 ----
 	pairSeq := alice.sendMsg("p:1001:1002", "p1", []byte("dm"))
 	ok("alice 发单聊,ack seq=%d", pairSeq)
@@ -303,10 +316,17 @@ func main() {
 	if len(collected) == 0 {
 		fail("分页没拿到任何消息")
 	} else {
-		// collected 是按「页」倒着积累的,每页内部升序。
-		last := collected[len(collected)-1]
-		if last != 1 {
-			fail("翻到最后一页,最小 seq=%d, want 1", last)
+		// collected 是按「页」倒着积累的,每页内部升序 —— 所以最后一个
+		// 元素不是最小 seq,得整体取 min。这里原来写的是取末元素,它只在
+		// 「总条数 = 3k+1」时才恰好成立,多一条消息就假红。
+		minSeq := collected[0]
+		for _, sq := range collected {
+			if sq < minSeq {
+				minSeq = sq
+			}
+		}
+		if minSeq != 1 {
+			fail("翻到最后一页,最小 seq=%d, want 1", minSeq)
 		} else {
 			ok("分页 limit=3 翻完 %d 条,最小 seq=1", len(collected))
 		}

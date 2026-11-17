@@ -428,12 +428,17 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    已经写进任务行（24 小时），但没有进程去删过期对象；归档器「Put 成功后、事务
    提交前崩溃」留下的孤儿对象也只有差集扫描能发现，那一轮 GC 同样没实现。
    两者可以合成一个 `cmd/archiver -mode=gc`。
-3. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
-   必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
-4. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
+3. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
 
-## 11.1 已完成：`conv_msg` 分区与归档
+## 11.1 已完成：群成员缓存
+
+`conv.CachedMembers` + `pusher` 的事件驱动失效。支点是「一个 conv 只落一个
+kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**不需要跨实例
+失效**：处理到 `conv_event` 时丢本地条目，就是「此后的消息重新查库」的
+分界线。TTL(30s) 只是兜底。详见 `conv/membercache.go` 的包注释。
+
+## 11.2 已完成：`conv_msg` 分区与归档
 
 设计 v3 已全部落地：[`store/PARTITIONING.md`](store/PARTITIONING.md)。
 热表 `HASH(conv_id)` 64 分区 + 90 天滑动窗口（月对齐封存）；冷数据进 SeaweedFS

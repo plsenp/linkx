@@ -327,7 +327,12 @@ func run(path string) error {
 
 		// 收件人来自 convStore:校验读的状态、ConvService 写的状态、
 		// 推送算收件人用的状态,是同一份。
-		fan, err = pusher.NewFanout(convStore, reader, pc, pusher.Config{
+		fan, err = pusher.NewFanout(conv.NewMemberSource(convStore, conv.CacheConfig{
+			Enabled:    cfg.Pusher.MemberCache.Enabled,
+			TTL:        cfg.Pusher.MemberCache.TTL.Std(),
+			MaxEntries: cfg.Pusher.MemberCache.MaxEntries,
+			MaxUIDs:    cfg.Pusher.MemberCache.MaxUIDs,
+		}, log), reader, pc, pusher.Config{
 			LookupBatch:  cfg.Pusher.LookupBatch,
 			PushTimeout:  cfg.Pusher.PushTimeout.Std(),
 			RouteTimeout: cfg.Pusher.RouteTimeout.Std(),
@@ -482,6 +487,14 @@ type config struct {
 		// RetryBudget 是一批记录放弃前允许重试多久。必须小于 kafka 的
 		// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
 		RetryBudget appconfig.Duration `json:"retry_budget"`
+		// MemberCache 是群成员列表缓存。默认开;失效靠会话事件驱动,
+		// TTL 只是兜底(见 conv/membercache.go 的包注释)。
+		MemberCache struct {
+			Enabled    *bool              `json:"enabled"`
+			TTL        appconfig.Duration `json:"ttl"`
+			MaxEntries int                `json:"max_entries"`
+			MaxUIDs    int                `json:"max_uids"`
+		} `json:"member_cache"`
 	} `json:"pusher"`
 
 	// ObjectStore 是冷数据的归宿。endpoint 为空表示这个部署不开冷读 ——

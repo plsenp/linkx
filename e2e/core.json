@@ -35,7 +35,12 @@
     "lookup_batch": 500,
     "push_timeout": "3s",
     "route_timeout": "5s",
-    "retry_budget": "1m"
+    "retry_budget": "1m",
+    "member_cache": {
+      "ttl": "30s",
+      "max_entries": 4096,
+      "max_uids": 2000000
+    }
   },
   "sequencer": {
     "dedup_window": "5m",

@@ -89,7 +89,7 @@ func run(path string) error {
 	pc := pushclient.New(log)
 	defer pc.Close()
 
-	fan, err := pusher.NewFanout(conv.NewStore(pool), reader, pc, pusher.Config{
+	fan, err := pusher.NewFanout(conv.NewMemberSource(conv.NewStore(pool), cfg.MemberCache.toConv(), log), reader, pc, pusher.Config{
 		LookupBatch:  cfg.LookupBatch,
 		PushTimeout:  cfg.PushTimeout.Std(),
 		RouteTimeout: cfg.RouteTimeout.Std(),
@@ -150,6 +150,25 @@ func run(path string) error {
 	return runErr
 }
 
+// memberCacheConfig 是群成员缓存的容量与时效。零值用 DefaultCacheConfig。
+type memberCacheConfig struct {
+	// Enabled 用指针:缓存默认开(它不改语义,只省查询),但要能一键关掉 ——
+	// 排查「推送推给了退群的人」时,第一个要排除的嫌疑就是它。
+	Enabled    *bool              `json:"enabled"`
+	TTL        appconfig.Duration `json:"ttl"`
+	MaxEntries int                `json:"max_entries"`
+	MaxUIDs    int                `json:"max_uids"`
+}
+
+func (c memberCacheConfig) toConv() conv.CacheConfig {
+	return conv.CacheConfig{
+		Enabled:    c.Enabled,
+		TTL:        time.Duration(c.TTL),
+		MaxEntries: c.MaxEntries,
+		MaxUIDs:    c.MaxUIDs,
+	}
+}
+
 type config struct {
 	KafkaBrokers  []string `json:"kafka_brokers"`
 	SeqTopic      string   `json:"seq_topic"`
@@ -175,6 +194,8 @@ type config struct {
 	RetryBudget     appconfig.Duration `json:"retry_budget"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	LogLevel        string             `json:"log_level"`
+
+	MemberCache memberCacheConfig `json:"member_cache"`
 }
 
 func (c *config) setDefaults() error {

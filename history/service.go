@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/plsenp/linkx/archive"
 	"github.com/plsenp/linkx/seqmsg"
 
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
@@ -46,9 +47,33 @@ type Access interface {
 	CanAccess(ctx context.Context, conv string, uid int64) (bool, error)
 }
 
+// Exports 是冷读导出任务的读写接口。archive.Tasks 实现它。
+//
+// 放在接口后面而不是直接拿 *archive.Tasks:本包的测试不需要一个真的 PG,
+// 而且「导出任务」将来可能换成另一套实现(比如队列服务),那时只换实现。
+type Exports interface {
+	Create(ctx context.Context, req archive.CreateRequest) (archive.Task, error)
+	Get(ctx context.Context, taskID string, uid int64) (archive.Task, error)
+	RefreshToken(ctx context.Context, taskID string, uid int64) (archive.Task, error)
+}
+
+// Cold 回答「比某一页更早的数据在不在、在哪」。archive.Index 实现它。
+//
+// 可选依赖:nil 时 List 的 older 恒为零值(NONE),冷读 RPC 返回 Unimplemented。
+// 这样只关心热数据的部署(比如测试、没有对象存储的环境)不必装配它。
+//
+// 一个方法也单独定义:让 archive.Index 不必知道导出任务的存在。
+type Cold interface {
+	Older(ctx context.Context, convID string, beforeSeq int64) (archive.OlderState, error)
+}
+
 type Config struct {
 	Loader Loader
 	Access Access
+	// Exports 为 nil 时三个导出 RPC 返回 Unimplemented。
+	Exports Exports
+	// Cold 为 nil 时 ListResponse.older 恒为 NONE。
+	Cold Cold
 	// Limit 为 0 时用 DefaultLimit;超过 MaxLimit 按 MaxLimit 截断。
 	Limit  int32
 	Logger *slog.Logger
@@ -57,10 +82,12 @@ type Config struct {
 type Service struct {
 	historyv1.UnimplementedHistoryServiceServer
 
-	loader Loader
-	access Access
-	limit  int32
-	log    *slog.Logger
+	loader  Loader
+	access  Access
+	exports Exports
+	cold    Cold
+	limit   int32
+	log     *slog.Logger
 }
 
 func New(cfg Config) (*Service, error) {
@@ -80,10 +107,12 @@ func New(cfg Config) (*Service, error) {
 		cfg.Logger = slog.Default()
 	}
 	return &Service{
-		loader: cfg.Loader,
-		access: cfg.Access,
-		limit:  cfg.Limit,
-		log:    cfg.Logger,
+		loader:  cfg.Loader,
+		access:  cfg.Access,
+		exports: cfg.Exports,
+		cold:    cfg.Cold,
+		limit:   cfg.Limit,
+		log:     cfg.Logger,
 	}, nil
 }
 
@@ -101,15 +130,8 @@ func (s *Service) List(ctx context.Context, req *historyv1.ListRequest) (*histor
 		return nil, status.Error(codes.InvalidArgument, "conv is required")
 	}
 
-	ok, err := s.access.CanAccess(ctx, req.GetConv(), req.GetUid())
-	if err != nil {
-		s.log.Error("access check failed", "conv", req.GetConv(), "uid", req.GetUid(), "err", err)
-		return nil, status.Error(codes.Internal, "access check failed")
-	}
-	if !ok {
-		// 不区分「会话不存在」「不是成员」「已退群」:分开报错等于确认了
-		// 「这个会话存在」,那本身就是一条不该泄露的信息。
-		return nil, status.Error(codes.PermissionDenied, "not a member of this conversation")
+	if err := s.canAccess(ctx, req.GetConv(), req.GetUid()); err != nil {
+		return nil, err
 	}
 
 	limit := s.limit
@@ -137,7 +159,63 @@ func (s *Service) List(ctx context.Context, req *historyv1.ListRequest) (*histor
 			Ts:     m.Ts,
 		}
 	}
-	return &historyv1.ListResponse{Msgs: out, HasMore: hasMore}, nil
+	resp := &historyv1.ListResponse{Msgs: out, HasMore: hasMore}
+	s.fillOlder(ctx, req, msgs, hasMore, resp)
+	return resp, nil
+}
+
+// fillOlder 回答「热表到头之后还剩什么」。
+//
+// 只在 has_more=false 时判定:取满了说明热的还有,冷区的事这一页不必管,
+// 客户端翻完热的自然会再来问。这样每页最多多一次点查,而不是每次都打。
+func (s *Service) fillOlder(ctx context.Context, req *historyv1.ListRequest, msgs []seqmsg.Message, hasMore bool, resp *historyv1.ListResponse) {
+	if s.cold == nil || hasMore {
+		return
+	}
+
+	// 锚点是「比它更早的那一段」的上界。
+	//
+	// 空页也必须判:一个会话的所有消息都归档了,热表一条不剩,BACKWARD
+	// 就会返回空页 —— 如果此时不答 older,客户端得到的是「空 + 到底了」,
+	// 再也没有机会发现更早的历史还在对象存储里。
+	//
+	//   BACKWARD 空页:从 seq=0 开始 = 从最新开始,上界取最大值
+	//   FORWARD  空页:热表没有更新的,缺口在 req.Seq+1 处
+	anchor := int64(math.MaxInt64)
+	if len(msgs) > 0 {
+		anchor = msgs[0].Seq
+	} else if req.GetDirection() == historyv1.Direction_DIRECTION_FORWARD {
+		anchor = req.GetSeq() + 1
+	}
+
+	// 一个查询回答两个问题:更早的在哪(older),以及 FORWARD 的缺口是不是
+	// 落在冷区(gap_in_cold)。拆成两次查会在两次之间被归档提交穿过,
+	// 得到一个自相矛盾的组合。
+	st, err := s.cold.Older(ctx, req.GetConv(), anchor)
+	if err != nil {
+		// 判定失败不等于「没有」:宁可不给 gap 标记,也不要让客户端
+		// 因为一次库抖动跳过一次补缺口。
+		s.log.Warn("older state check failed", "conv", req.GetConv(), "anchor", anchor, "err", err)
+		return
+	}
+	// 客户端带的锚点比本页第一条还小,中间那段既不在这一页也不在热表里 ——
+	// 如果它在冷区,客户端必须先补上,否则本地存储会留一个永久空洞。
+	if req.GetDirection() == historyv1.Direction_DIRECTION_FORWARD &&
+		anchor > req.GetSeq()+1 && st == archive.OlderArchived {
+		resp.GapInCold = true
+	}
+	resp.Older = olderToProto(st)
+}
+
+func olderToProto(s archive.OlderState) historyv1.OlderState {
+	switch s {
+	case archive.OlderArchived:
+		return historyv1.OlderState_OLDER_STATE_ARCHIVED
+	case archive.OlderExpired:
+		return historyv1.OlderState_OLDER_STATE_EXPIRED
+	default:
+		return historyv1.OlderState_OLDER_STATE_UNSPECIFIED
+	}
 }
 
 // load 按方向取数,统一返回升序、且不超过 limit 条。

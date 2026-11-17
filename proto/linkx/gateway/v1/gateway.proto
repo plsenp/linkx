@@ -35,6 +35,12 @@ enum Cmd {
   CMD_KICK = 9;      // S→C Kick,随后连接被排空关闭
   CMD_HISTORY = 10;        // C→S HistoryRequest
   CMD_HISTORY_RESULT = 11; // S→C HistoryResult
+  // 冷读是两个往返:建任务 → 轮询 → 拿到下载地址后走 HTTP 取文件。
+  // 大文件不走这条连接:帧上限 64KB,走网关等于自己造一个分段协议。
+  CMD_HISTORY_EXPORT_CREATE = 12;        // C→S ExportCreateRequest
+  CMD_HISTORY_EXPORT_CREATE_RESULT = 13; // S→C ExportCreateResult
+  CMD_HISTORY_EXPORT_GET = 14;           // C→S ExportGetRequest
+  CMD_HISTORY_EXPORT_GET_RESULT = 15;    // S→C ExportGetResult
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -49,6 +55,10 @@ enum ErrorCode {
   ERROR_CODE_KICKED = 6;       // 同 uid 同 device 顶号
   ERROR_CODE_UNSUPPORTED_PROTO = 7; // AuthRequest.proto 超出服务端支持范围
   ERROR_CODE_FORBIDDEN = 8;         // 不是这个会话的成员,不能读它的历史
+  // 你要的东西不存在,或者已经过期被清理(导出任务超过 24 小时)。
+  // 与 BAD_REQUEST 分开:那个是「你发的东西不对」,这个是「你要的东西没了」,
+  // 客户端该重建任务而不是重发同一个请求。
+  ERROR_CODE_NOT_FOUND = 9;
 
   // 100 以上是业务拒绝段,由消息服务判定后经网关透传。
   // 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
@@ -140,4 +150,38 @@ message HistoryResult {
   // msgs 一律按 seq 升序,与 direction 无关。
   repeated linkx.history.v1.Message msgs = 1;
   bool has_more = 2;
+  // older / gap_in_cold 原样透传 HistoryService 的判定,语义见
+  // linkx.history.v1.ListResponse。网关不解释它们,只负责转发。
+  linkx.history.v1.OlderState older = 3;
+  bool gap_in_cold = 4;
+}
+
+// ExportCreateRequest 建一个冷读导出任务。
+//
+// 调用时机:HistoryResult 返回 older=ARCHIVED。uid 由网关从连接取,
+// 客户端不能自报。
+message ExportCreateRequest {
+  string conv = 1;
+  linkx.history.v1.Direction direction = 2;
+  int64 seq = 3;
+  // limit 是一个导出文件装多少条,0 取默认 500,上限 5000。
+  int32 limit = 4;
+}
+
+message ExportCreateResult {
+  linkx.history.v1.ExportTask task = 1;
+}
+
+// ExportGetRequest 查任务状态,或重签下载令牌。
+message ExportGetRequest {
+  string task_id = 1;
+  // refresh=true 时,若任务已就绪且令牌过期,服务端重签一个。
+  //
+  // 合成一个命令而不是再开一对帧:重签只在「拿到 READY 之后隔了很久才
+  // 回来下载」时发生,为它单独占两个命令字不值得。
+  bool refresh = 2;
+}
+
+message ExportGetResult {
+  linkx.history.v1.ExportTask task = 1;
 }

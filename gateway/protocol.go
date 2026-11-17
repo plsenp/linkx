@@ -29,6 +29,14 @@ const (
 	CmdHistory = uint16(gatewayv1.Cmd_CMD_HISTORY)  // C→S HistoryRequest
 	// CmdHistoryResult 是历史查询的应答,帧头 Seq 与请求一致。
 	CmdHistoryResult = uint16(gatewayv1.Cmd_CMD_HISTORY_RESULT)
+
+	// 冷读是一对「建任务 + 轮询」的往返。文件本身不走这条连接:
+	// 帧上限 64KB,几 MB 的导出对象走网关等于自己造一个分段协议,
+	// 客户端拿 download_path 走独立的 HTTP 端点。
+	CmdExportCreate       = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE)        // C→S ExportCreateRequest
+	CmdExportCreateResult = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT) // S→C ExportCreateResult
+	CmdExportGet          = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET)           // C→S ExportGetRequest
+	CmdExportGetResult    = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET_RESULT)    // S→C ExportGetResult
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。
@@ -45,6 +53,8 @@ const (
 	// CodeForbidden 表示调用方不是该会话的成员。与业务拒绝段(100+)分开:
 	// 那个是「你在这个群里但发不了」,这个是「你根本不在这个会话里」。
 	CodeForbidden = gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN
+	// CodeNotFound 表示要的东西不存在或已过期。客户端应重建,不要重发。
+	CodeNotFound = gatewayv1.ErrorCode_ERROR_CODE_NOT_FOUND
 )
 
 // maxProtocolVersion 是服务端能安全解释的协议版本上限。

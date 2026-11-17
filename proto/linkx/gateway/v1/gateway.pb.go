@@ -50,6 +50,12 @@ const (
 	Cmd_CMD_KICK           Cmd = 9  // S→C Kick,随后连接被排空关闭
 	Cmd_CMD_HISTORY        Cmd = 10 // C→S HistoryRequest
 	Cmd_CMD_HISTORY_RESULT Cmd = 11 // S→C HistoryResult
+	// 冷读是两个往返:建任务 → 轮询 → 拿到下载地址后走 HTTP 取文件。
+	// 大文件不走这条连接:帧上限 64KB,走网关等于自己造一个分段协议。
+	Cmd_CMD_HISTORY_EXPORT_CREATE        Cmd = 12 // C→S ExportCreateRequest
+	Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT Cmd = 13 // S→C ExportCreateResult
+	Cmd_CMD_HISTORY_EXPORT_GET           Cmd = 14 // C→S ExportGetRequest
+	Cmd_CMD_HISTORY_EXPORT_GET_RESULT    Cmd = 15 // S→C ExportGetResult
 )
 
 // Enum value maps for Cmd.
@@ -67,20 +73,28 @@ var (
 		9:  "CMD_KICK",
 		10: "CMD_HISTORY",
 		11: "CMD_HISTORY_RESULT",
+		12: "CMD_HISTORY_EXPORT_CREATE",
+		13: "CMD_HISTORY_EXPORT_CREATE_RESULT",
+		14: "CMD_HISTORY_EXPORT_GET",
+		15: "CMD_HISTORY_EXPORT_GET_RESULT",
 	}
 	Cmd_value = map[string]int32{
-		"CMD_UNSPECIFIED":    0,
-		"CMD_AUTH":           1,
-		"CMD_AUTH_OK":        2,
-		"CMD_SEND":           3,
-		"CMD_SEND_ACK":       4,
-		"CMD_PING":           5,
-		"CMD_PONG":           6,
-		"CMD_ERROR":          7,
-		"CMD_PUSH":           8,
-		"CMD_KICK":           9,
-		"CMD_HISTORY":        10,
-		"CMD_HISTORY_RESULT": 11,
+		"CMD_UNSPECIFIED":                  0,
+		"CMD_AUTH":                         1,
+		"CMD_AUTH_OK":                      2,
+		"CMD_SEND":                         3,
+		"CMD_SEND_ACK":                     4,
+		"CMD_PING":                         5,
+		"CMD_PONG":                         6,
+		"CMD_ERROR":                        7,
+		"CMD_PUSH":                         8,
+		"CMD_KICK":                         9,
+		"CMD_HISTORY":                      10,
+		"CMD_HISTORY_RESULT":               11,
+		"CMD_HISTORY_EXPORT_CREATE":        12,
+		"CMD_HISTORY_EXPORT_CREATE_RESULT": 13,
+		"CMD_HISTORY_EXPORT_GET":           14,
+		"CMD_HISTORY_EXPORT_GET_RESULT":    15,
 	}
 )
 
@@ -125,6 +139,10 @@ const (
 	ErrorCode_ERROR_CODE_KICKED            ErrorCode = 6 // 同 uid 同 device 顶号
 	ErrorCode_ERROR_CODE_UNSUPPORTED_PROTO ErrorCode = 7 // AuthRequest.proto 超出服务端支持范围
 	ErrorCode_ERROR_CODE_FORBIDDEN         ErrorCode = 8 // 不是这个会话的成员,不能读它的历史
+	// 你要的东西不存在,或者已经过期被清理(导出任务超过 24 小时)。
+	// 与 BAD_REQUEST 分开:那个是「你发的东西不对」,这个是「你要的东西没了」,
+	// 客户端该重建任务而不是重发同一个请求。
+	ErrorCode_ERROR_CODE_NOT_FOUND ErrorCode = 9
 	// 100 以上是业务拒绝段,由消息服务判定后经网关透传。
 	// 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
 	ErrorCode_ERROR_CODE_NOT_IN_GROUP   ErrorCode = 100 // 发送者不在会话里
@@ -145,6 +163,7 @@ var (
 		6:   "ERROR_CODE_KICKED",
 		7:   "ERROR_CODE_UNSUPPORTED_PROTO",
 		8:   "ERROR_CODE_FORBIDDEN",
+		9:   "ERROR_CODE_NOT_FOUND",
 		100: "ERROR_CODE_NOT_IN_GROUP",
 		101: "ERROR_CODE_MUTED",
 		102: "ERROR_CODE_BLOCKED",
@@ -160,6 +179,7 @@ var (
 		"ERROR_CODE_KICKED":            6,
 		"ERROR_CODE_UNSUPPORTED_PROTO": 7,
 		"ERROR_CODE_FORBIDDEN":         8,
+		"ERROR_CODE_NOT_FOUND":         9,
 		"ERROR_CODE_NOT_IN_GROUP":      100,
 		"ERROR_CODE_MUTED":             101,
 		"ERROR_CODE_BLOCKED":           102,
@@ -700,8 +720,12 @@ func (x *HistoryRequest) GetLimit() int32 {
 type HistoryResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// msgs 一律按 seq 升序,与 direction 无关。
-	Msgs          []*v1.Message `protobuf:"bytes,1,rep,name=msgs,proto3" json:"msgs,omitempty"`
-	HasMore       bool          `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	Msgs    []*v1.Message `protobuf:"bytes,1,rep,name=msgs,proto3" json:"msgs,omitempty"`
+	HasMore bool          `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	// older / gap_in_cold 原样透传 HistoryService 的判定,语义见
+	// linkx.history.v1.ListResponse。网关不解释它们,只负责转发。
+	Older         v1.OlderState `protobuf:"varint,3,opt,name=older,proto3,enum=linkx.history.v1.OlderState" json:"older,omitempty"`
+	GapInCold     bool          `protobuf:"varint,4,opt,name=gap_in_cold,json=gapInCold,proto3" json:"gap_in_cold,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -750,6 +774,238 @@ func (x *HistoryResult) GetHasMore() bool {
 	return false
 }
 
+func (x *HistoryResult) GetOlder() v1.OlderState {
+	if x != nil {
+		return x.Older
+	}
+	return v1.OlderState(0)
+}
+
+func (x *HistoryResult) GetGapInCold() bool {
+	if x != nil {
+		return x.GapInCold
+	}
+	return false
+}
+
+// ExportCreateRequest 建一个冷读导出任务。
+//
+// 调用时机:HistoryResult 返回 older=ARCHIVED。uid 由网关从连接取,
+// 客户端不能自报。
+type ExportCreateRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Conv      string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Direction v1.Direction           `protobuf:"varint,2,opt,name=direction,proto3,enum=linkx.history.v1.Direction" json:"direction,omitempty"`
+	Seq       int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	// limit 是一个导出文件装多少条,0 取默认 500,上限 5000。
+	Limit         int32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportCreateRequest) Reset() {
+	*x = ExportCreateRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportCreateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportCreateRequest) ProtoMessage() {}
+
+func (x *ExportCreateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportCreateRequest.ProtoReflect.Descriptor instead.
+func (*ExportCreateRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ExportCreateRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ExportCreateRequest) GetDirection() v1.Direction {
+	if x != nil {
+		return x.Direction
+	}
+	return v1.Direction(0)
+}
+
+func (x *ExportCreateRequest) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *ExportCreateRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ExportCreateResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Task          *v1.ExportTask         `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportCreateResult) Reset() {
+	*x = ExportCreateResult{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportCreateResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportCreateResult) ProtoMessage() {}
+
+func (x *ExportCreateResult) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportCreateResult.ProtoReflect.Descriptor instead.
+func (*ExportCreateResult) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ExportCreateResult) GetTask() *v1.ExportTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
+// ExportGetRequest 查任务状态,或重签下载令牌。
+type ExportGetRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	TaskId string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	// refresh=true 时,若任务已就绪且令牌过期,服务端重签一个。
+	//
+	// 合成一个命令而不是再开一对帧:重签只在「拿到 READY 之后隔了很久才
+	// 回来下载」时发生,为它单独占两个命令字不值得。
+	Refresh       bool `protobuf:"varint,2,opt,name=refresh,proto3" json:"refresh,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportGetRequest) Reset() {
+	*x = ExportGetRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportGetRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportGetRequest) ProtoMessage() {}
+
+func (x *ExportGetRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportGetRequest.ProtoReflect.Descriptor instead.
+func (*ExportGetRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ExportGetRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *ExportGetRequest) GetRefresh() bool {
+	if x != nil {
+		return x.Refresh
+	}
+	return false
+}
+
+type ExportGetResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Task          *v1.ExportTask         `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportGetResult) Reset() {
+	*x = ExportGetResult{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportGetResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportGetResult) ProtoMessage() {}
+
+func (x *ExportGetResult) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportGetResult.ProtoReflect.Descriptor instead.
+func (*ExportGetResult) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ExportGetResult) GetTask() *v1.ExportTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
 var File_linkx_gateway_v1_gateway_proto protoreflect.FileDescriptor
 
 const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
@@ -785,10 +1041,24 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x129\n" +
 	"\tdirection\x18\x02 \x01(\x0e2\x1b.linkx.history.v1.DirectionR\tdirection\x12\x10\n" +
 	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\x05R\x05limit\"Y\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\"\xad\x01\n" +
 	"\rHistoryResult\x12-\n" +
 	"\x04msgs\x18\x01 \x03(\v2\x19.linkx.history.v1.MessageR\x04msgs\x12\x19\n" +
-	"\bhas_more\x18\x02 \x01(\bR\ahasMore*\xc9\x01\n" +
+	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x122\n" +
+	"\x05older\x18\x03 \x01(\x0e2\x1c.linkx.history.v1.OlderStateR\x05older\x12\x1e\n" +
+	"\vgap_in_cold\x18\x04 \x01(\bR\tgapInCold\"\x8c\x01\n" +
+	"\x13ExportCreateRequest\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x129\n" +
+	"\tdirection\x18\x02 \x01(\x0e2\x1b.linkx.history.v1.DirectionR\tdirection\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\"F\n" +
+	"\x12ExportCreateResult\x120\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task\"E\n" +
+	"\x10ExportGetRequest\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x18\n" +
+	"\arefresh\x18\x02 \x01(\bR\arefresh\"C\n" +
+	"\x0fExportGetResult\x120\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task*\xcd\x02\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bCMD_AUTH\x10\x01\x12\x0f\n" +
@@ -802,7 +1072,11 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\bCMD_KICK\x10\t\x12\x0f\n" +
 	"\vCMD_HISTORY\x10\n" +
 	"\x12\x16\n" +
-	"\x12CMD_HISTORY_RESULT\x10\v*\xe6\x02\n" +
+	"\x12CMD_HISTORY_RESULT\x10\v\x12\x1d\n" +
+	"\x19CMD_HISTORY_EXPORT_CREATE\x10\f\x12$\n" +
+	" CMD_HISTORY_EXPORT_CREATE_RESULT\x10\r\x12\x1a\n" +
+	"\x16CMD_HISTORY_EXPORT_GET\x10\x0e\x12!\n" +
+	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f*\x80\x03\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -812,7 +1086,8 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x13ERROR_CODE_INTERNAL\x10\x05\x12\x15\n" +
 	"\x11ERROR_CODE_KICKED\x10\x06\x12 \n" +
 	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\a\x12\x18\n" +
-	"\x14ERROR_CODE_FORBIDDEN\x10\b\x12\x1b\n" +
+	"\x14ERROR_CODE_FORBIDDEN\x10\b\x12\x18\n" +
+	"\x14ERROR_CODE_NOT_FOUND\x10\t\x12\x1b\n" +
 	"\x17ERROR_CODE_NOT_IN_GROUP\x10d\x12\x14\n" +
 	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
 	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +
@@ -831,31 +1106,41 @@ func file_linkx_gateway_v1_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_gateway_v1_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
-	(Cmd)(0),               // 0: linkx.gateway.v1.Cmd
-	(ErrorCode)(0),         // 1: linkx.gateway.v1.ErrorCode
-	(*AuthRequest)(nil),    // 2: linkx.gateway.v1.AuthRequest
-	(*AuthOK)(nil),         // 3: linkx.gateway.v1.AuthOK
-	(*SendRequest)(nil),    // 4: linkx.gateway.v1.SendRequest
-	(*SendAck)(nil),        // 5: linkx.gateway.v1.SendAck
-	(*Error)(nil),          // 6: linkx.gateway.v1.Error
-	(*Push)(nil),           // 7: linkx.gateway.v1.Push
-	(*Kick)(nil),           // 8: linkx.gateway.v1.Kick
-	(*HistoryRequest)(nil), // 9: linkx.gateway.v1.HistoryRequest
-	(*HistoryResult)(nil),  // 10: linkx.gateway.v1.HistoryResult
-	(v1.Direction)(0),      // 11: linkx.history.v1.Direction
-	(*v1.Message)(nil),     // 12: linkx.history.v1.Message
+	(Cmd)(0),                    // 0: linkx.gateway.v1.Cmd
+	(ErrorCode)(0),              // 1: linkx.gateway.v1.ErrorCode
+	(*AuthRequest)(nil),         // 2: linkx.gateway.v1.AuthRequest
+	(*AuthOK)(nil),              // 3: linkx.gateway.v1.AuthOK
+	(*SendRequest)(nil),         // 4: linkx.gateway.v1.SendRequest
+	(*SendAck)(nil),             // 5: linkx.gateway.v1.SendAck
+	(*Error)(nil),               // 6: linkx.gateway.v1.Error
+	(*Push)(nil),                // 7: linkx.gateway.v1.Push
+	(*Kick)(nil),                // 8: linkx.gateway.v1.Kick
+	(*HistoryRequest)(nil),      // 9: linkx.gateway.v1.HistoryRequest
+	(*HistoryResult)(nil),       // 10: linkx.gateway.v1.HistoryResult
+	(*ExportCreateRequest)(nil), // 11: linkx.gateway.v1.ExportCreateRequest
+	(*ExportCreateResult)(nil),  // 12: linkx.gateway.v1.ExportCreateResult
+	(*ExportGetRequest)(nil),    // 13: linkx.gateway.v1.ExportGetRequest
+	(*ExportGetResult)(nil),     // 14: linkx.gateway.v1.ExportGetResult
+	(v1.Direction)(0),           // 15: linkx.history.v1.Direction
+	(*v1.Message)(nil),          // 16: linkx.history.v1.Message
+	(v1.OlderState)(0),          // 17: linkx.history.v1.OlderState
+	(*v1.ExportTask)(nil),       // 18: linkx.history.v1.ExportTask
 }
 var file_linkx_gateway_v1_gateway_proto_depIdxs = []int32{
 	1,  // 0: linkx.gateway.v1.Error.code:type_name -> linkx.gateway.v1.ErrorCode
-	11, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
-	12, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
-	3,  // [3:3] is the sub-list for method output_type
-	3,  // [3:3] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	15, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
+	16, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
+	17, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
+	15, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
+	18, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
+	18, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
+	7,  // [7:7] is the sub-list for method output_type
+	7,  // [7:7] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_linkx_gateway_v1_gateway_proto_init() }
@@ -869,7 +1154,7 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_gateway_v1_gateway_proto_rawDesc), len(file_linkx_gateway_v1_gateway_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   9,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

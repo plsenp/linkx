@@ -28,6 +28,9 @@ type Config struct {
 	// History 提供历史查询。为 nil 时客户端拉历史会收到 CodeInternal:
 	// 网关照样收发消息,只是翻不了历史。
 	History History
+	// Exports 提供冷读导出。为 nil 时导出命令返回 CodeInternal,而热数据
+	// 的历史查询不受影响 —— 没有对象存储的部署只是翻不到更早的部分。
+	Exports Exports
 
 	MaxPayload     int           // 单帧 payload 上限,默认 64KB
 	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
@@ -112,6 +115,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Sender:         cfg.Sender,
 		Presence:       cfg.Presence,
 		History:        cfg.History,
+		Exports:        cfg.Exports,
 		SendTimeout:    cfg.SendTimeout,
 		HistoryTimeout: cfg.HistoryTimeout,
 		MaxPayload:     cfg.MaxPayload,

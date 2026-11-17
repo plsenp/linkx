@@ -74,6 +74,7 @@ func run(path string) error {
 		Sender:         mc,
 		Presence:       pres,
 		History:        hc,
+		Exports:        hc,
 		SendTimeout:    cfg.SendTimeout.Std(),
 		HistoryTimeout: cfg.HistoryTimeout.Std(),
 		AuthTimeout:    cfg.AuthTimeout.Std(),

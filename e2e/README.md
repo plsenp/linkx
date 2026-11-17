@@ -174,6 +174,30 @@ redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)�
    kill -9 要等 session timeout。两条路径的时间预期不同,这是代码里
    「动态成员 + 处理完才提交」两个前提的直接结果。
 
+## 归档与冷读套件（`./bin/e2e -archive -pg <dsn>`）
+
+端到端验「热表 → 对象存储 → 异步导出 → HTTP 下载 → 过期」。它需要改库把
+消息的 `ts` 挪到封存月，所以要多传一个 PG 地址（标准套件不连库，那是对的：
+它只从客户端视角断言；这个套件要制造一个「三个月前」的世界，没有别的办法）。
+
+```bash
+# 拓扑与标准套件相同,外加一个只跑导出循环的归档器
+./bin/core    -config core.json
+./bin/gateway -config gateway.json
+./bin/archiver -config archiver.json -mode export   # 常驻,消费导出任务
+
+./bin/e2e -archive -pg "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable"
+```
+
+12 条断言：建群发 10 条 → 把 `ts` 挪到 100 天前 → `archiver -once` → 热表清空
+且 `older=ARCHIVED` → 建导出任务 → 轮询到 `READY` → HTTP 下载并解压比对 →
+续拉到底（`has_more_cold=false`）→ 非成员建导出 `FORBIDDEN` → 错误令牌 404 →
+`archiver-purge.json`（retention 1 秒）跑一轮后 `older=EXPIRED` → 已交付的
+导出对象仍可下载 → 冷区空后新任务返回 `rows=0`。
+
+两个配置文件的区别只在 `retention`：`archiver.json` 是 5 年（正常路径），
+`archiver-purge.json` 是 1 秒（让刚归档的对象立刻过期，验 `EXPIRED`）。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

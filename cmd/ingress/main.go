@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -41,6 +42,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/archive"
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
@@ -142,23 +144,81 @@ func run(path string) error {
 
 	// ---- 历史:直接读 conv_msg,与 store 消费者解耦 ----
 	msgStore := store.New(pool)
+
+	// 冷读。对象存储没配就不装配:List 的 older 恒为 NONE,导出 RPC
+	// 返回 Unimplemented,客户端行为是「翻到热表头就停」。
+	var (
+		coldIndex  history.Cold
+		coldExport history.Exports
+		download   *history.Download
+	)
+	if cfg.ObjectStore.Endpoint != "" {
+		blob, err := archive.NewS3(rootCtx, archive.S3Config{
+			Endpoint:  cfg.ObjectStore.Endpoint,
+			Bucket:    cfg.ObjectStore.Bucket,
+			AccessKey: cfg.ObjectStore.AccessKey,
+			SecretKey: cfg.ObjectStore.SecretKey,
+			Region:    cfg.ObjectStore.Region,
+			Secure:    cfg.ObjectStore.Secure,
+			Prefix:    cfg.ObjectStore.Prefix,
+		})
+		if err != nil {
+			return err
+		}
+		tasks := archive.NewTasks(pool)
+		coldIndex = archive.NewIndex(pool)
+		coldExport = tasks
+		download, err = history.NewDownload(history.DownloadConfig{
+			Tasks: tasks, Blob: blob, Access: convStore, Logger: log,
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		log.Warn("object_store 未配置:历史查询只覆盖热窗口,更早的部分不可读")
+	}
+
 	histSvc, err := history.New(history.Config{
-		Loader: msgStore,
-		Access: convStore,
-		Logger: log,
+		Loader:  msgStore,
+		Access:  convStore,
+		Exports: coldExport,
+		Cold:    coldIndex,
+		Logger:  log,
 	})
 	if err != nil {
 		return err
 	}
 	historyv1.RegisterHistoryServiceServer(gs, histSvc)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() { errCh <- gs.Serve(lis) }()
 	go func() { errCh <- relay.Run(rootCtx) }()
 
+	// 冷数据下载。端口与 gRPC 分开:导出对象是几 MB 的 gzip,长连接
+	// 的帧上限是 64KB。
+	var dlSrv *http.Server
+	if download != nil && cfg.ColdHTTP.Addr != "" {
+		dlSrv = &http.Server{
+			Addr:              cfg.ColdHTTP.Addr,
+			Handler:           download.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			log.Info("cold download listening", "addr", cfg.ColdHTTP.Addr)
+			if err := dlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+		defer func() {
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer scancel()
+			_ = dlSrv.Shutdown(sctx)
+		}()
+	}
+
 	log.Info("ingress started",
 		"grpc", cfg.GRPCListen, "raw", cfg.RawTopic,
-		"validation", cfg.validationOn())
+		"validation", cfg.validationOn(), "cold", cfg.ObjectStore.Endpoint != "")
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -229,6 +289,21 @@ type config struct {
 		// 「严格」这一侧,而不是静默放行。
 		Enabled *bool `json:"enabled"`
 	} `json:"validation"`
+
+	// 冷读配置。endpoint 为空表示这个部署不开冷读。
+	ObjectStore struct {
+		Endpoint  string `json:"endpoint"`
+		Bucket    string `json:"bucket"`
+		AccessKey string `json:"access_key"`
+		SecretKey string `json:"secret_key"`
+		Region    string `json:"region"`
+		Secure    bool   `json:"secure"`
+		Prefix    string `json:"prefix"`
+	} `json:"object_store"`
+
+	ColdHTTP struct {
+		Addr string `json:"addr"`
+	} `json:"cold_http"`
 }
 
 func (c *config) setDefaults() error {

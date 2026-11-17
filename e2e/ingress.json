@@ -2,7 +2,9 @@
   "grpc_listen": ":9090",
   "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
   "nats_url": "nats://127.0.0.1:54222",
-  "kafka_brokers": ["127.0.0.1:57909"],
+  "kafka_brokers": [
+    "127.0.0.1:57909"
+  ],
   "raw_topic": "raw",
   "send_timeout": "5s",
   "outbox_interval": "1s",
@@ -11,5 +13,17 @@
   "log_level": "info",
   "validation": {
     "enabled": true
+  },
+  "object_store": {
+    "endpoint": "127.0.0.1:58333",
+    "bucket": "linkx-cold",
+    "access_key": "linkx",
+    "secret_key": "linkx-secret",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "v1"
+  },
+  "cold_http": {
+    "addr": "127.0.0.1:9095"
   }
 }

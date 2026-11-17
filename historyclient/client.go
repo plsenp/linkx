@@ -49,3 +49,18 @@ func (c *Client) List(ctx context.Context, req *historyv1.ListRequest) (*history
 	}
 	return resp, nil
 }
+
+// CreateExport 实现 gateway.Exports。
+func (c *Client) CreateExport(ctx context.Context, req *historyv1.CreateExportRequest) (*historyv1.CreateExportResponse, error) {
+	return c.svc.CreateExport(ctx, req)
+}
+
+// GetExport 实现 gateway.Exports。
+func (c *Client) GetExport(ctx context.Context, req *historyv1.GetExportRequest) (*historyv1.GetExportResponse, error) {
+	return c.svc.GetExport(ctx, req)
+}
+
+// RefreshExport 实现 gateway.Exports。
+func (c *Client) RefreshExport(ctx context.Context, req *historyv1.RefreshExportRequest) (*historyv1.RefreshExportResponse, error) {
+	return c.svc.RefreshExport(ctx, req)
+}

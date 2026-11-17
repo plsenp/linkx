@@ -424,16 +424,24 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 1. **`ConvService` 没有鉴权**。假设内网可信，任何能连上 gRPC 的调用方都能以任意
    uid 建群、踢人。上生产前必须加 mTLS 或调用方身份校验。**这是最高优先级**。
-2. **`conv_msg` 分区与归档**。设计 v3：[`store/PARTITIONING.md`](store/PARTITIONING.md)
-   —— 热表 `HASH(conv_id)` 64 分区 + 90 天滑动窗口（月对齐封存）；冷数据进 SeaweedFS
-   （minio-go，每会话每月一个对象，`conv_msg_cold_index` 索引，保留 5 年从 `ts` 起算）。
-   普通历史只查热表并返回 `older` 状态（NONE / ARCHIVED / EXPIRED）；**冷读是异步导出**：
-   建任务 → worker 裁剪归档对象 → 落导出对象 → 客户端走独立 HTTP 端点下载。设计已定稿，
-   待实施。
+2. **导出对象与孤儿对象的 GC 还没写**。`conv_msg_cold_export.object_expires_at`
+   已经写进任务行（24 小时），但没有进程去删过期对象；归档器「Put 成功后、事务
+   提交前崩溃」留下的孤儿对象也只有差集扫描能发现，那一轮 GC 同样没实现。
+   两者可以合成一个 `cmd/archiver -mode=gc`。
 3. **成员列表缓存**。每条群消息查一次 `conv_member`，大群是十万行扫描。加缓存
    必须先解决失效：退群的人继续收消息的窗口 = 缓存 TTL。
 4. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
+
+## 11.1 已完成：`conv_msg` 分区与归档
+
+设计 v3 已全部落地：[`store/PARTITIONING.md`](store/PARTITIONING.md)。
+热表 `HASH(conv_id)` 64 分区 + 90 天滑动窗口（月对齐封存）；冷数据进 SeaweedFS
+（minio-go，每会话每月一个对象，保留 5 年从 `ts` 起算）。普通历史只查热表并返回
+`older`（NONE / ARCHIVED / EXPIRED）；冷读是**异步导出**：建任务 → worker 裁剪
+归档对象 → 落导出对象 → 客户端走独立 HTTP 端点（`:9095`）下载。
+
+要改这块之前先读那篇文档的「实现时与本文档的差异」一节，有三处和设计稿不一样。
 
 已知但当前接受、不打算改的：
 

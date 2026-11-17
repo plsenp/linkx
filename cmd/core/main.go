@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -29,6 +30,7 @@ import (
 	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/archive"
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
@@ -201,16 +203,80 @@ func run(path string) error {
 	// 与 store 消费者解耦:消费者可能被关掉(形态 B 里 store 独立部署),
 	// 而历史查询读的是同一张表,不依赖那个消费者在不在跑。
 	msgStore := store.New(pool)
+
+	// 冷读:对象存储没配就不装配,List 的 older 恒为 NONE,导出 RPC
+	// 返回 Unimplemented。让「没有冷数据」和「读不了冷数据」在这里
+	// 变成同一件事 —— 两者的客户端行为都是「翻到热表头为止」。
+	var (
+		coldIndex  history.Cold
+		coldExport history.Exports
+		download   *history.Download
+	)
+	if cfg.ObjectStore.Endpoint != "" {
+		blob, err := archive.NewS3(rootCtx, archive.S3Config{
+			Endpoint:  cfg.ObjectStore.Endpoint,
+			Bucket:    cfg.ObjectStore.Bucket,
+			AccessKey: cfg.ObjectStore.AccessKey,
+			SecretKey: cfg.ObjectStore.SecretKey,
+			Region:    cfg.ObjectStore.Region,
+			Secure:    cfg.ObjectStore.Secure,
+			Prefix:    cfg.ObjectStore.Prefix,
+		})
+		if err != nil {
+			return err
+		}
+		tasks := archive.NewTasks(pool)
+		coldIndex = archive.NewIndex(pool)
+		coldExport = tasks
+		download, err = history.NewDownload(history.DownloadConfig{
+			Tasks: tasks, Blob: blob, Access: convStore, Logger: log,
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		log.Warn("object_store 未配置:历史查询只覆盖热窗口,更早的部分不可读")
+	}
+
 	histSvc, err := history.New(history.Config{
-		Loader: msgStore,
-		Access: convStore,
-		Logger: log,
+		Loader:  msgStore,
+		Access:  convStore,
+		Exports: coldExport,
+		Cold:    coldIndex,
+		Logger:  log,
 	})
 	if err != nil {
 		return err
 	}
 	historyv1.RegisterHistoryServiceServer(gs, histSvc)
 	go func() { errCh <- gs.Serve(lis) }()
+
+	// ---- 冷数据下载 ----
+	//
+	// 独立端口而不是挂在 gRPC 上:导出对象是几 MB 的 gzip,长连接的帧
+	// 上限是 64KB。这里也不复用 gateway 的 HTTP 入口 —— 它是另一条
+	// 生命周期的进程,下载端点必须跟着 HistoryService 走。
+	var dlSrv *http.Server
+	if download != nil && cfg.ColdHTTP.Addr != "" {
+		dlSrv = &http.Server{
+			Addr:              cfg.ColdHTTP.Addr,
+			Handler:           download.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			// 写超时不设:导出对象可能有几 MB,慢网络下固定超时会截断
+			// 传输。真正的上限由请求的 context(30s)控制。
+		}
+		go func() {
+			log.Info("cold download listening", "addr", cfg.ColdHTTP.Addr)
+			if err := dlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+		defer func() {
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer scancel()
+			_ = dlSrv.Shutdown(sctx)
+		}()
+	}
 
 	go func() { errCh <- relay.Run(rootCtx) }()
 
@@ -288,7 +354,7 @@ func run(path string) error {
 	log.Info("core started",
 		"grpc", cfg.GRPCListen, "raw_topic", cfg.RawTopic, "seq_topic", cfg.SeqTopic,
 		"validation", cfg.validationOn(), "store", storeOn, "pusher", pusherOn,
-		"redis", cfg.Redis.Addr)
+		"redis", cfg.Redis.Addr, "cold", cfg.ObjectStore.Endpoint != "")
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -417,6 +483,24 @@ type config struct {
 		// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
 		RetryBudget appconfig.Duration `json:"retry_budget"`
 	} `json:"pusher"`
+
+	// ObjectStore 是冷数据的归宿。endpoint 为空表示这个部署不开冷读 ——
+	// 归档器会另外配置,这里只管「查询端能不能把冷数据取回来」。
+	ObjectStore struct {
+		Endpoint  string `json:"endpoint"`
+		Bucket    string `json:"bucket"`
+		AccessKey string `json:"access_key"`
+		SecretKey string `json:"secret_key"`
+		Region    string `json:"region"`
+		Secure    bool   `json:"secure"`
+		Prefix    string `json:"prefix"`
+	} `json:"object_store"`
+
+	// ColdHTTP 是冷数据下载端点。它与 gRPC 端口分开:导出对象是几 MB 的
+	// gzip,长连接的帧上限是 64KB。
+	ColdHTTP struct {
+		Addr string `json:"addr"`
+	} `json:"cold_http"`
 
 	Sequencer struct {
 		DedupWindow      appconfig.Duration `json:"dedup_window"`

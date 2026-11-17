@@ -62,6 +62,16 @@ type History interface {
 	List(ctx context.Context, req *historyv1.ListRequest) (*historyv1.ListResponse, error)
 }
 
+// Exports 是冷读导出。
+//
+// 与 History 分开而不是塞进同一个接口:导出只在「热表翻到头且冷区有货」
+// 时才用得上,只做热数据的部署不该被迫实现三个返回 Unimplemented 的方法。
+type Exports interface {
+	CreateExport(ctx context.Context, req *historyv1.CreateExportRequest) (*historyv1.CreateExportResponse, error)
+	GetExport(ctx context.Context, req *historyv1.GetExportRequest) (*historyv1.GetExportResponse, error)
+	RefreshExport(ctx context.Context, req *historyv1.RefreshExportRequest) (*historyv1.RefreshExportResponse, error)
+}
+
 // HandlerConfig 是 Handler 的依赖。
 type HandlerConfig struct {
 	Auth   Authenticator
@@ -70,7 +80,10 @@ type HandlerConfig struct {
 	Presence Presence
 	// History 为 nil 时历史查询返回 CodeInternal。缺了它网关仍然收发,
 	// 只是客户端翻不了历史。
-	History     History
+	History History
+	// Exports 为 nil 时冷读命令返回 CodeInternal。它不影响热数据的历史
+	// 查询 —— 没有对象存储的部署只是翻不到更早的部分。
+	Exports     Exports
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	// HistoryTimeout 是单次历史查询的上限,默认 5s。
 	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。
@@ -93,6 +106,7 @@ type Handler struct {
 	sender   Sender
 	presence Presence
 	history  History
+	exports  Exports
 	timeout  time.Duration
 	histTmo  time.Duration
 	maxFrame int
@@ -122,6 +136,7 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		sender:   cfg.Sender,
 		presence: cfg.Presence,
 		history:  cfg.History,
+		exports:  cfg.Exports,
 		timeout:  cfg.SendTimeout,
 		histTmo:  cfg.HistoryTimeout,
 		maxFrame: cfg.MaxPayload,
@@ -190,6 +205,10 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 		return h.handleSend(c, f)
 	case CmdHistory:
 		return h.handleHistory(c, f)
+	case CmdExportCreate:
+		return h.handleExportCreate(c, f)
+	case CmdExportGet:
+		return h.handleExportGet(c, f)
 	case CmdPing:
 		h.reply(c, f.Seq, CmdPong, nil)
 		return nil
@@ -321,18 +340,7 @@ func (h *Handler) handleHistory(c gwx.Conn, f *gwx.Frame) error {
 		Limit:     req.Limit,
 	})
 	if err != nil {
-		code := CodeInternal
-		switch status.Code(err) {
-		case codes.PermissionDenied:
-			// 拒绝不是故障:不打 Warn,否则一个越权扫描的脚本就能把日志写满。
-			code = CodeForbidden
-		case codes.InvalidArgument:
-			code = CodeBadRequest
-		default:
-			h.log.Warn("history query failed",
-				"conv", req.Conv, "uid", c.UID(), "err", err)
-		}
-		h.replyError(c, f.Seq, code, "history query failed")
+		h.replyGRPCError(c, f.Seq, err, "history query failed", "conv", req.Conv, "uid", c.UID())
 		return nil
 	}
 
@@ -353,8 +361,119 @@ func (h *Handler) handleHistory(c gwx.Conn, f *gwx.Frame) error {
 		// 服务端还有下一批,或者这一批被帧上限截断了 —— 对客户端来说都是
 		// 「继续翻」。区分这两者只会让它多一个不需要处理的分支。
 		HasMore: resp.GetHasMore() || truncated,
+		// older / gap_in_cold 原样透传。网关不解释它们:判定在 HistoryService
+		// 里做,那里才知道冷索引的状态。
+		Older:     resp.GetOlder(),
+		GapInCold: resp.GetGapInCold(),
 	})
 	return nil
+}
+
+// handleExportCreate 建一个冷读导出任务。
+func (h *Handler) handleExportCreate(c gwx.Conn, f *gwx.Frame) error {
+	if h.exports == nil {
+		h.replyError(c, f.Seq, CodeInternal, "cold export is not available on this gateway")
+		return nil
+	}
+	var req gatewayv1.ExportCreateRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed export payload")
+		return nil
+	}
+	if req.Conv == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, "conv is required")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.histTmo)
+	defer cancel()
+	resp, err := h.exports.CreateExport(ctx, &historyv1.CreateExportRequest{
+		// uid 取自连接。导出的是整个会话的历史,自报 uid 等于没有权限。
+		Uid:       c.UID(),
+		Conv:      req.Conv,
+		Direction: req.Direction,
+		Seq:       req.Seq,
+		Limit:     req.Limit,
+	})
+	if err != nil {
+		h.replyGRPCError(c, f.Seq, err, "create export failed", "conv", req.Conv, "uid", c.UID())
+		return nil
+	}
+	h.reply(c, f.Seq, CmdExportCreateResult, &gatewayv1.ExportCreateResult{Task: resp.GetTask()})
+	return nil
+}
+
+// handleExportGet 查任务状态,或重签下载令牌。
+func (h *Handler) handleExportGet(c gwx.Conn, f *gwx.Frame) error {
+	if h.exports == nil {
+		h.replyError(c, f.Seq, CodeInternal, "cold export is not available on this gateway")
+		return nil
+	}
+	var req gatewayv1.ExportGetRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed export payload")
+		return nil
+	}
+	if req.TaskId == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, "task_id is required")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.histTmo)
+	defer cancel()
+
+	var (
+		task *historyv1.ExportTask
+		err  error
+	)
+	if req.GetRefresh() {
+		var resp *historyv1.RefreshExportResponse
+		resp, err = h.exports.RefreshExport(ctx, &historyv1.RefreshExportRequest{
+			Uid: c.UID(), TaskId: req.GetTaskId(),
+		})
+		if resp != nil {
+			task = resp.GetTask()
+		}
+	} else {
+		var resp *historyv1.GetExportResponse
+		resp, err = h.exports.GetExport(ctx, &historyv1.GetExportRequest{
+			Uid: c.UID(), TaskId: req.GetTaskId(),
+		})
+		if resp != nil {
+			task = resp.GetTask()
+		}
+	}
+	if err != nil {
+		h.replyGRPCError(c, f.Seq, err, "load export failed", "task", req.GetTaskId(), "uid", c.UID())
+		return nil
+	}
+	h.reply(c, f.Seq, CmdExportGetResult, &gatewayv1.ExportGetResult{Task: task})
+	return nil
+}
+
+// replyGRPCError 把下游的 gRPC status 翻成协议错误码。
+//
+// 四类分开是因为客户端的动作不同:FORBIDDEN 不要重试,NOT_FOUND 要重建,
+// BAD_REQUEST 要改参数,INTERNAL 可以退避重试。压成一个码会让客户端只能
+// 一律重试,而重试一个越权请求永远不会成功。
+func (h *Handler) replyGRPCError(c gwx.Conn, seq uint32, err error, msg string, kv ...any) {
+	code := CodeInternal
+	switch status.Code(err) {
+	case codes.PermissionDenied:
+		// 拒绝不是故障:不打 Warn,否则一个越权扫描的脚本就能把日志写满。
+		code = CodeForbidden
+	case codes.NotFound:
+		code = CodeNotFound
+	case codes.InvalidArgument:
+		code = CodeBadRequest
+	case codes.Unauthenticated:
+		code = CodeUnauthed
+	case codes.Unimplemented:
+		h.log.Warn("downstream unimplemented", append([]any{"msg", msg, "err", err}, kv...)...)
+	default:
+		h.log.Warn(msg, append([]any{"err", err}, kv...)...)
+	}
+	h.replyError(c, seq, code, msg)
 }
 
 // clipHistory 按帧预算截断。

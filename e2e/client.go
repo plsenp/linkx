@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 )
 
 const (
@@ -24,6 +25,11 @@ const (
 	cmdError         = uint16(gatewayv1.Cmd_CMD_ERROR)
 	cmdHistory       = uint16(gatewayv1.Cmd_CMD_HISTORY)
 	cmdHistoryResult = uint16(gatewayv1.Cmd_CMD_HISTORY_RESULT)
+
+	cmdExportCreate       = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE)
+	cmdExportCreateResult = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT)
+	cmdExportGet          = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET)
+	cmdExportGetResult    = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET_RESULT)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。
@@ -431,4 +437,76 @@ func mustMarshal(m proto.Message) []byte {
 		fatal("marshal", err)
 	}
 	return b
+}
+
+// createExport 建一个冷读导出任务。
+func (c *client) createExport(req *gatewayv1.ExportCreateRequest) *historyv1.ExportTask {
+	seq := c.send(cmdExportCreate, mustMarshal(req))
+	f := c.expect(cmdExportCreateResult, seq, 10*time.Second)
+	if f == nil {
+		return &historyv1.ExportTask{}
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fail("建导出任务返回错误 %v: %s", e.GetCode(), e.GetMsg())
+		return &historyv1.ExportTask{}
+	}
+	var r gatewayv1.ExportCreateResult
+	if err := proto.Unmarshal(f.Payload, &r); err != nil {
+		fail("解 ExportCreateResult: %v", err)
+	}
+	return r.GetTask()
+}
+
+// getExport 查任务状态;refresh=true 时顺带重签下载令牌。
+func (c *client) getExport(taskID string, refresh bool) *historyv1.ExportTask {
+	seq := c.send(cmdExportGet, mustMarshal(&gatewayv1.ExportGetRequest{TaskId: taskID, Refresh: refresh}))
+	f := c.expect(cmdExportGetResult, seq, 10*time.Second)
+	if f == nil {
+		return &historyv1.ExportTask{}
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fail("查导出任务返回错误 %v: %s", e.GetCode(), e.GetMsg())
+		return &historyv1.ExportTask{}
+	}
+	var r gatewayv1.ExportGetResult
+	if err := proto.Unmarshal(f.Payload, &r); err != nil {
+		fail("解 ExportGetResult: %v", err)
+	}
+	return r.GetTask()
+}
+
+// createExportErr 建任务并期望一个错误码。
+func (c *client) createExportErr(req *gatewayv1.ExportCreateRequest) gatewayv1.ErrorCode {
+	seq := c.send(cmdExportCreate, mustMarshal(req))
+	f := c.expect(cmdError, seq, 10*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("建导出任务期望错误帧,拿到 %v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}
+
+// waitExport 轮询到任务进入终态。
+func (c *client) waitExport(taskID string, timeout time.Duration) *historyv1.ExportTask {
+	deadline := time.Now().Add(timeout)
+	for {
+		tk := c.getExport(taskID, false)
+		switch tk.GetStatus() {
+		case historyv1.ExportStatus_EXPORT_STATUS_READY, historyv1.ExportStatus_EXPORT_STATUS_FAILED:
+			return tk
+		}
+		if time.Now().After(deadline) {
+			fail("等导出任务 %s 超时,最后状态 %v", taskID, tk.GetStatus())
+			return tk
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }

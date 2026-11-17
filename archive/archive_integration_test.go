@@ -576,3 +576,55 @@ func TestPurgeRemovesObjectAndWritesFloor(t *testing.T) {
 		t.Fatalf("floor = %d, want %d", floor, toSeq)
 	}
 }
+
+// ---- 冷区状态判定 ----
+
+func TestIndexOlder(t *testing.T) {
+	resetData(t)
+	idx := archive.NewIndex(testPool)
+	ctx := context.Background()
+
+	// 空库:什么都没有。
+	if st, err := idx.Older(ctx, "g:90", 100); err != nil || st != archive.OlderNone {
+		t.Fatalf("空库 = %v / %v", st, err)
+	}
+
+	// 归档一段 [1..10],锚点 11 时更早的那段在冷区。
+	mustArchive(t, "g:90", 10)
+	if st, _ := idx.Older(ctx, "g:90", 11); st != archive.OlderArchived {
+		t.Fatalf("锚点 11 应当是 archived,得到 %v", st)
+	}
+
+	// 锚点 1 时没有比它更早的:冷对象的 from_seq 是 1,不满足 < 1。
+	if st, _ := idx.Older(ctx, "g:90", 1); st != archive.OlderNone {
+		t.Fatalf("锚点 1 应当是 none,得到 %v", st)
+	}
+
+	// 锚点 0 的语义是「从最新开始」,不应该被当成「比 0 更早」。
+	if st, _ := idx.Older(ctx, "g:90", 0); st != archive.OlderNone {
+		t.Fatalf("锚点 0 应当是 none,得到 %v", st)
+	}
+}
+
+// 保留期过后的会话:对象被删、floor 留下,此时应当回 expired 而不是
+// none —— 用户要看到的是「历史已过期」,不是「到底了」。
+func TestIndexOlderExpired(t *testing.T) {
+	resetData(t)
+	mustArchive(t, "g:91", 5)
+
+	w := archive.NewWriter(testPool, testBlob, archive.Config{
+		HotWindow: testCfg.HotWindow, Retention: time.Millisecond,
+		BatchConvs: testCfg.BatchConvs,
+	}, quietLog)
+	if _, err := w.RunOnce(context.Background()); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+
+	st, err := archive.NewIndex(testPool).Older(context.Background(), "g:91", 100)
+	if err != nil {
+		t.Fatalf("older: %v", err)
+	}
+	if st != archive.OlderExpired {
+		t.Fatalf("purge 之后应当是 expired,得到 %v", st)
+	}
+}

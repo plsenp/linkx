@@ -91,6 +91,131 @@ func (Direction) EnumDescriptor() ([]byte, []int) {
 	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{0}
 }
 
+// OlderState 回答「比本页更早的那一段在哪」。
+//
+// 普通 List 只查热表。热表翻到头(has_more=false)不等于历史到头:更早的
+// 可能已经归档到对象存储,也可能已经过了保留期被删掉。这两种情况对用户的
+// 含义完全不同 —— 一个是「还能拿到,但要走另一趟」,一个是「真的没有了」。
+// 不区分的话,客户端只能显示「到底了」,而用户会以为消息丢了。
+type OlderState int32
+
+const (
+	// 没有更早的。客户端可以停止翻页。
+	//
+	// 零值取这个名字是为了满足 buf 的命名约定(枚举零值必须以 _UNSPECIFIED
+	// 结尾)。语义上它就是「没有更早的」,不是「服务端没告诉我」——服务端
+	// 一定会填这个字段。
+	OlderState_OLDER_STATE_UNSPECIFIED OlderState = 0
+	// 有更早的,在对象存储里。客户端应调 CreateExport 建一个导出任务,
+	// 拿到下载链接后取回。
+	OlderState_OLDER_STATE_ARCHIVED OlderState = 1
+	// 有过更早的,但已经超过保留期,不可恢复。客户端显示「历史已过期」。
+	OlderState_OLDER_STATE_EXPIRED OlderState = 2
+)
+
+// Enum value maps for OlderState.
+var (
+	OlderState_name = map[int32]string{
+		0: "OLDER_STATE_UNSPECIFIED",
+		1: "OLDER_STATE_ARCHIVED",
+		2: "OLDER_STATE_EXPIRED",
+	}
+	OlderState_value = map[string]int32{
+		"OLDER_STATE_UNSPECIFIED": 0,
+		"OLDER_STATE_ARCHIVED":    1,
+		"OLDER_STATE_EXPIRED":     2,
+	}
+)
+
+func (x OlderState) Enum() *OlderState {
+	p := new(OlderState)
+	*p = x
+	return p
+}
+
+func (x OlderState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (OlderState) Descriptor() protoreflect.EnumDescriptor {
+	return file_linkx_history_v1_history_proto_enumTypes[1].Descriptor()
+}
+
+func (OlderState) Type() protoreflect.EnumType {
+	return &file_linkx_history_v1_history_proto_enumTypes[1]
+}
+
+func (x OlderState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use OlderState.Descriptor instead.
+func (OlderState) EnumDescriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{1}
+}
+
+// ExportStatus 是导出任务的状态。
+//
+//	PENDING → RUNNING → READY
+//	              ↘ FAILED
+//
+// 客户端拿到 PENDING/RUNNING 应间隔 1–2 秒再查,不要忙轮询:一个任务通常
+// 几秒内完成,但打开一个 5 年的会话可能需要读多个归档对象。
+type ExportStatus int32
+
+const (
+	ExportStatus_EXPORT_STATUS_UNSPECIFIED ExportStatus = 0
+	ExportStatus_EXPORT_STATUS_PENDING     ExportStatus = 1
+	ExportStatus_EXPORT_STATUS_RUNNING     ExportStatus = 2
+	ExportStatus_EXPORT_STATUS_READY       ExportStatus = 3
+	ExportStatus_EXPORT_STATUS_FAILED      ExportStatus = 4
+)
+
+// Enum value maps for ExportStatus.
+var (
+	ExportStatus_name = map[int32]string{
+		0: "EXPORT_STATUS_UNSPECIFIED",
+		1: "EXPORT_STATUS_PENDING",
+		2: "EXPORT_STATUS_RUNNING",
+		3: "EXPORT_STATUS_READY",
+		4: "EXPORT_STATUS_FAILED",
+	}
+	ExportStatus_value = map[string]int32{
+		"EXPORT_STATUS_UNSPECIFIED": 0,
+		"EXPORT_STATUS_PENDING":     1,
+		"EXPORT_STATUS_RUNNING":     2,
+		"EXPORT_STATUS_READY":       3,
+		"EXPORT_STATUS_FAILED":      4,
+	}
+)
+
+func (x ExportStatus) Enum() *ExportStatus {
+	p := new(ExportStatus)
+	*p = x
+	return p
+}
+
+func (x ExportStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ExportStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_linkx_history_v1_history_proto_enumTypes[2].Descriptor()
+}
+
+func (ExportStatus) Type() protoreflect.EnumType {
+	return &file_linkx_history_v1_history_proto_enumTypes[2]
+}
+
+func (x ExportStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ExportStatus.Descriptor instead.
+func (ExportStatus) EnumDescriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{2}
+}
+
 // Message 是历史里的一条消息。
 //
 // 不含 conv_id:请求里已经指定了。不含 raw_offset 之类的内部排障字段 ——
@@ -266,7 +391,17 @@ type ListResponse struct {
 	// 让它为两个方向各写一套渲染逻辑,只会把这个约定散到每个客户端里。
 	Msgs []*Message `protobuf:"bytes,1,rep,name=msgs,proto3" json:"msgs,omitempty"`
 	// has_more 表示沿同一方向还有更多。
-	HasMore       bool `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	HasMore bool `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	// older 只在「热表这页没取满」时才判定 —— 取满了说明还有热的,不必
+	// 去打两次冷表查询。所以它表达的是「热表到头之后还剩什么」。
+	Older OlderState `protobuf:"varint,3,opt,name=older,proto3,enum=linkx.history.v1.OlderState" json:"older,omitempty"`
+	// gap_in_cold 只对 FORWARD 有意义:客户端带的锚点落在冷区(离线超过热
+	// 窗口),热表从自己的最早一条开始返回,中间隔着一段冷数据。
+	//
+	// 此时 msgs 可能非空,但直接交给客户端会在本地存储里留下一个 seq 空洞。
+	// 置 true 表示「先别用这批数据,去建导出任务把缺口补上」—— 补完之后
+	// 再调一次 List(FORWARD) 就会从热区边界干净地接上。
+	GapInCold     bool `protobuf:"varint,4,opt,name=gap_in_cold,json=gapInCold,proto3" json:"gap_in_cold,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -315,6 +450,495 @@ func (x *ListResponse) GetHasMore() bool {
 	return false
 }
 
+func (x *ListResponse) GetOlder() OlderState {
+	if x != nil {
+		return x.Older
+	}
+	return OlderState_OLDER_STATE_UNSPECIFIED
+}
+
+func (x *ListResponse) GetGapInCold() bool {
+	if x != nil {
+		return x.GapInCold
+	}
+	return false
+}
+
+// ExportTask 是一次冷读导出。
+//
+// 为什么是「异步任务」而不是直接返回消息:冷数据在对象存储里,一次读取
+// 可能跨几个对象、耗时到秒级。把它塞进普通的 List 会把热路径的 p99 拖垮,
+// 而且会撞上 4MB 消息上限 —— 用户想拉半年的历史时,那是个天花板。
+type ExportTask struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	TaskId string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	Status ExportStatus           `protobuf:"varint,2,opt,name=status,proto3,enum=linkx.history.v1.ExportStatus" json:"status,omitempty"`
+	// rows / bytes 是产出物的大小,只在 READY 时有意义。
+	Rows  int64 `protobuf:"varint,3,opt,name=rows,proto3" json:"rows,omitempty"`
+	Bytes int64 `protobuf:"varint,4,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	// first_seq / last_seq 是本次覆盖的闭区间,一律升序。客户端用 last_seq
+	// (BACKWARD)或 first_seq(FORWARD)作为下一个任务的锚点继续翻。
+	FirstSeq int64 `protobuf:"varint,5,opt,name=first_seq,json=firstSeq,proto3" json:"first_seq,omitempty"`
+	LastSeq  int64 `protobuf:"varint,6,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
+	// has_more_cold 表示这个区间之外还有更冷的对象没读。
+	//
+	// 单任务最多读 8 个归档对象 / 5000 条:5 年的会话一次导完要读几十个
+	// 对象、跑十几分钟,中途失败就全白费。分页拉取得慢一点,但每一步都是
+	// 可重试的。
+	HasMoreCold bool `protobuf:"varint,7,opt,name=has_more_cold,json=hasMoreCold,proto3" json:"has_more_cold,omitempty"`
+	// download_path 是相对路径,如 /v1/cold/export/<task_id>。客户端拼上
+	// 自己配置的下载端点地址。它不是完整 URL:对象存储的 endpoint 是部署
+	// 细节,不该进协议。
+	DownloadPath string `protobuf:"bytes,8,opt,name=download_path,json=downloadPath,proto3" json:"download_path,omitempty"`
+	// download_token 是下载凭证,只证明「这张票属于这个任务」,不证明
+	// 「你是谁」—— 下载端点仍会按 uid 做一次成员校验。1 小时过期,
+	// 过期后调 RefreshExport 重签。
+	DownloadToken  string `protobuf:"bytes,9,opt,name=download_token,json=downloadToken,proto3" json:"download_token,omitempty"`
+	TokenExpiresAt int64  `protobuf:"varint,10,opt,name=token_expires_at,json=tokenExpiresAt,proto3" json:"token_expires_at,omitempty"`
+	// object_expires_at 之后导出对象被删除,任务需要重建。
+	ObjectExpiresAt int64 `protobuf:"varint,11,opt,name=object_expires_at,json=objectExpiresAt,proto3" json:"object_expires_at,omitempty"`
+	// error 只在 FAILED 时有值,取值是稳定的短标识(permission_denied /
+	// cold_data_expired / ...),不是给人看的句子。
+	Error         string `protobuf:"bytes,12,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportTask) Reset() {
+	*x = ExportTask{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportTask) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportTask) ProtoMessage() {}
+
+func (x *ExportTask) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportTask.ProtoReflect.Descriptor instead.
+func (*ExportTask) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ExportTask) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *ExportTask) GetStatus() ExportStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ExportStatus_EXPORT_STATUS_UNSPECIFIED
+}
+
+func (x *ExportTask) GetRows() int64 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *ExportTask) GetBytes() int64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *ExportTask) GetFirstSeq() int64 {
+	if x != nil {
+		return x.FirstSeq
+	}
+	return 0
+}
+
+func (x *ExportTask) GetLastSeq() int64 {
+	if x != nil {
+		return x.LastSeq
+	}
+	return 0
+}
+
+func (x *ExportTask) GetHasMoreCold() bool {
+	if x != nil {
+		return x.HasMoreCold
+	}
+	return false
+}
+
+func (x *ExportTask) GetDownloadPath() string {
+	if x != nil {
+		return x.DownloadPath
+	}
+	return ""
+}
+
+func (x *ExportTask) GetDownloadToken() string {
+	if x != nil {
+		return x.DownloadToken
+	}
+	return ""
+}
+
+func (x *ExportTask) GetTokenExpiresAt() int64 {
+	if x != nil {
+		return x.TokenExpiresAt
+	}
+	return 0
+}
+
+func (x *ExportTask) GetObjectExpiresAt() int64 {
+	if x != nil {
+		return x.ObjectExpiresAt
+	}
+	return 0
+}
+
+func (x *ExportTask) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+type CreateExportRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// uid 同 ListRequest:调用方认证后填入,不接受客户端自报。
+	Uid       int64     `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	Conv      string    `protobuf:"bytes,2,opt,name=conv,proto3" json:"conv,omitempty"`
+	Direction Direction `protobuf:"varint,3,opt,name=direction,proto3,enum=linkx.history.v1.Direction" json:"direction,omitempty"`
+	// seq 是锚点,语义同 ListRequest.seq。0 表示从冷区边界开始。
+	Seq int64 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`
+	// limit 是最多导出多少条,0 取默认 500,上限 5000。
+	// 它约束的是「一个文件装多少」,不是「一次能拉多少历史」。
+	Limit         int32 `protobuf:"varint,5,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateExportRequest) Reset() {
+	*x = CreateExportRequest{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateExportRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateExportRequest) ProtoMessage() {}
+
+func (x *CreateExportRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateExportRequest.ProtoReflect.Descriptor instead.
+func (*CreateExportRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *CreateExportRequest) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+func (x *CreateExportRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *CreateExportRequest) GetDirection() Direction {
+	if x != nil {
+		return x.Direction
+	}
+	return Direction_DIRECTION_UNSPECIFIED
+}
+
+func (x *CreateExportRequest) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *CreateExportRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type CreateExportResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Task          *ExportTask            `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateExportResponse) Reset() {
+	*x = CreateExportResponse{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateExportResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateExportResponse) ProtoMessage() {}
+
+func (x *CreateExportResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateExportResponse.ProtoReflect.Descriptor instead.
+func (*CreateExportResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *CreateExportResponse) GetTask() *ExportTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
+type GetExportRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Uid           int64                  `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	TaskId        string                 `protobuf:"bytes,2,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetExportRequest) Reset() {
+	*x = GetExportRequest{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetExportRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetExportRequest) ProtoMessage() {}
+
+func (x *GetExportRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetExportRequest.ProtoReflect.Descriptor instead.
+func (*GetExportRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *GetExportRequest) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+func (x *GetExportRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+type GetExportResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Task          *ExportTask            `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetExportResponse) Reset() {
+	*x = GetExportResponse{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetExportResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetExportResponse) ProtoMessage() {}
+
+func (x *GetExportResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetExportResponse.ProtoReflect.Descriptor instead.
+func (*GetExportResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *GetExportResponse) GetTask() *ExportTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
+// RefreshExportRequest 与 GetExportRequest 字段相同,但独立定义。
+//
+// buf 的 RPC_REQUEST_RESPONSE_UNIQUE 要求每个 RPC 有自己的请求/响应类型:
+// 复用会让两个 RPC 的演进耦死 —— 将来 GetExport 加一个只读字段,RefreshExport
+// 就被迫跟着改,反之亦然。
+type RefreshExportRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Uid           int64                  `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	TaskId        string                 `protobuf:"bytes,2,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RefreshExportRequest) Reset() {
+	*x = RefreshExportRequest{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RefreshExportRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RefreshExportRequest) ProtoMessage() {}
+
+func (x *RefreshExportRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RefreshExportRequest.ProtoReflect.Descriptor instead.
+func (*RefreshExportRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *RefreshExportRequest) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+func (x *RefreshExportRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+type RefreshExportResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Task          *ExportTask            `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RefreshExportResponse) Reset() {
+	*x = RefreshExportResponse{}
+	mi := &file_linkx_history_v1_history_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RefreshExportResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RefreshExportResponse) ProtoMessage() {}
+
+func (x *RefreshExportResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_history_v1_history_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RefreshExportResponse.ProtoReflect.Descriptor instead.
+func (*RefreshExportResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_history_v1_history_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RefreshExportResponse) GetTask() *ExportTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
 var File_linkx_history_v1_history_proto protoreflect.FileDescriptor
 
 const file_linkx_history_v1_history_proto_rawDesc = "" +
@@ -331,16 +955,65 @@ const file_linkx_history_v1_history_proto_rawDesc = "" +
 	"\x04conv\x18\x02 \x01(\tR\x04conv\x129\n" +
 	"\tdirection\x18\x03 \x01(\x0e2\x1b.linkx.history.v1.DirectionR\tdirection\x12\x10\n" +
 	"\x03seq\x18\x04 \x01(\x03R\x03seq\x12\x14\n" +
-	"\x05limit\x18\x05 \x01(\x05R\x05limit\"X\n" +
+	"\x05limit\x18\x05 \x01(\x05R\x05limit\"\xac\x01\n" +
 	"\fListResponse\x12-\n" +
 	"\x04msgs\x18\x01 \x03(\v2\x19.linkx.history.v1.MessageR\x04msgs\x12\x19\n" +
-	"\bhas_more\x18\x02 \x01(\bR\ahasMore*U\n" +
+	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x122\n" +
+	"\x05older\x18\x03 \x01(\x0e2\x1c.linkx.history.v1.OlderStateR\x05older\x12\x1e\n" +
+	"\vgap_in_cold\x18\x04 \x01(\bR\tgapInCold\"\x9b\x03\n" +
+	"\n" +
+	"ExportTask\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x126\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x1e.linkx.history.v1.ExportStatusR\x06status\x12\x12\n" +
+	"\x04rows\x18\x03 \x01(\x03R\x04rows\x12\x14\n" +
+	"\x05bytes\x18\x04 \x01(\x03R\x05bytes\x12\x1b\n" +
+	"\tfirst_seq\x18\x05 \x01(\x03R\bfirstSeq\x12\x19\n" +
+	"\blast_seq\x18\x06 \x01(\x03R\alastSeq\x12\"\n" +
+	"\rhas_more_cold\x18\a \x01(\bR\vhasMoreCold\x12#\n" +
+	"\rdownload_path\x18\b \x01(\tR\fdownloadPath\x12%\n" +
+	"\x0edownload_token\x18\t \x01(\tR\rdownloadToken\x12(\n" +
+	"\x10token_expires_at\x18\n" +
+	" \x01(\x03R\x0etokenExpiresAt\x12*\n" +
+	"\x11object_expires_at\x18\v \x01(\x03R\x0fobjectExpiresAt\x12\x14\n" +
+	"\x05error\x18\f \x01(\tR\x05error\"\x9e\x01\n" +
+	"\x13CreateExportRequest\x12\x10\n" +
+	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x12\n" +
+	"\x04conv\x18\x02 \x01(\tR\x04conv\x129\n" +
+	"\tdirection\x18\x03 \x01(\x0e2\x1b.linkx.history.v1.DirectionR\tdirection\x12\x10\n" +
+	"\x03seq\x18\x04 \x01(\x03R\x03seq\x12\x14\n" +
+	"\x05limit\x18\x05 \x01(\x05R\x05limit\"H\n" +
+	"\x14CreateExportResponse\x120\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task\"=\n" +
+	"\x10GetExportRequest\x12\x10\n" +
+	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x17\n" +
+	"\atask_id\x18\x02 \x01(\tR\x06taskId\"E\n" +
+	"\x11GetExportResponse\x120\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task\"A\n" +
+	"\x14RefreshExportRequest\x12\x10\n" +
+	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x17\n" +
+	"\atask_id\x18\x02 \x01(\tR\x06taskId\"I\n" +
+	"\x15RefreshExportResponse\x120\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task*U\n" +
 	"\tDirection\x12\x19\n" +
 	"\x15DIRECTION_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12DIRECTION_BACKWARD\x10\x01\x12\x15\n" +
-	"\x11DIRECTION_FORWARD\x10\x022W\n" +
+	"\x11DIRECTION_FORWARD\x10\x02*\\\n" +
+	"\n" +
+	"OlderState\x12\x1b\n" +
+	"\x17OLDER_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14OLDER_STATE_ARCHIVED\x10\x01\x12\x17\n" +
+	"\x13OLDER_STATE_EXPIRED\x10\x02*\x96\x01\n" +
+	"\fExportStatus\x12\x1d\n" +
+	"\x19EXPORT_STATUS_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15EXPORT_STATUS_PENDING\x10\x01\x12\x19\n" +
+	"\x15EXPORT_STATUS_RUNNING\x10\x02\x12\x17\n" +
+	"\x13EXPORT_STATUS_READY\x10\x03\x12\x18\n" +
+	"\x14EXPORT_STATUS_FAILED\x10\x042\xee\x02\n" +
 	"\x0eHistoryService\x12E\n" +
-	"\x04List\x12\x1d.linkx.history.v1.ListRequest\x1a\x1e.linkx.history.v1.ListResponseB:Z8github.com/plsenp/linkx/proto/linkx/history/v1;historyv1b\x06proto3"
+	"\x04List\x12\x1d.linkx.history.v1.ListRequest\x1a\x1e.linkx.history.v1.ListResponse\x12]\n" +
+	"\fCreateExport\x12%.linkx.history.v1.CreateExportRequest\x1a&.linkx.history.v1.CreateExportResponse\x12T\n" +
+	"\tGetExport\x12\".linkx.history.v1.GetExportRequest\x1a#.linkx.history.v1.GetExportResponse\x12`\n" +
+	"\rRefreshExport\x12&.linkx.history.v1.RefreshExportRequest\x1a'.linkx.history.v1.RefreshExportResponseB:Z8github.com/plsenp/linkx/proto/linkx/history/v1;historyv1b\x06proto3"
 
 var (
 	file_linkx_history_v1_history_proto_rawDescOnce sync.Once
@@ -354,24 +1027,45 @@ func file_linkx_history_v1_history_proto_rawDescGZIP() []byte {
 	return file_linkx_history_v1_history_proto_rawDescData
 }
 
-var file_linkx_history_v1_history_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_linkx_history_v1_history_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_linkx_history_v1_history_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_linkx_history_v1_history_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_linkx_history_v1_history_proto_goTypes = []any{
-	(Direction)(0),       // 0: linkx.history.v1.Direction
-	(*Message)(nil),      // 1: linkx.history.v1.Message
-	(*ListRequest)(nil),  // 2: linkx.history.v1.ListRequest
-	(*ListResponse)(nil), // 3: linkx.history.v1.ListResponse
+	(Direction)(0),                // 0: linkx.history.v1.Direction
+	(OlderState)(0),               // 1: linkx.history.v1.OlderState
+	(ExportStatus)(0),             // 2: linkx.history.v1.ExportStatus
+	(*Message)(nil),               // 3: linkx.history.v1.Message
+	(*ListRequest)(nil),           // 4: linkx.history.v1.ListRequest
+	(*ListResponse)(nil),          // 5: linkx.history.v1.ListResponse
+	(*ExportTask)(nil),            // 6: linkx.history.v1.ExportTask
+	(*CreateExportRequest)(nil),   // 7: linkx.history.v1.CreateExportRequest
+	(*CreateExportResponse)(nil),  // 8: linkx.history.v1.CreateExportResponse
+	(*GetExportRequest)(nil),      // 9: linkx.history.v1.GetExportRequest
+	(*GetExportResponse)(nil),     // 10: linkx.history.v1.GetExportResponse
+	(*RefreshExportRequest)(nil),  // 11: linkx.history.v1.RefreshExportRequest
+	(*RefreshExportResponse)(nil), // 12: linkx.history.v1.RefreshExportResponse
 }
 var file_linkx_history_v1_history_proto_depIdxs = []int32{
-	0, // 0: linkx.history.v1.ListRequest.direction:type_name -> linkx.history.v1.Direction
-	1, // 1: linkx.history.v1.ListResponse.msgs:type_name -> linkx.history.v1.Message
-	2, // 2: linkx.history.v1.HistoryService.List:input_type -> linkx.history.v1.ListRequest
-	3, // 3: linkx.history.v1.HistoryService.List:output_type -> linkx.history.v1.ListResponse
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0,  // 0: linkx.history.v1.ListRequest.direction:type_name -> linkx.history.v1.Direction
+	3,  // 1: linkx.history.v1.ListResponse.msgs:type_name -> linkx.history.v1.Message
+	1,  // 2: linkx.history.v1.ListResponse.older:type_name -> linkx.history.v1.OlderState
+	2,  // 3: linkx.history.v1.ExportTask.status:type_name -> linkx.history.v1.ExportStatus
+	0,  // 4: linkx.history.v1.CreateExportRequest.direction:type_name -> linkx.history.v1.Direction
+	6,  // 5: linkx.history.v1.CreateExportResponse.task:type_name -> linkx.history.v1.ExportTask
+	6,  // 6: linkx.history.v1.GetExportResponse.task:type_name -> linkx.history.v1.ExportTask
+	6,  // 7: linkx.history.v1.RefreshExportResponse.task:type_name -> linkx.history.v1.ExportTask
+	4,  // 8: linkx.history.v1.HistoryService.List:input_type -> linkx.history.v1.ListRequest
+	7,  // 9: linkx.history.v1.HistoryService.CreateExport:input_type -> linkx.history.v1.CreateExportRequest
+	9,  // 10: linkx.history.v1.HistoryService.GetExport:input_type -> linkx.history.v1.GetExportRequest
+	11, // 11: linkx.history.v1.HistoryService.RefreshExport:input_type -> linkx.history.v1.RefreshExportRequest
+	5,  // 12: linkx.history.v1.HistoryService.List:output_type -> linkx.history.v1.ListResponse
+	8,  // 13: linkx.history.v1.HistoryService.CreateExport:output_type -> linkx.history.v1.CreateExportResponse
+	10, // 14: linkx.history.v1.HistoryService.GetExport:output_type -> linkx.history.v1.GetExportResponse
+	12, // 15: linkx.history.v1.HistoryService.RefreshExport:output_type -> linkx.history.v1.RefreshExportResponse
+	12, // [12:16] is the sub-list for method output_type
+	8,  // [8:12] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_linkx_history_v1_history_proto_init() }
@@ -384,8 +1078,8 @@ func file_linkx_history_v1_history_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_history_v1_history_proto_rawDesc), len(file_linkx_history_v1_history_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   3,
+			NumEnums:      3,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

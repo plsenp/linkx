@@ -62,6 +62,26 @@ message ListRequest {
   int32 limit = 5;
 }
 
+// OlderState 回答「比本页更早的那一段在哪」。
+//
+// 普通 List 只查热表。热表翻到头(has_more=false)不等于历史到头:更早的
+// 可能已经归档到对象存储,也可能已经过了保留期被删掉。这两种情况对用户的
+// 含义完全不同 —— 一个是「还能拿到,但要走另一趟」,一个是「真的没有了」。
+// 不区分的话,客户端只能显示「到底了」,而用户会以为消息丢了。
+enum OlderState {
+  // 没有更早的。客户端可以停止翻页。
+  //
+  // 零值取这个名字是为了满足 buf 的命名约定(枚举零值必须以 _UNSPECIFIED
+  // 结尾)。语义上它就是「没有更早的」,不是「服务端没告诉我」——服务端
+  // 一定会填这个字段。
+  OLDER_STATE_UNSPECIFIED = 0;
+  // 有更早的,在对象存储里。客户端应调 CreateExport 建一个导出任务,
+  // 拿到下载链接后取回。
+  OLDER_STATE_ARCHIVED = 1;
+  // 有过更早的,但已经超过保留期,不可恢复。客户端显示「历史已过期」。
+  OLDER_STATE_EXPIRED = 2;
+}
+
 message ListResponse {
   // msgs 一律按 seq 升序排列,与 direction 无关。
   //
@@ -70,6 +90,107 @@ message ListResponse {
   repeated Message msgs = 1;
   // has_more 表示沿同一方向还有更多。
   bool has_more = 2;
+  // older 只在「热表这页没取满」时才判定 —— 取满了说明还有热的,不必
+  // 去打两次冷表查询。所以它表达的是「热表到头之后还剩什么」。
+  OlderState older = 3;
+  // gap_in_cold 只对 FORWARD 有意义:客户端带的锚点落在冷区(离线超过热
+  // 窗口),热表从自己的最早一条开始返回,中间隔着一段冷数据。
+  //
+  // 此时 msgs 可能非空,但直接交给客户端会在本地存储里留下一个 seq 空洞。
+  // 置 true 表示「先别用这批数据,去建导出任务把缺口补上」—— 补完之后
+  // 再调一次 List(FORWARD) 就会从热区边界干净地接上。
+  bool gap_in_cold = 4;
+}
+
+// ExportStatus 是导出任务的状态。
+//
+//	PENDING → RUNNING → READY
+//	              ↘ FAILED
+//
+// 客户端拿到 PENDING/RUNNING 应间隔 1–2 秒再查,不要忙轮询:一个任务通常
+// 几秒内完成,但打开一个 5 年的会话可能需要读多个归档对象。
+enum ExportStatus {
+  EXPORT_STATUS_UNSPECIFIED = 0;
+  EXPORT_STATUS_PENDING = 1;
+  EXPORT_STATUS_RUNNING = 2;
+  EXPORT_STATUS_READY = 3;
+  EXPORT_STATUS_FAILED = 4;
+}
+
+// ExportTask 是一次冷读导出。
+//
+// 为什么是「异步任务」而不是直接返回消息:冷数据在对象存储里,一次读取
+// 可能跨几个对象、耗时到秒级。把它塞进普通的 List 会把热路径的 p99 拖垮,
+// 而且会撞上 4MB 消息上限 —— 用户想拉半年的历史时,那是个天花板。
+message ExportTask {
+  string task_id = 1;
+  ExportStatus status = 2;
+  // rows / bytes 是产出物的大小,只在 READY 时有意义。
+  int64 rows = 3;
+  int64 bytes = 4;
+  // first_seq / last_seq 是本次覆盖的闭区间,一律升序。客户端用 last_seq
+  // (BACKWARD)或 first_seq(FORWARD)作为下一个任务的锚点继续翻。
+  int64 first_seq = 5;
+  int64 last_seq = 6;
+  // has_more_cold 表示这个区间之外还有更冷的对象没读。
+  //
+  // 单任务最多读 8 个归档对象 / 5000 条:5 年的会话一次导完要读几十个
+  // 对象、跑十几分钟,中途失败就全白费。分页拉取得慢一点,但每一步都是
+  // 可重试的。
+  bool has_more_cold = 7;
+  // download_path 是相对路径,如 /v1/cold/export/<task_id>。客户端拼上
+  // 自己配置的下载端点地址。它不是完整 URL:对象存储的 endpoint 是部署
+  // 细节,不该进协议。
+  string download_path = 8;
+  // download_token 是下载凭证,只证明「这张票属于这个任务」,不证明
+  // 「你是谁」—— 下载端点仍会按 uid 做一次成员校验。1 小时过期,
+  // 过期后调 RefreshExport 重签。
+  string download_token = 9;
+  int64 token_expires_at = 10;
+  // object_expires_at 之后导出对象被删除,任务需要重建。
+  int64 object_expires_at = 11;
+  // error 只在 FAILED 时有值,取值是稳定的短标识(permission_denied /
+  // cold_data_expired / ...),不是给人看的句子。
+  string error = 12;
+}
+
+message CreateExportRequest {
+  // uid 同 ListRequest:调用方认证后填入,不接受客户端自报。
+  int64 uid = 1;
+  string conv = 2;
+  Direction direction = 3;
+  // seq 是锚点,语义同 ListRequest.seq。0 表示从冷区边界开始。
+  int64 seq = 4;
+  // limit 是最多导出多少条,0 取默认 500,上限 5000。
+  // 它约束的是「一个文件装多少」,不是「一次能拉多少历史」。
+  int32 limit = 5;
+}
+
+message CreateExportResponse {
+  ExportTask task = 1;
+}
+
+message GetExportRequest {
+  int64 uid = 1;
+  string task_id = 2;
+}
+
+message GetExportResponse {
+  ExportTask task = 1;
+}
+
+// RefreshExportRequest 与 GetExportRequest 字段相同,但独立定义。
+//
+// buf 的 RPC_REQUEST_RESPONSE_UNIQUE 要求每个 RPC 有自己的请求/响应类型:
+// 复用会让两个 RPC 的演进耦死 —— 将来 GetExport 加一个只读字段,RefreshExport
+// 就被迫跟着改,反之亦然。
+message RefreshExportRequest {
+  int64 uid = 1;
+  string task_id = 2;
+}
+
+message RefreshExportResponse {
+  ExportTask task = 1;
 }
 
 service HistoryService {
@@ -82,4 +203,24 @@ service HistoryService {
   // 失败语义:gRPC status 表示查询失败(可重试)或拒绝(不可重试),没有
   // "部分成功"这种结果。
   rpc List(ListRequest) returns (ListResponse);
+
+  // CreateExport 建一个冷读导出任务。
+  //
+  // 调用时机:List 返回 older=ARCHIVED。服务端会做 10 分钟去重,同参数的
+  // 重复调用返回同一个任务,客户端重试不会刷出一堆等价任务。
+  //
+  // 权限同 List。权限被拒时返回 PermissionDenied,不建任务。
+  rpc CreateExport(CreateExportRequest) returns (CreateExportResponse);
+
+  // GetExport 查任务状态。客户端每 1–2 秒轮询一次。
+  //
+  // 任务不属于 uid 时返回 PermissionDenied:task_id 会出现在客户端日志里,
+  // 把它当成能力凭证等于把别人的历史导出链接泄露出去。
+  rpc GetExport(GetExportRequest) returns (GetExportResponse);
+
+  // RefreshExport 给已就绪的任务重签下载令牌。
+  //
+  // 令牌 1 小时过期。重签而不是把 TTL 调长:长时间有效的令牌一旦泄漏,
+  // 窗口也同样长。
+  rpc RefreshExport(RefreshExportRequest) returns (RefreshExportResponse);
 }

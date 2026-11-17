@@ -29,7 +29,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	HistoryService_List_FullMethodName = "/linkx.history.v1.HistoryService/List"
+	HistoryService_List_FullMethodName          = "/linkx.history.v1.HistoryService/List"
+	HistoryService_CreateExport_FullMethodName  = "/linkx.history.v1.HistoryService/CreateExport"
+	HistoryService_GetExport_FullMethodName     = "/linkx.history.v1.HistoryService/GetExport"
+	HistoryService_RefreshExport_FullMethodName = "/linkx.history.v1.HistoryService/RefreshExport"
 )
 
 // HistoryServiceClient is the client API for HistoryService service.
@@ -45,6 +48,23 @@ type HistoryServiceClient interface {
 	// 失败语义:gRPC status 表示查询失败(可重试)或拒绝(不可重试),没有
 	// "部分成功"这种结果。
 	List(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListResponse, error)
+	// CreateExport 建一个冷读导出任务。
+	//
+	// 调用时机:List 返回 older=ARCHIVED。服务端会做 10 分钟去重,同参数的
+	// 重复调用返回同一个任务,客户端重试不会刷出一堆等价任务。
+	//
+	// 权限同 List。权限被拒时返回 PermissionDenied,不建任务。
+	CreateExport(ctx context.Context, in *CreateExportRequest, opts ...grpc.CallOption) (*CreateExportResponse, error)
+	// GetExport 查任务状态。客户端每 1–2 秒轮询一次。
+	//
+	// 任务不属于 uid 时返回 PermissionDenied:task_id 会出现在客户端日志里,
+	// 把它当成能力凭证等于把别人的历史导出链接泄露出去。
+	GetExport(ctx context.Context, in *GetExportRequest, opts ...grpc.CallOption) (*GetExportResponse, error)
+	// RefreshExport 给已就绪的任务重签下载令牌。
+	//
+	// 令牌 1 小时过期。重签而不是把 TTL 调长:长时间有效的令牌一旦泄漏,
+	// 窗口也同样长。
+	RefreshExport(ctx context.Context, in *RefreshExportRequest, opts ...grpc.CallOption) (*RefreshExportResponse, error)
 }
 
 type historyServiceClient struct {
@@ -65,6 +85,36 @@ func (c *historyServiceClient) List(ctx context.Context, in *ListRequest, opts .
 	return out, nil
 }
 
+func (c *historyServiceClient) CreateExport(ctx context.Context, in *CreateExportRequest, opts ...grpc.CallOption) (*CreateExportResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateExportResponse)
+	err := c.cc.Invoke(ctx, HistoryService_CreateExport_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *historyServiceClient) GetExport(ctx context.Context, in *GetExportRequest, opts ...grpc.CallOption) (*GetExportResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetExportResponse)
+	err := c.cc.Invoke(ctx, HistoryService_GetExport_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *historyServiceClient) RefreshExport(ctx context.Context, in *RefreshExportRequest, opts ...grpc.CallOption) (*RefreshExportResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RefreshExportResponse)
+	err := c.cc.Invoke(ctx, HistoryService_RefreshExport_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // HistoryServiceServer is the server API for HistoryService service.
 // All implementations must embed UnimplementedHistoryServiceServer
 // for forward compatibility.
@@ -78,6 +128,23 @@ type HistoryServiceServer interface {
 	// 失败语义:gRPC status 表示查询失败(可重试)或拒绝(不可重试),没有
 	// "部分成功"这种结果。
 	List(context.Context, *ListRequest) (*ListResponse, error)
+	// CreateExport 建一个冷读导出任务。
+	//
+	// 调用时机:List 返回 older=ARCHIVED。服务端会做 10 分钟去重,同参数的
+	// 重复调用返回同一个任务,客户端重试不会刷出一堆等价任务。
+	//
+	// 权限同 List。权限被拒时返回 PermissionDenied,不建任务。
+	CreateExport(context.Context, *CreateExportRequest) (*CreateExportResponse, error)
+	// GetExport 查任务状态。客户端每 1–2 秒轮询一次。
+	//
+	// 任务不属于 uid 时返回 PermissionDenied:task_id 会出现在客户端日志里,
+	// 把它当成能力凭证等于把别人的历史导出链接泄露出去。
+	GetExport(context.Context, *GetExportRequest) (*GetExportResponse, error)
+	// RefreshExport 给已就绪的任务重签下载令牌。
+	//
+	// 令牌 1 小时过期。重签而不是把 TTL 调长:长时间有效的令牌一旦泄漏,
+	// 窗口也同样长。
+	RefreshExport(context.Context, *RefreshExportRequest) (*RefreshExportResponse, error)
 	mustEmbedUnimplementedHistoryServiceServer()
 }
 
@@ -90,6 +157,15 @@ type UnimplementedHistoryServiceServer struct{}
 
 func (UnimplementedHistoryServiceServer) List(context.Context, *ListRequest) (*ListResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method List not implemented")
+}
+func (UnimplementedHistoryServiceServer) CreateExport(context.Context, *CreateExportRequest) (*CreateExportResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateExport not implemented")
+}
+func (UnimplementedHistoryServiceServer) GetExport(context.Context, *GetExportRequest) (*GetExportResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetExport not implemented")
+}
+func (UnimplementedHistoryServiceServer) RefreshExport(context.Context, *RefreshExportRequest) (*RefreshExportResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RefreshExport not implemented")
 }
 func (UnimplementedHistoryServiceServer) mustEmbedUnimplementedHistoryServiceServer() {}
 func (UnimplementedHistoryServiceServer) testEmbeddedByValue()                        {}
@@ -130,6 +206,60 @@ func _HistoryService_List_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _HistoryService_CreateExport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateExportRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).CreateExport(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HistoryService_CreateExport_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).CreateExport(ctx, req.(*CreateExportRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HistoryService_GetExport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetExportRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).GetExport(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HistoryService_GetExport_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).GetExport(ctx, req.(*GetExportRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HistoryService_RefreshExport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RefreshExportRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).RefreshExport(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HistoryService_RefreshExport_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).RefreshExport(ctx, req.(*RefreshExportRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // HistoryService_ServiceDesc is the grpc.ServiceDesc for HistoryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -140,6 +270,18 @@ var HistoryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "List",
 			Handler:    _HistoryService_List_Handler,
+		},
+		{
+			MethodName: "CreateExport",
+			Handler:    _HistoryService_CreateExport_Handler,
+		},
+		{
+			MethodName: "GetExport",
+			Handler:    _HistoryService_GetExport_Handler,
+		},
+		{
+			MethodName: "RefreshExport",
+			Handler:    _HistoryService_RefreshExport_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

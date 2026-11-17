@@ -36,6 +36,10 @@ const (
 	uidCarol = 1003
 
 	convID = "g:e2e"
+
+	// 冷数据下载端点的地址。它是部署配置,不属于协议 —— 服务端只下发
+	// 相对路径,客户端自己拼。
+	coldBaseURL = "http://127.0.0.1:9095"
 )
 
 var failed int
@@ -44,6 +48,8 @@ func main() {
 	hold := flag.Duration("hold", 0, "只认证并保持连接这么久,用于观察在线状态")
 	multi := flag.Bool("multi", false, "多网关 + 崩溃场景套件(形态 B 拓扑,必须先 reset.sh)")
 	rebal := flag.Bool("rebalance", false, "消费组扩缩容套件(形态 B 拓扑,必须先 reset.sh)")
+	arc := flag.Bool("archive", false, "归档与冷读套件(需要 -pg,必须先 reset.sh)")
+	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
 		holdConn(*hold)
@@ -57,6 +63,12 @@ func main() {
 	}
 	if *rebal {
 		if !runRebalance() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *arc {
+		if !runArchive(*pgDSN) {
 			os.Exit(1)
 		}
 		return

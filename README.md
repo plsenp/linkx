@@ -602,6 +602,7 @@ go test -race ./...
 - [`sequencer/HANDOVER.md`](sequencer/HANDOVER.md):定序模块的心智模型、易踩点、运维手册。
 - [`sequencer/README.md`](sequencer/README.md):九条不变量与代码位置对照。
 - [`gateway/README.md`](gateway/README.md):接入协议与装配。
+- [`store/PARTITIONING.md`](store/PARTITIONING.md):`conv_msg` 的分区与归档设计(未实施)。
 - [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
 
 ## 工作区

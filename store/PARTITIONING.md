@@ -1,174 +1,197 @@
 # conv_msg 的分区与归档
 
-> 状态：**设计，未实施**。实施前需要先拍板第 8 节的几个问题。
-> 涉及：`migrations/0007`、`store/`、新增 `archive/` 与 `cmd/archiver`、`history/`（零改动）。
+> 状态：**设计 v2，未实施**。2026-11-17 决策：热 90 天、冷 5 年、归档器默认关、
+> 冷数据进对象存储、冷读是独立流程（普通历史只读热表）。
+> 涉及：`migrations/0007`、`store/`、新增 `archive/` 与 `cmd/archiver`、
+> `history/`（新增冷读 RPC）、`gateway/`（新增帧命令）。
 
 ## 0. 结论
 
 | 项 | 决定 |
 |---|---|
-| 热表 `conv_msg` | `PARTITION BY HASH (conv_id)`，64 个分区 |
-| 冷表 `conv_msg_cold` | `PARTITION BY RANGE (ts)`，按月分区 |
-| 归档器 | 独立进程 / core 内嵌（`archive.enabled`，**默认关**） |
-| 搬迁粒度 | 单批 5000 行，`DELETE ... RETURNING` 与 `INSERT` 同事务 |
-| 读路径 | 路由放在 `store.Store` 内部；`history.Service` 的 `Loader` 接口不变 |
-| 归档水位 | 默认 90 天（`hot_window`），必须远大于 Kafka 保留期 |
+| 热表 `conv_msg` | `PARTITION BY HASH (conv_id)`，64 分区 |
+| 热窗口 | **滑动** 90 天 + 月对齐封存（实际热区 90–121 天，见第 3 节） |
+| 冷存储 | **对象存储**（S3 兼容），每会话每月一个压缩对象 |
+| 冷索引 | PG 两张小表：`conv_msg_cold_index`（活对象）+ `conv_msg_cold_floor`（已清理的水位） |
+| 归档器 | 独立进程 / core 内嵌，`archive.enabled` **默认 false** |
+| 保留 | 冷数据 5 年，到期删对象 + 删索引 + 写 floor |
+| 普通历史 | **只查热表**，单表单语句；响应带 `older` 状态 |
+| 冷读 | 独立 RPC `LoadCold` + 独立帧命令，不进普通翻页 |
 
 ## 1. 约束：代码里已经定死的事实
 
-**F1 所有读都是「会话 + seq 范围」。** 三个查询（`LoadMsgRange` / `LoadMsgAfter` / `LoadMsg`）加 `MaxMsgSeq`，条件永远是 `conv_id = ? AND seq ? ?`，没有跨会话、没有按时间查。这是分区键选择的第一依据：分区裁剪必须发生在 `conv_id` 上。
+**F1 所有读都是「会话 + seq 范围」。** 三个查询（`LoadMsgRange` / `LoadMsgAfter` / `LoadMsg`）加 `MaxMsgSeq`，条件永远是 `conv_id = ? AND seq ? ?`。分区裁剪必须发生在 `conv_id` 上。
 
-**F2 写的幂等靠 `ON CONFLICT (conv_id, seq)`。** store 用 unnest 批量插 500 行一条语句，重复消费同一条记录必须仍然去重。**去重语义是表契约的一部分，分区方案不能削弱它。**
+**F2 写的幂等靠 `ON CONFLICT (conv_id, seq)`。** unnest 批量插 500 行一条语句，重复消费必须仍然去重。**去重是表契约，分区方案不能削弱它。**
 
-**F3 `ts` 是 raw 的 LogAppendTime（broker 墙钟 ms），同一会话内 seq 序 == ts 序。** 依据：同一 conv 的消息进同一个 raw 分区（key = conv_id），LogAppendTime 在分区内单调；sequencer 按消费顺序分配 seq。这条性质是冷热两段能简单拼接的前提。
+**F3 `ts` 是 raw 的 LogAppendTime（broker 墙钟 ms），同一会话内 seq 序 == ts 序。** 同一 conv 的消息进同一个 raw 分区，LogAppendTime 分区内单调；sequencer 按消费顺序分配 seq。
 
-**F4 Kafka 保留 3 天，就是重放窗口。** 3 天之前的记录不可能再被投递一次，因此「从热表移走」不破坏去重。**不变量：`hot_window` 必须远大于 Kafka 保留期**（90d vs 3d）。反过来——如果 hot_window 短于保留期，被归档的记录重放时会在热表里重新插入一份，冷热两处重复。
+**F4 Kafka 保留 3 天，就是重放窗口。** **不变量：`hot_window` 必须远大于 Kafka 保留期。** 否则被归档的记录重放时会在热表重新插入一份，冷热两处重复。（90d vs 3d，安全。）
 
-**F5 PostgreSQL 的硬约束：唯一约束必须包含全部分区键列。** 这一条直接决定了下面一半的取舍。
+**F5 PG 的唯一约束必须包含全部分区键列。**
 
-## 2. 决策一：热表按 `HASH (conv_id)`
-
-**为什么不是按时间分区：**
+## 2. 热表按 `HASH (conv_id)`
 
 | 方案 | 否决理由 |
 |---|---|
-| `RANGE (ts)` 一级 | ① F1 下查询不裁剪：翻页按 seq 不按 ts，每次扫全部月分区；② F5 下 PK 必须变成 `(conv_id, seq, ts)`，`ON CONFLICT (conv_id, seq)` 直接不可用（PG 报 "no unique constraint matching"），幂等被削弱成三列去重 |
-| `HASH (conv_id)` + `RANGE (ts)` 二级 | 同样死在 ②：分区键含 ts，PK 仍要带 ts。另外 64 桶 × 12 月 = 768 个分区，DDL 与 vacuum 单元爆炸，换来的「按月 DROP」用冷热两表就能做到，且冷表不用背 64 倍分区 |
-| `LIST` 分桶 + 应用传 `bucket` 列 | PG 原生 `HASH (conv_id)` 已经从 `conv_id` 直接裁剪，不需要应用多算一个桶、多传一列 |
-| 不分区，定期 `DELETE` | 没有可 `DROP` 的单元；整表膨胀、vacuum 粒度是整表；索引回收慢。分区至少把维护单位切成 64 份 |
+| `RANGE (ts)` 一级 | ① F1 下不裁剪：翻页按 seq 不按 ts，每次扫全部月分区；② F5 下 PK 变 `(conv_id, seq, ts)`，`ON CONFLICT (conv_id, seq)` 不可用，去重被削弱 |
+| `HASH + RANGE` 二级 | 同样死在 ②（分区键含 ts）。且 64×月数 个分区，DDL/vacuum 单元爆炸 |
+| `LIST` 桶 + 应用传 bucket | PG 原生 HASH 已从 `conv_id` 直接裁剪，不需要应用多传一列 |
 
-**HASH 方案的正收益：**
+HASH 的正收益：裁剪到 1 个分区；PK 原样合法，同一会话全在一处分区，**唯一性是真全局唯一**。代价：模数不可原地改，64 是押注（撑到「90 天热数据 ≤ 5TB」，再大按 conv 分库）。
 
-- F1：`conv_id = ?` 恒定裁剪到 **1 个分区**，主键范围扫描，与单表等价。
-- F5：`conv_id` 就是分区键，`PRIMARY KEY (conv_id, seq)` 合法，`ON CONFLICT (conv_id, seq)` 原样可用。同一个会话的全部行必然落在同一个分区里，唯一性就是全局唯一性——不是「近似」。
-- 维护单位从 1 张巨表变成 64 份：归档按分区循环，每批的锁与 WAL 只碰一个分区。
+## 3. 窗口语义：滑动，不是 90 天整块切换
 
-**代价（诚实记录）：**
+**这是对「第 91 天拉最近 7 天会跨表」这个疑问的回答。**
 
-- 模数**一经建表不可原地改**。64 是押注：单 PG 撑到「90 天热数据 ≤ 5TB」为止；再大一个数量级，答案是按 conv 分库，而不是在单库里加分区。选 64 而不是 128/256 的理由见第 6 节。
-- 哈希分区无法 `DROP` 单个时间段——这正是冷表存在的理由。
+如果窗口是「90 天一块、到期整块归档」：第 91 天时第 1–90 天整体进了冷区，最近的 7 天（84–91）横跨两块——确实会跨。**这个实现方式是错的，不要用。**
 
-## 3. 决策二：归档 = 冷热两表，同库
+实际语义是两条：
 
-**为什么不是「热表内直接 DELETE 旧行」：** 能删，但没有 DROP 单元，删几亿行意味着持续的 WAL 与 vacuum 压力，索引膨胀只能靠 REINDEX 回收。冷表按月分区后，长期保留期满时 `DROP PARTITION` 是 O(1)。
+1. **滑动边界**：每次归档运行算 `cutoff = now - 90d`，只动 `ts < cutoff` 的行。边界每天前移，从不跳跃。
+2. **月对齐封存**：归档粒度是「自然月」，只有**整个月都早于 cutoff** 才封存。今天是 11 月 17 日、cutoff 是 8 月 19 日，则 7 月及以前封存，8 月 1 日起全部留在热表——热区实际是 90–121 天。
 
-**为什么冷表必须同库：** 搬迁是「DELETE 热 + INSERT 冷」，同库同事务保证**原子**——提交瞬间，一行要么在热、要么在冷，读路径不存在两处都看不到的窗口。跨库/冷存储就退化成两阶段（先写冷 → 确认 → 再删热），读路径要容忍短暂重复并做去重。这个代价不值得在现阶段付。
+所以在第 91 天拉最近 7 天，**必然全部在热表**：边界永远不早于 90 天前，而月对齐只会让边界更靠后。跨介质只发生在「往回翻超过 ~90 天」——那正是「走另一条流程」的场景，是显式的客户端动作，不是普通翻页的意外。
 
-**冷表结构：**
+**归档进度落后不产生空洞。** 某行 `ts < cutoff` 但归档器还没搬到它，它就还在热表——热表是权威，冷索引是补充。任何时刻「这行在哪」由索引表是否存在对应对象决定，而索引行与热表删除在同一个 PG 事务里提交（第 6 节），不存在两边都没有的瞬间。
 
-- `PARTITION BY RANGE (ts)`，月分区（`conv_msg_cold_2026_11`）。
-- 主键 `(conv_id, seq, ts)`：`ts` 在键里是 F5 的要求；`(conv_id, seq)` 前缀服务唯一的查询形态。冷表不需要去重（重放窗口只有 3 天，冷数据早超出），PK 只用于索引。
-- **列裁剪**：去掉 `raw_offset`（raw 3 天就删了，冷表里留着是 8B/行的死重），加 `archived_ts`（归档时间，排查「这行什么时候搬的」用）。`stored_ts` 保留。
-- 冷表可以放独立的 tablespace（便宜盘），但不分库。先不做，留作成本优化项。
+## 4. 冷存储：对象存储
 
-## 4. 读路径：一条 SQL 查两张表，`history` 零改动
+**布局：**
 
-路由放在 `store.Store` 内部（它已经是 `history.Loader` 的实现），`history.Service` 一行不改。
-
-**先说结论：读路径用单条 `UNION ALL`，不要拆成「先查热、再查冷」两条语句。** 拆开有一个真实的空洞窗口：
-
-> FORWARD 补缺口，`after` 落在冷区。第一条查冷表拿到 `41..50`（冷表就这么多）；归档事务恰好在两条查询之间提交，把 `51..55` 从热搬到冷；第二条查热表从 `50` 往后拿，拿到的是 `56..70`。`51..55` 两边都没被查到——客户端拿到 `41..50, 56..70`，这个洞除非它重新从头拉，否则永远不会补上。
->
-> BACKWARD 方向靠「冷锚点 = 热页最小 seq」可以证明没有这个问题，但两个方向用两套证明、两套边界，正确性靠推理而不是靠机制——不值得。
-
-单条语句靠**语句级快照**把这个问题从根上消掉：一条语句开始的那一刻，一行要么在热、要么在冷（搬迁是单事务原子的），`UNION ALL` 的结果按定义完整且不重复。
-
-```sql
--- BACKWARD
-SELECT * FROM (
-    (SELECT conv_id, seq, sender, kind, body, ts, raw_offset
-       FROM conv_msg      WHERE conv_id = $1 AND seq < $2 ORDER BY seq DESC LIMIT $3)
-    UNION ALL
-    (SELECT conv_id, seq, sender, kind, body, ts, 0::bigint
-       FROM conv_msg_cold WHERE conv_id = $1 AND seq < $2 ORDER BY seq DESC LIMIT $3)
-) u ORDER BY seq DESC LIMIT $3;
+```
+<bucket>/<prefix>/<conv 前缀两位>/<conv_id>/<YYYY-MM>.<from_seq>-<to_seq>.jsonl.zst
+例：linkx-cold/v1/7f/g:10086/2026-07.1024-8891.jsonl.zst
 ```
 
-- **每个分支各自 `ORDER BY ... LIMIT`**：分支走自己的 `(conv_id, seq)` 索引，只取 n 行；外层只对最多 2n 行排序。不会因为某个会话历史很长而退化成全量排序。
-- 热表那个分支被哈希裁剪到 **1 个分区**；冷表分支对每个月分区各取 n 行做 MergeAppend。
-- FORWARD 同构（`seq > $2 ORDER BY seq ASC`）；`LoadMsg`（单条）是 `seq = $1`，`UNION ALL LIMIT 1`。
-- **`MaxSeq`** = 两侧 `MAX(seq)` 取大（同样一条语句）。会话被整体归档后热表为空，历史仍然拉得到。
+- **每会话每月一个对象**（迟到行会产生同月的第二个小对象，见第 6 节）。
+- conv 前缀两位（哈希前两位）打散目录，避免单目录百万子目录。
+- **为什么按会话而不是按时间混合**：冷读永远是「一个会话的一个 seq 段」，按会话组织意味着一次读取只打开需要的那一个对象；混合对象的每次冷读都要扫别人的数据。
+- **格式 JSONL + zstd**：每行一个消息 JSON（`seq/sender/kind/body/ts`，body 是 base64）。zstd 由 franz-go 的传递依赖 `klauspost/compress` 提供，不新增模块；JSONL 可读、可直接用命令行排查。代价是比列存大 ~2 倍、解析 CPU 更高——冷读频率低，可以接受。将来要做分析型查询再换 parquet。
+- **对象存储客户端**：定义窄接口 `BlobStore { Put, Get, Stat, Delete }`，第一实现用 `minio-go/v7`（S3 兼容，MinIO/OSS/COS 都可用）。这是项目第一个存储类外部依赖，记录在此。若目标云商的 S3 兼容不完整，只换实现、不动调用方。
 
-**代价**：冷表分支在「`after` 落在热区」的常见情况下是空扫——每月分区一次索引探测后返回 0 行，24 个分区也就几十微秒。这是为正确性付的固定成本，比维护一张 `conv_archive_watermark` 水位表便宜得多（那是第二份状态、第二个写入方）。
-
-> 设计过程中先在文档里写了「先查热、再查冷 + 锚点」的两段式，推演 FORWARD 的归档并发时发现了上面那个洞，改为单语句。记录在此：这个问题值得在实施时用第 9 节的并发用例钉住。
-
-## 5. 归档器
-
-新增包 `archive/`，装配与 store 消费者同构：形态 B 走 `cmd/archiver`，形态 A 走 core 内嵌。**`archive.enabled` 默认 false**——和 `store.enabled` 的取向相反，理由：不归档只是热表变大，不会丢数据；而误开一次会把不该搬的数据搬走。数据搬移方向的开关应该显式打开。
-
-单批：
+## 5. PG 侧只加两张小表
 
 ```sql
-WITH batch AS (
-    SELECT ctid FROM conv_msg_pN
-    WHERE ts < $1
-    ORDER BY ts
-    LIMIT $2
-    FOR UPDATE SKIP LOCKED
-), moved AS (
-    DELETE FROM conv_msg_pN c USING batch b
-    WHERE c.ctid = b.ctid
-    RETURNING c.conv_id, c.seq, c.sender, c.kind, c.body, c.ts, c.stored_ts
-)
-INSERT INTO conv_msg_cold (conv_id, seq, sender, kind, body, ts, stored_ts, archived_ts)
-SELECT *, $3 FROM moved
+-- 活着的冷对象目录。一行 = 一个对象。
+CREATE TABLE conv_msg_cold_index (
+    conv_id     text   NOT NULL,
+    from_seq    bigint NOT NULL,     -- 对象内最小 seq
+    to_seq      bigint NOT NULL,     -- 对象内最大 seq
+    from_ts     bigint NOT NULL,
+    to_ts       bigint NOT NULL,
+    object_key  text   NOT NULL,
+    rows        bigint NOT NULL,
+    bytes       bigint NOT NULL,
+    created_at  bigint NOT NULL,
+    PRIMARY KEY (conv_id, from_seq)
+);
+
+-- 已清理数据的「水位」。一行 = 一个会话，回答 EXPIRED。
+CREATE TABLE conv_msg_cold_floor (
+    conv_id           text   PRIMARY KEY,
+    purged_before_seq bigint NOT NULL,  -- seq ≤ 它的冷数据已被删
+    purged_before_ts  bigint NOT NULL,
+    updated_at        bigint NOT NULL
+);
 ```
 
-- **单批单事务**：搬与删原子。崩溃在任何时刻重启，已提交的批不会重复、未提交的回滚——**不需要水位表**，冷表里有行就是搬过。
-- **`SKIP LOCKED`**：多个归档器实例并存也安全（虽然部署上只需要一个）。
-- **按分区循环**：外层 foreach 64 个热分区，内层循环批次直到无可搬或达到单轮上限（如 5000 行 × 200 批），跑不完下一轮继续。单分区粒度的锁与 WAL，避免长事务。
-- **`ORDER BY ts`**：走 ts 索引，锁范围局部化。
-- **监控**：每分区 `SELECT min(ts)`（ts 索引下 O(1)）即归档水位；计数 moved 行数 / 秒、失败次数。
-- **节流**：批间 sleep（如 50ms），不让归档抢消费者的 IO。
+- 索引表尺寸：每 conv 每月 ~1 行。100 万活跃会话 × 60 个月 = 6000 万行 × ~120B ≈ 7GB，可以接受；更大量级时改成「每 conv 一行 + 月份→段 的 JSONB」，先不做。
+- floor 每 conv 至多一行，有界。保留它只为一个目的：把「没有更早的了」和「有但已过 5 年删了」区分开（第 8 节）。
 
-热表需要 `ts` 上的索引（每个分区各一个）。它是归档器唯一的索引消费者，写放大估计 5% 左右。没有它，`ts < cutoff` 的每批都是全分区扫描。
+## 6. 归档协议：对象先写，PG 后提交
 
-## 6. 容量与参数
+**顺序就是正确性。** 反过来的话（先删热表再写对象/索引），崩溃会留下「索引指不到的对象」或「哪儿都没有的行」。
 
-单行 ≈ body + 60B 头部 + 主键与 ts 索引 ≈ body + 120B。按 body 平均 200B 估：**320B/行**。
+单次运行（`cmd/archiver -once` 与常驻循环共用）：
 
-| 日增消息 | 90 天热数据 | 单分区（64） |
-|---|---|---|
-| 1000 万 | ~290 GB | ~4.5 GB |
-| 1 亿 | ~2.9 TB | ~45 GB |
-| 10 亿 | ~29 TB | ~450 GB |
+1. 算 `cutoff = now - hot_window`；选出所有「整个月早于 cutoff」的封存月（通常 1 个，落后补跑时多个）。
+2. 对每个封存月，对 64 个热分区：找出该月有数据的 `conv_id`（`(ts, conv_id)` 索引上做 index-only 扫描后去重）。
+3. 对每个 (conv, 月)：读出该 conv 该月仍在热表的全部行（`conv_id` 主键前缀 + `ts` 过滤）→ 序列化 → `Put` 对象（key 由 `min(seq),max(seq)` 决定）→ `Stat` 校验 size 一致。
+4. **单事务**：`INSERT` 索引行 + `DELETE` 对应的热表行。
+5. 批间节流；单轮上限（如每分区 200 个 conv），跑不完下一轮继续。
 
-第二行（1 亿/天）单分区 ~45GB，已经接近「单分区 vacuum 与索引仍舒服」的上限；第三行说明 10 亿/天不是单库的事——那时的答案是按 conv 分库 + 缩短 hot_window，不是更多的分区。64 的选择是「单 PG 的合理上限内，分区数不成为负担」——PG 17 对哈希裁剪是常数开销，64 与 256 的查询计划成本差别很小，但 256 个分区的 DDL/vacuum 单元是 4 倍。与 kafka-seq 的 64 分区保持一致，运维心智只有一套数字。
+**崩溃语义：**
 
-## 7. 迁移（0007）
+| 崩溃点 | 结果 |
+|---|---|
+| Put 之前 | 无变化，下次重来 |
+| Put 之后、事务提交前 | 留下孤儿对象；下次重跑按相同 key 覆盖写，幂等；事务提交后不再有孤儿 |
+| 事务提交后 | 完成 |
 
-单个事务内完成，PG 的 DDL 是事务性的：
+孤儿对象由每月 GC 兜底：列 bucket 与索引表做差集，删除 7 天前的孤儿。
 
-```sql
-ALTER TABLE conv_msg RENAME TO conv_msg_legacy;
-CREATE TABLE conv_msg (...) PARTITION BY HASH (conv_id);
-DO $$ BEGIN FOR i IN 0..63 LOOP
-    EXECUTE format('CREATE TABLE conv_msg_p%s PARTITION OF conv_msg
-                    FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i);
-END LOOP; END $$;
-CREATE INDEX ON conv_msg (ts);          -- 自动落到每个分区
-INSERT INTO conv_msg SELECT * FROM conv_msg_legacy;
-DROP TABLE conv_msg_legacy;
--- 冷表 + 预建月分区（cutoff 月 与 下月）
+**迟到的旧行**（store 消费者长时间落后，`ts` 属于已封存月的行晚到）：下一次运行会再次扫到该封存月，这行构成同 (conv, 月) 的第二个对象（key 里的 seq 段不同），索引多一行。冷读按 seq 段归并，无影响。数量应极少，超过阈值告警。
+
+## 7. 读路径：普通历史只碰热表，冷读是独立流程
+
+### 7.1 普通 `List`（查询不变 + 一个状态字段）
+
+查询还是单表单语句，`history.Service` 的 `Loader` 接口不变。变化的只有响应：
+
+```proto
+enum OlderState { OLDER_STATE_NONE = 0; OLDER_STATE_ARCHIVED = 1; OLDER_STATE_EXPIRED = 2; }
+ListResponse { repeated Message msgs; bool has_more; OlderState older; bool gap_in_cold; }
 ```
 
-现在库里只有 e2e 数据，这条迁移秒级完成。**如果上生产前已经有大量数据**，锁表 COPY 不可接受，那时的做法是在线迁移：建新表 → 触发器/双写同步增量 → 分批回填 → 短暂切换。这条路径写在文档里备查，现在不做。
+`older` 只在「热表这页没取满」时判定（一次 `conv_msg_cold_index` 点查 + 一次 `floor` 点查）：
 
-`store` 侧的写入语句不用改：unnest 批量插入对分区表自动路由（一批 500 行最多路由到 64 个分区，可接受）。读语句加冷表变体（sqlc 照常生成），`store.Store` 里换成第 4 节的 UNION 查询。
+- 索引里有 `to_seq < 本页最小 seq`（BACKWARD）→ `ARCHIVED`
+- 否则 floor 覆盖更早的 seq → `EXPIRED`
+- 否则 `NONE`
 
-## 8. 待拍板
+**FORWARD 的一个例外要显式处理。** 客户端断线重连带着的 `after` 可能落在冷区（离线超过 90 天）。此时热表的 `seq > after` 从热区最小 seq 开始返回——中间隔着冷数据，直接返回就是造空洞。规则：`after < 热表该会话最小 seq` 且索引覆盖中间段时，`List(FORWARD)` 返回空页 + `older=ARCHIVED` + `gap_in_cold=true`，客户端先走冷读把缺口补到热区边界，再调普通 `List`。
 
-1. **`hot_window` 默认 90 天？** 它决定热表大小与 vacuum 成本，不决定可用性（冷表仍在线可查，只是多一跳）。
-2. **冷数据保留多久？** 永久保留（永不 DROP）还是 N 年后 DROP 分区？这是产品/合规问题，机制上两者都支持。
-3. **`archive.enabled` 默认 false** 是否同意？理由见第 5 节。
-4. **冷表先不分离到独立库/存储**、只考虑 tablespace，是否同意？同库是原子搬移的前提。
-5. 历史查询要不要暴露「更早的已被归档」的信号？现在客户端看到的是 `has_more=false` 到底——如果冷数据将来真的被 DROP，客户端翻到头就是真到头；产品上是否要区分「没有更多」和「已过期」，需要客户端协议加字段（`CMD_HISTORY_RESULT` 加一个 flag）。
+### 7.2 冷读 `LoadCold`（新 RPC + 新帧）
 
-## 9. 验证计划（实施时）
+```proto
+rpc LoadCold(LoadColdRequest) returns (LoadColdResponse);
+LoadColdRequest  { string conv; int64 uid; int64 anchor_seq; Direction direction; int32 limit; }
+LoadColdResponse { repeated Message msgs; bool has_more_cold; }
+```
 
-- 归档器集成测试（`PG_TEST_DSN`，与 conv 集成测试同款）：造 3 个会话 × 各自消息 → 归档 cutoff 之前的 → 断言热表少、冷表多、总数不变、`MaxSeq` 正确。
-- 读路径：归档前后 `LoadRange` / `LoadAfter` 翻页结果一致；**并发用例**——读一页、提交一批归档、再读下一页（两个方向都做），断言无重复无缺口。单语句设计下这是快照保证的，用例的作用是把它钉住，防止将来有人把查询拆回两条语句。
-- e2e：`hot_window` 设成 0 跑一轮归档，断言 `CMD_HISTORY` FORWARD 仍 `1..N` 连续、新消息继续进热表。
-- 归档器崩溃幂等：搬一批、杀掉、重启，断言冷热总数不变。
-- 反向验证：把归档事务里的 DELETE 与 INSERT 拆成两个事务，并发用例必须变红——否则说明用例根本没覆盖到并发窗口。
+网关侧新增 `CMD_HISTORY_COLD`(12) / `CMD_HISTORY_COLD_RESULT`(13)，`uid` 仍由网关从连接取。服务器侧流程：
+
+1. 权限校验与普通 `List` 完全一致（`CanAccess`）。退群等于放弃会话，冷历史同样不给。
+2. 查 `conv_msg_cold_index`：按方向取 seq 段与 anchor 相交的对象，**单次最多 3 个**。
+3. `Get` 对象（并行）→ 解压 → 按 seq 过滤 → 排序 → 截 `limit`。
+4. 冷页同样受 64KB 帧预算限制，截断方向跟翻页方向走（复用网关现有规则——那条规则是 e2e 抓出来的真 bug，冷路径不能再犯一次）。
+5. 单独超时（15s）、单独限流。冷读不进普通翻页的延迟分布。
+
+**为什么不做「普通历史自动跨介质」**（v1 曾想用一条 `UNION` 查热表和 PG 冷表）：
+
+- 对象存储没有事务快照。热表的语句级快照保证在跨介质时不成立，要自己证明两段拼接不重不漏——v1 的设计推演过，FORWARD 方向存在真实的空洞窗口（归档提交落在两次查询之间）。
+- 冷读延迟是热读的两个数量级，混进同一接口会把 p99 拖垮，且失败模式不同（对象 404 / 超时要重试/降级）。
+- 分开后普通路径保持单表单语句，正确性是白送的；冷路径的幂等与状态由索引表与协议共同保证。
+
+## 8. 保留 5 年与 EXPIRED
+
+- 归档器每日运行；封存月到期满 5 年（按 `ts` 起算，即数据产生时间）后，purge 阶段：`Delete` 对象 → 删索引行 → `upsert` 一行 floor（`purged_before_seq = max(to_seq)`）。
+- floor 让 `older` 能回答 `EXPIRED`：请求的 anchor 比所有活对象更早、但 floor 覆盖它 → 数据存在过、已清理。
+- 5 年内不可恢复的删除（用户注销/会话解散）走另一条路径：`DELETE by conv_id`（热表裁剪到 1 个分区，冷对象按 conv 前缀直接删目录）。不在本篇范围。
+
+## 9. 实施清单
+
+1. `migrations/0007_msg_partition.sql`：热表分区化（rename → create + 64 分区 → copy → drop）+ `ts` 索引 + 两张冷索引表。无冷表。
+2. `store/`：写入不变（自动路由）；`List`/`MaxSeq` 不变；新增 `OlderState` 判定查询（索引/floor 点查）。
+3. `archive/` 包 + `cmd/archiver`（含 `-once`）+ core 装配（`archive.enabled` 默认 false）。
+4. `history/`：`ListResponse` 加 `older`/`gap_in_cold`；新增 `LoadCold`。
+5. `gateway/`：`HistoryResult` 加字段；新增两条帧命令；冷页截断复用现有规则。
+6. 配置：`archive.{enabled, hot_window, retention, interval, batch}`、`object_store.{endpoint, bucket, access_key, secret_key, region, secure, prefix}`、`cold_read.{max_objects, timeout}`。
+7. e2e：compose 加 MinIO；归档专项（见第 11 节）。
+
+## 10. 待确认（实施前）
+
+1. **对象存储目标是哪个**：MinIO（本地/自建）、OSS、COS 还是 S3？决定 `BlobStore` 的首个实现与 S3 兼容性风险。凭证放配置文件还是环境变量？
+2. **冷读同步返回**是否可接受（单次最多 3 个对象、15s 超时）？还是想要异步导出式（提交任务 → 通知/轮询）——后者适合一次拉几个月的场景，代价是协议多一条状态机。
+3. 冷数据的 **5 年从 `ts`（数据产生时间）起算**，确认？
+4. 月对齐封存（热区 90–121 天浮动）确认？若要严格 90 天，就得放弃按月组织对象，回到「按归档批次组织」，冷对象数量会涨一个量级。
+
+## 11. 验证计划（实施时）
+
+- 归档器集成测试（`PG_TEST_DSN` + 本地 MinIO）：造数据 → 把部分行 `ts` 改成 120 天前 → 跑一轮 → 断言热表少、索引多、对象可读、总数不变。
+- 崩溃幂等：Put 后杀进程（注入失败点）→ 重启 → 断言无重复对象、无丢失行。
+- 读路径：普通 `List` 在归档前后翻页一致；`older` 三态各一个用例（NONE/ARCHIVED/EXPIRED）。
+- 冷读：BACKWARD/FORWARD 翻页、跨月对象拼接、权限拒绝、`gap_in_cold` 补缺口链路。
+- e2e：MinIO 进 compose；`hot_window` 调小 + 直接改 `ts` 制造封存月；断言 `CMD_HISTORY` 返回 `ARCHIVED`、`CMD_HISTORY_COLD` 取回、purge 后返回 `EXPIRED`。
+- 反向验证：把归档的「对象先写、PG 后提交」顺序倒过来，幂等用例必须变红。

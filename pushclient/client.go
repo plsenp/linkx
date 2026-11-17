@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -133,7 +134,7 @@ func (c *Client) get(addr string) (*entry, error) {
 		e.lastUsed.Store(time.Now().UnixNano())
 		return e, nil
 	}
-	conn, err := grpc.NewClient(addr, c.dial...)
+	conn, err := grpc.NewClient(passthrough(addr), c.dial...)
 	if err != nil {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("pushclient: dial %s: %w", addr, err)
@@ -145,6 +146,19 @@ func (c *Client) get(addr string) (*entry, error) {
 
 	c.gc(time.Now())
 	return e, nil
+}
+
+// passthrough 让 grpc.NewClient 跳过 DNS 解析。
+//
+// addr 来自网关的在线注册表(存在 Redis 里的值),它已经是 host:port 了,
+// 不需要 resolver 再解释一遍。grpc.NewClient 从 1.63 起默认用 dns resolver,
+// 对 "gw1" 这种无 scheme 的短名会解析失败,报 "produced zero addresses" ——
+// 一个和真实原因(这是个直连地址)完全无关的错误。
+func passthrough(addr string) string {
+	if strings.Contains(addr, "://") {
+		return addr
+	}
+	return "passthrough:///" + addr
 }
 
 // gc 回收长期闲置的连接。

@@ -604,8 +604,9 @@ go test -race ./...
 - [`gateway/README.md`](gateway/README.md):接入协议与装配。
 - [`store/PARTITIONING.md`](store/PARTITIONING.md):`conv_msg` 的分区与归档 v3(已实施)。
   热表 64 分区 + 90 天滑动窗口,冷数据进 SeaweedFS,冷读是异步导出。
-- [`pusher/PUSHING.md`](pusher/PUSHING.md):大规模群的推送策略(设计 v1,未实施)。
-  按群规模分四档,阈值由出站带宽决定,不是 Redis 查询;含 SDK 的游标补拉契约。
+- [`pusher/PUSHING.md`](pusher/PUSHING.md):大规模群的推送策略(设计 v1)。
+  结论:群规模上限 1 万时,并发化就够了(实测 8.9ms/条),索引方案档 2 以上暂缓,
+  触发条件写在文档里;含 SDK 的游标补拉契约。
 - [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
 
 ## 工作区

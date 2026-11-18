@@ -3,7 +3,15 @@ CHANGELOG.md
 *.test
 .workbuddy/
 e2e/bin/
-/core
-/gateway
-/pusher
 e2e/logs/
+
+# 编译产物。
+#
+# 这里故意不写 /core /gateway /pusher —— 那几条本意是忽略根目录下的同名
+# 二进制，但 gitignore 的路径规则不区分文件和目录，它们会连 gateway/、
+# pusher/ 这两个源码目录一起忽略掉，导致目录下新增的文件静默不进 git。
+# 真实后果：gateway/export_test.go 与 pusher/membercache_test.go 曾被忽略
+# 整整两轮提交，而当时的测试报告是"全绿"——仓库里根本没有这两个文件。
+#
+# 约定：二进制一律用 -o bin/xxx 输出。
+/bin/

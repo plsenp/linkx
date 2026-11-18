@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/plsenp/gwx"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,9 +53,28 @@ type fakePresence struct {
 	byUID   map[int64][]string
 	err     error
 	batches [][]int64
+
+	// 并发观测:running 是当前在飞的调用数,peak 是历史最大值。
+	// 用来证明 routes 真的并发发起查询,而不是排队执行。
+	running atomic.Int32
+	peak    atomic.Int32
+	// delay 让每次调用占住一会儿,给并发留出重叠窗口。
+	delay time.Duration
 }
 
 func (f *fakePresence) Lookups(_ context.Context, uids []int64) (map[int64][]string, error) {
+	if f.delay > 0 {
+		n := f.running.Add(1)
+		for {
+			p := f.peak.Load()
+			if n <= p || f.peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		defer f.running.Add(-1)
+		time.Sleep(f.delay)
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.batches = append(f.batches, append([]int64(nil), uids...))
@@ -76,6 +96,17 @@ func (f *fakePresence) batchSizes() []int {
 	out := make([]int, len(f.batches))
 	for i, b := range f.batches {
 		out[i] = len(b)
+	}
+	return out
+}
+
+// allUIDs 返回查过的全部 uid,带重复 —— 重复本身就是要检查的东西之一。
+func (f *fakePresence) allUIDs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []int64
+	for _, b := range f.batches {
+		out = append(out, b...)
 	}
 	return out
 }
@@ -223,15 +254,92 @@ func TestDeliverBatchesPresence(t *testing.T) {
 	if err := f.Deliver(context.Background(), msg("g:1", 1, 1)); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
-	want := []int{2, 2, 1}
+	// 只断言「切成几片、每片多大」,不断言切片顺序:并发查完的先后是
+	// 不确定的,原来的 [2,2,1] 顺序断言在并发下会随机变红。
 	got := pres.batchSizes()
-	if len(got) != len(want) {
+	slices.Sort(got)
+	want := []int{1, 2, 2}
+	if !slices.Equal(got, want) {
 		t.Fatalf("batches = %v, want %v", got, want)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("batches = %v, want %v", got, want)
-		}
+}
+
+// 并发查 presence 不能漏 uid,也不能重复查 —— 漏了会少推人,重复了是
+// 白打 Redis(而且 TTL 续期路径上重复读没有副作用,但计数会虚高)。
+func TestLookupsCoversAllUIDsOnce(t *testing.T) {
+	const n = 2000
+	members := make([]int64, n)
+	gws := make(map[int64][]string, n)
+	for i := range members {
+		uid := int64(i + 1)
+		members[i] = uid
+		gws[uid] = []string{"gw-a:9091"}
+	}
+	mem := &fakeMembers{byID: map[string][]int64{"g:big": members}}
+	pres := &fakePresence{byUID: gws}
+	cfg := testConfig()
+	cfg.LookupBatch = 128
+	cfg.LookupConcurrency = 7 // 故意用不整除的并发度
+	f := newFanout(t, mem, pres, &fakeClient{}, cfg)
+
+	routes, err := f.routes(context.Background(), members)
+	if err != nil {
+		t.Fatalf("routes: %v", err)
+	}
+
+	seen := pres.allUIDs()
+	if len(seen) != n {
+		t.Fatalf("查出 %d 个 uid, want %d(不重不漏)", len(seen), n)
+	}
+	slices.Sort(seen)
+	if !slices.Equal(seen, members) {
+		t.Fatalf("uid 集合不一致")
+	}
+	if len(routes["gw-a:9091"]) != n {
+		t.Fatalf("gw-a 收到 %d 个 uid, want %d", len(routes["gw-a:9091"]), n)
+	}
+}
+
+// 单片时不走并发路径。用「批次数量」间接验证:如果实现把单片也切成
+// 并发,批次仍然是 1,所以这里断言的是结果而不是内部结构 —— 真正的
+// 保护是代码里那个 batches <= 1 的提前返回。
+func TestLookupsSingleBatch(t *testing.T) {
+	mem := &fakeMembers{byID: map[string][]int64{"g:1": {1, 2, 3}}}
+	pres := &fakePresence{byUID: map[int64][]string{
+		1: {"gw:9091"}, 2: {"gw:9091"},
+	}}
+	cfg := testConfig()
+	cfg.LookupBatch = 500
+	f := newFanout(t, mem, pres, &fakeClient{}, cfg)
+
+	routes, err := f.routes(context.Background(), []int64{1, 2, 3})
+	if err != nil {
+		t.Fatalf("routes: %v", err)
+	}
+	if got := pres.batchSizes(); !slices.Equal(got, []int{3}) {
+		t.Fatalf("batches = %v, want [3]", got)
+	}
+	if len(routes["gw:9091"]) != 2 {
+		t.Fatalf("gw 收到 %d 个 uid, want 2", len(routes["gw:9091"]))
+	}
+}
+
+// 一个批次失败就该整体失败,而且其余批次要被取消 —— 不需要等它们跑完。
+func TestLookupsFailsFast(t *testing.T) {
+	errBoom := errors.New("redis down")
+	members := make([]int64, 4000)
+	for i := range members {
+		members[i] = int64(i + 1)
+	}
+	mem := &fakeMembers{byID: map[string][]int64{"g:big": members}}
+	pres := &fakePresence{err: errBoom}
+	cfg := testConfig()
+	cfg.LookupBatch = 100
+	f := newFanout(t, mem, pres, &fakeClient{}, cfg)
+
+	_, err := f.routes(context.Background(), members)
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("err = %v, want %v", err, errBoom)
 	}
 }
 
@@ -426,5 +534,50 @@ func TestDeliverUserMessageDoesNotAddSender(t *testing.T) {
 	got := cli.snapshot()[0].uids
 	if len(got) != 2 || !slices.Contains(got, 1) || !slices.Contains(got, 2) {
 		t.Fatalf("uids = %v, want [1 2]", got)
+	}
+}
+
+// 这是唯一能证明「并发真的发生」的测试:上面的正确性测试在串行实现下
+// 同样全绿,只有观测在飞数量才能区分两者。
+func TestLookupsRunsConcurrently(t *testing.T) {
+	members := make([]int64, 4000)
+	for i := range members {
+		members[i] = int64(i + 1)
+	}
+	mem := &fakeMembers{byID: map[string][]int64{"g:big": members}}
+	pres := &fakePresence{delay: 2 * time.Millisecond}
+	cfg := testConfig()
+	cfg.LookupBatch = 100 // 40 批
+	cfg.LookupConcurrency = 4
+	f := newFanout(t, mem, pres, &fakeClient{}, cfg)
+
+	if _, err := f.routes(context.Background(), members); err != nil {
+		t.Fatalf("routes: %v", err)
+	}
+	// 4 路并发下峰值应当达到 4;断言 >= 2 是为了不依赖调度精度,
+	// 只要能证明「不止一个在飞」就说明并发路径生效了。
+	if got := pres.peak.Load(); got < 2 {
+		t.Fatalf("峰值并发 = %d,并发没有生效", got)
+	}
+}
+
+// 并发度配成 1 时应当退化成串行 —— 排查问题时需要这个开关。
+func TestLookupsConcurrencyOne(t *testing.T) {
+	members := make([]int64, 500)
+	for i := range members {
+		members[i] = int64(i + 1)
+	}
+	mem := &fakeMembers{byID: map[string][]int64{"g:big": members}}
+	pres := &fakePresence{delay: time.Millisecond}
+	cfg := testConfig()
+	cfg.LookupBatch = 100
+	cfg.LookupConcurrency = 1
+	f := newFanout(t, mem, pres, &fakeClient{}, cfg)
+
+	if _, err := f.routes(context.Background(), members); err != nil {
+		t.Fatalf("routes: %v", err)
+	}
+	if got := pres.peak.Load(); got != 1 {
+		t.Fatalf("并发度配成 1,峰值却是 %d", got)
 	}
 }

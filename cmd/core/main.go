@@ -333,11 +333,12 @@ func run(path string) error {
 			MaxEntries: cfg.Pusher.MemberCache.MaxEntries,
 			MaxUIDs:    cfg.Pusher.MemberCache.MaxUIDs,
 		}, log), reader, pc, pusher.Config{
-			LookupBatch:  cfg.Pusher.LookupBatch,
-			PushTimeout:  cfg.Pusher.PushTimeout.Std(),
-			RouteTimeout: cfg.Pusher.RouteTimeout.Std(),
-			RetryBudget:  cfg.Pusher.RetryBudget.Std(),
-			Logger:       log,
+			LookupBatch:       cfg.Pusher.LookupBatch,
+			LookupConcurrency: cfg.Pusher.LookupConcurrency,
+			PushTimeout:       cfg.Pusher.PushTimeout.Std(),
+			RouteTimeout:      cfg.Pusher.RouteTimeout.Std(),
+			RetryBudget:       cfg.Pusher.RetryBudget.Std(),
+			Logger:            log,
 		})
 		if err != nil {
 			return err
@@ -480,6 +481,8 @@ type config struct {
 		ConsumerGroup string `json:"consumer_group"`
 		// LookupBatch 是一次 Redis pipeline 查多少个 uid。
 		LookupBatch int `json:"lookup_batch"`
+		// LookupConcurrency 是同时查几片,默认 4。配成 1 即退化为串行。
+		LookupConcurrency int `json:"lookup_concurrency"`
 		// PushTimeout 是单次 Push RPC 的超时。
 		PushTimeout appconfig.Duration `json:"push_timeout"`
 		// RouteTimeout 是查成员 + 查在线的时间预算。
@@ -558,6 +561,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.Pusher.LookupBatch <= 0 {
 		c.Pusher.LookupBatch = 500
+	}
+	if c.Pusher.LookupConcurrency <= 0 {
+		c.Pusher.LookupConcurrency = 4
 	}
 	if c.Pusher.PushTimeout <= 0 {
 		c.Pusher.PushTimeout = appconfig.Duration(3 * time.Second)

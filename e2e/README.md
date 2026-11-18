@@ -198,6 +198,30 @@ redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)�
 两个配置文件的区别只在 `retention`：`archiver.json` 是 5 年（正常路径），
 `archiver-purge.json` 是 1 秒（让刚归档的对象立刻过期，验 `EXPIRED`）。
 
+## 业务消费组契约（`./bin/e2e -audit`）
+
+验证「业务方起一个独立消费组就能拿到消息流」——统计、计费、审计、搜索索引
+都靠这条契约接入,不在投递路径上挂函数 hook。
+
+```bash
+./bin/e2e -audit          # 需要 core + gateway（或完整形态 B），先 reset.sh
+```
+
+它用 `bizevent` 起一个只读消费组（`linkx-biz-e2e-audit`），然后发三条单聊,
+断言四件事:
+
+1. 消费组能和骨架共存 —— 组名带前缀,不会和 pusher/store 抢分区
+2. 用户消息能收到,`kind` 可区分事件与内容
+3. `body` 是原始 Content 字节,业务方能自己解
+4. **业务方消费的同时推送照常** —— 这是第 1 条的直接证据
+
+**必须用 `FromStart`**,所以前提是干净的 topic:残留的旧消息会让「收到 3 条」
+的断言失去意义（多一条就报「先跑 reset.sh」）。
+
+反向验证过:把 `bizevent.GroupName` 改成返回 `linkx-pusher`,业务消费组会
+收到 **0 条** —— 分区全被 pusher 拿走。撞组不会报错,只会静默少数据,这就是
+前缀存在的理由。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

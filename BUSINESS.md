@@ -1,7 +1,8 @@
 # 业务语义的接入方式
 
 > 状态：**设计 v1，P0 与 P2 已实施**（2026-11-18）。
-> 已落地：`Validator` chain、`msg/v1/content.proto`、ingress 解码、`ContentRules`。
+> 已落地：`Validator` chain、`msg/v1/content.proto`、ingress 解码、`ContentRules`、
+> `bizevent`（业务消费组接入层）。
 > 未动：鉴权（P1）、撤回（P3/P4）、bot 与通话记录（P5）。
 >
 > 背景：IM 骨架（定序、存储、推送、历史、归档）已经完整，开始接入业务语义。
@@ -254,6 +255,29 @@ L2 绝不能放同步路径：100ms 在发送链路里不可接受，而且外�
 - 需要去重 → `seq` 天然唯一
 - 需要回溯 → reset offset 重放
 
+**接入就是 `bizevent` 包**（已实施）：
+
+```go
+bc, _ := bizevent.NewConsumer(bizevent.Config{
+    Brokers: []string{"kafka:9092"},
+    Service: "stats",       // → 消费组 linkx-biz-stats
+    Policy:  bizevent.PolicySkip,
+    Handle:  func(ctx context.Context, batch []seqmsg.Message) error { /* ... */ },
+})
+go bc.Run(ctx)
+defer bc.Close()
+```
+
+三种 `Policy` 对应三种**业务语义**，不是技术口味：
+
+| Policy | 语义 | 适合 |
+|---|---|---|
+| `Skip` | 失败就跳过，交 `OnDead` | 统计（差一条不影响结论，卡住反而全停） |
+| `Retry` | 无限重试，30s 封顶 | 计费/审计（宁可落后，不可丢） |
+| `RetryThenSkip` | 重试 N 次后跳过 | 搜索索引（重建随时可做，别为脏数据停流水线） |
+
+组名带 `linkx-biz-` 前缀不是美观：**消费组是 Kafka 的全局命名空间**。业务方随手起一个 `pusher`，就会和骨架抢分区——两边各拿一半，而且谁都不报错，只是「消息好像少了」。e2e 有一条反向验证专门守这个：把 `GroupName` 改成 `linkx-pusher`，业务消费组立刻收到 0 条。
+
 **唯一要注意的**：这是**第二份对消息流的解读**。业务方必须只读、不能反过来改状态（它没有写权限，只有 kafka 读权限，物理上就保证了）。
 
 审计还有一点：现在 `ConvService` 的 `actor_uid` 是调用方自报的（11 处），在没有鉴权之前，审计日志里的「谁踢了谁」不可信。见第 6 节。
@@ -451,7 +475,7 @@ IM 的惯例是「2 分钟内可撤回」。在这里它还有架构意义：
 | 期 | 内容 | 前置 | 解锁 |
 |---|---|---|---|
 | **P0** ✅ | `Validator` → `Chain` | 无 | 审核/频控/配额可并列 |
-| **P0** | 消费组接入契约（文档 + `bizevent` 常量） | 无 | 统计/计费/审计立即可做 |
+| **P0** ✅ | 消费组接入契约（`bizevent` 包 + e2e `-audit`） | 无 | 统计/计费/审计立即可做 |
 | **P1** | 服务间鉴权（令牌 + interceptor + 调用方白名单） | 无 | 撤回别人的、bot、可信审计 |
 | **P2** ✅ | `linkx/msg/v1/content.proto` + ingress 解码 | 基础类型清单 | 内容审核、@ 提醒、通知摘要 |
 | **P3** | 撤回自己的（`kind="revoke"` + 帧 + SDK 合并） | P0 | tombstone 全链路验证 |

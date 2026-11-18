@@ -13,8 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/plsenp/linkx/archive"
-	"github.com/plsenp/linkx/seqmsg"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	"github.com/plsenp/linkx/seqmsg"
 )
 
 // ---------- fakes ----------

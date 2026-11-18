@@ -316,9 +316,9 @@ func (w *Writer) purge(ctx context.Context, before int64, st *Stats) error {
 			return fmt.Errorf("archive: 查过期对象: %w", err)
 		}
 		type item struct {
-			conv   string
+			conv     string
 			from, to int64
-			key    string
+			key      string
 		}
 		var items []item
 		for rows.Next() {

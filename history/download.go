@@ -157,4 +157,3 @@ func bearer(h string) string {
 	}
 	return ""
 }
-

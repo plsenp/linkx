@@ -47,9 +47,9 @@ func main() {
 }
 
 type config struct {
-	PGDSN       string `json:"pg_dsn"`
-	LogLevel    string `json:"log_level"`
-	Archive     struct {
+	PGDSN    string `json:"pg_dsn"`
+	LogLevel string `json:"log_level"`
+	Archive  struct {
 		Enabled           bool               `json:"enabled"`
 		HotWindow         appconfig.Duration `json:"hot_window"`
 		Retention         appconfig.Duration `json:"retention"`

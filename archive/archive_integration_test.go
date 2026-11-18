@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/klauspost/compress/zstd"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
@@ -329,9 +329,9 @@ func TestArchiveKeepsHotRowsWhenPutFails(t *testing.T) {
 type failingBlob struct{ err error }
 
 func (f *failingBlob) Put(context.Context, string, io.Reader, int64) error { return f.err }
-func (f *failingBlob) Get(context.Context, string) (io.ReadCloser, error) { return nil, f.err }
-func (f *failingBlob) Stat(context.Context, string) (int64, error)        { return 0, f.err }
-func (f *failingBlob) Delete(context.Context, string) error               { return f.err }
+func (f *failingBlob) Get(context.Context, string) (io.ReadCloser, error)  { return nil, f.err }
+func (f *failingBlob) Stat(context.Context, string) (int64, error)         { return 0, f.err }
+func (f *failingBlob) Delete(context.Context, string) error                { return f.err }
 
 // ---- 导出 ----
 

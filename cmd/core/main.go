@@ -162,6 +162,8 @@ func run(path string) error {
 	// 分开实例化并不影响正确性(都落到同一个 PG),但会让「这里配了没」
 	// 多一个需要核对的地方。
 	convStore := conv.NewStore(pool)
+	// 消息表:撤回的归属判定与历史查询读同一张表,同一个池。
+	msgStore := store.New(pool)
 
 	// 内容校验始终开着:它不查库、不看会话状态,只判「正文本身合不合规」,
 	// 没有「联调时想关掉」的理由。而空消息一旦入库,下游每一处都得处理它。
@@ -169,21 +171,30 @@ func run(path string) error {
 	// 成员与封禁校验跟着 validation 开关走 —— 那个开关的语义是「信任调用方」,
 	// 只在本地联调时用。
 	validator := ingress.Validator(ingress.Chain{&ingress.ContentRules{}})
+	var revokePolicy ingress.RevokePolicy
 	if cfg.validationOn() {
 		validator = ingress.Chain{
 			ingress.NewRules(ingress.RulesConfig{Status: convStore}),
 			&ingress.ContentRules{},
 		}
+		// 撤回的归属与窗口校验。关掉它等于「谁都能撤回任何人的消息」,
+		// 所以跟成员校验共用一个开关。
+		revokePolicy = ingress.NewRevokeRules(ingress.RevokeRulesConfig{
+			Targets: msgStore,
+			Window:  cfg.RevokeWindow.Std(),
+		})
 	} else {
 		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
 		// 只在本地联调时关,不留成生产的默认值。
 		log.Warn("成员校验已关闭:所有消息跳过成员与封禁检查(内容校验仍生效)")
+		log.Warn("撤回校验已关闭:任何人都能撤回任何人的消息(仅本地联调)")
 	}
 	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
-		Deliverer:   ing,
-		Validator:   validator,
-		SendTimeout: cfg.SendTimeout.Std(),
-		Logger:      log,
+		Deliverer:    ing,
+		Validator:    validator,
+		RevokePolicy: revokePolicy,
+		SendTimeout:  cfg.SendTimeout.Std(),
+		Logger:       log,
 	}))
 	// ---- outbox relay:把状态变更事件投到 raw ----
 	//
@@ -210,7 +221,6 @@ func run(path string) error {
 	//
 	// 与 store 消费者解耦:消费者可能被关掉(形态 B 里 store 独立部署),
 	// 而历史查询读的是同一张表,不依赖那个消费者在不在跑。
-	msgStore := store.New(pool)
 
 	// 冷读:对象存储没配就不装配,List 的 older 恒为 NONE,导出 RPC
 	// 返回 Unimplemented。让「没有冷数据」和「读不了冷数据」在这里
@@ -455,6 +465,11 @@ type config struct {
 	// 就留给 relay,状态已经提交,回滚不了。
 	EventSyncTimeout appconfig.Duration `json:"event_sync_timeout"`
 
+	// RevokeWindow 是「发出后多久内可以撤回」。默认 2 分钟。
+	// 它同时是架构边界:窗口远小于热表保留期,「撤回一条已归档的消息」
+	// 才不可能发生。调大它之前先想清楚导出对象要不要重做。
+	RevokeWindow appconfig.Duration `json:"revoke_window"`
+
 	// Redis 目前只有 pusher 用:读在线状态(HVALS)。网关是写端,两边
 	// 必须指向同一个实例、同一个 db、同一个 key 前缀 —— 不然表现为
 	// 「推送永远找不到人」,且没有任何报错。
@@ -560,6 +575,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.EventSyncTimeout <= 0 {
 		c.EventSyncTimeout = appconfig.Duration(2 * time.Second)
+	}
+	if c.RevokeWindow <= 0 {
+		c.RevokeWindow = appconfig.Duration(2 * time.Minute)
 	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)

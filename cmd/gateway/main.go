@@ -69,9 +69,12 @@ func run(path string) error {
 	}
 
 	srv, err := gateway.New(rootCtx, gateway.Config{
-		Listen:         cfg.Listen,
-		Auth:           gateway.StaticTokens(cfg.Tokens),
-		Sender:         mc,
+		Listen: cfg.Listen,
+		Auth:   gateway.StaticTokens(cfg.Tokens),
+		Sender: mc,
+		// 撤回与发送是同一条下游连接:两者都要 IngressService,分两条
+		// 只会多维护一份重连状态。
+		Revoker:        mc,
 		Presence:       pres,
 		History:        hc,
 		Exports:        hc,

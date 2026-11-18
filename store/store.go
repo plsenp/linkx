@@ -10,9 +10,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plsenp/linkx/seqmsg"
@@ -191,4 +193,34 @@ func (s *Store) Load(ctx context.Context, convID string, seq int64) (Message, er
 		Ts:        r.Ts,
 		RawOffset: r.RawOffset,
 	}, nil
+}
+
+// LoadTarget 取一条消息,用于「这条能不能撤回」的判定。
+//
+// 与 Load 的差别是「不存在」的表达方式:第二个返回值 false 而不是 error。
+// 撤回路径必须区分三种情况,压成两种就会出错:
+//
+//	找到了        → 正常判定
+//	没有这一行    → 可能是还没落库(发送 ack 只表示 seq 已分配),要重试
+//	查询失败      → 故障,要退避重试
+//
+// 把「没有」也做成 error,调用方只能靠 errors.Is 去猜是哪种错,而猜错的
+// 后果是把「刚发出去就想撤」判成「消息不存在」。
+func (s *Store) LoadTarget(ctx context.Context, convID string, seq int64) (Message, bool, error) {
+	r, err := s.q.LoadMsg(ctx, msgstore.LoadMsgParams{ConvID: convID, Seq: seq})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Message{}, false, nil
+	}
+	if err != nil {
+		return Message{}, false, fmt.Errorf("store: load target %s/%d: %w", convID, seq, err)
+	}
+	return Message{
+		Conv:      r.ConvID,
+		Seq:       r.Seq,
+		Sender:    r.Sender,
+		Kind:      r.Kind,
+		Body:      r.Body,
+		Ts:        r.Ts,
+		RawOffset: r.RawOffset,
+	}, true, nil
 }

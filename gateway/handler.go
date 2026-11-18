@@ -41,7 +41,20 @@ type (
 	Outbound  = deliver.Outbound
 	Result    = deliver.Result
 	BusiError = deliver.BusiError
+	Revoke    = deliver.Revoke
 )
+
+// Revoker 撤回一条消息。
+//
+// 与 Sender 分开:撤回的入参不是 (conv, cmid, body) 而是 target_seq,而且
+// 它的正文由服务端构造。塞进 Sender 会让实现方在两种语义之间分支,而分支
+// 依据恰好是「客户端想干嘛」—— 那不该由客户端决定。
+//
+// 为 nil 时撤回命令返回 CodeInternal,收发生效但客户端撤不回(与 History /
+// Exports 的约定一致)。
+type Revoker interface {
+	Revoke(ctx context.Context, m Revoke) (Result, error)
+}
 
 // Presence 是在线状态注册表:谁在线、在哪几个网关。
 //
@@ -76,6 +89,9 @@ type Exports interface {
 type HandlerConfig struct {
 	Auth   Authenticator
 	Sender Sender
+	// Revoker 撤回消息。为 nil 时撤回命令返回 CodeInternal:网关照常收发,
+	// 只是客户端撤不回。
+	Revoker Revoker
 	// Presence 为 nil 时跳过在线状态维护(只发不收的部署、或本地联调)。
 	Presence Presence
 	// History 为 nil 时历史查询返回 CodeInternal。缺了它网关仍然收发,
@@ -104,6 +120,7 @@ type Handler struct {
 	ctx      context.Context // 进程级,Send 的父 ctx
 	auth     Authenticator
 	sender   Sender
+	revoker  Revoker
 	presence Presence
 	history  History
 	exports  Exports
@@ -134,6 +151,7 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		ctx:      ctx,
 		auth:     cfg.Auth,
 		sender:   cfg.Sender,
+		revoker:  cfg.Revoker,
 		presence: cfg.Presence,
 		history:  cfg.History,
 		exports:  cfg.Exports,
@@ -203,6 +221,8 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 	switch f.Cmd {
 	case CmdSend:
 		return h.handleSend(c, f)
+	case CmdRevoke:
+		return h.handleRevoke(c, f)
 	case CmdHistory:
 		return h.handleHistory(c, f)
 	case CmdExportCreate:
@@ -305,6 +325,68 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 	}
 	h.sent.Add(1)
 	h.reply(c, f.Seq, CmdSendAck, &gatewayv1.SendAck{Cmid: req.Cmid, Seq: res.Seq, Dup: res.Dup})
+	return nil
+}
+
+// handleRevoke 撤回一条消息。
+//
+// 与 handleSend 有一处刻意的不同:**失败不断连接**。
+//
+// handleSend 在等不到 seq 时返回 error 让核心排空关闭,因为那条记录的
+// 状态不可知,继续处理后续帧会让客户端看到的确认顺序与实际 seq 顺序错位。
+// 撤回不会:它失败了就是没成,同 cmid 重发会命中去重拿回第一次的 seq,
+// 客户端不会因为「上一条撤回不知道成没成」而对后续消息的 ack 产生误判。
+// 为一次越权撤回或一次超时踢掉一条连接,代价远大于收益。
+func (h *Handler) handleRevoke(c gwx.Conn, f *gwx.Frame) error {
+	if h.revoker == nil {
+		h.replyError(c, f.Seq, CodeInternal, "revoke is not available on this gateway")
+		return nil
+	}
+	var req gatewayv1.RevokeRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed revoke payload")
+		return nil
+	}
+	if req.Conv == "" || req.Cmid == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, "conv and cmid are required")
+		return nil
+	}
+	if req.TargetSeq <= 0 {
+		h.replyError(c, f.Seq, CodeBadRequest, "target_seq must be positive")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.timeout)
+	defer cancel()
+	res, err := h.revoker.Revoke(ctx, Revoke{
+		Conv:   req.Conv,
+		Sender: strconv.FormatInt(c.UID(), 10),
+		Device: c.Device(),
+		Cmid:   req.Cmid,
+		// 客户端只提供目标。归属、窗口、正文全在下游判定与构造。
+		TargetSeq: req.TargetSeq,
+	})
+	if err != nil {
+		h.failed.Add(1)
+		// 含「目标还没落库」:退避后原样重发是安全的,所以用 TIMEOUT
+		// (它的语义就是「可以重发」),不用 INTERNAL。
+		h.replyError(c, f.Seq, CodeTimeout, "revoke not sequenced")
+		return nil
+	}
+	if res.Invalid {
+		h.replyError(c, f.Seq, CodeBadRequest, "record rejected by sequencer")
+		return nil
+	}
+	if res.Busi != nil {
+		h.replyError(c, f.Seq, gatewayv1.ErrorCode(res.Busi.Code), res.Busi.Msg)
+		return nil
+	}
+	h.sent.Add(1)
+	h.reply(c, f.Seq, CmdRevokeAck, &gatewayv1.RevokeAck{
+		Cmid: req.Cmid,
+		Seq:  res.Seq,
+		Dup:  res.Dup,
+	})
 	return nil
 }
 

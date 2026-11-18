@@ -37,6 +37,11 @@ const (
 	CmdExportCreateResult = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT) // S→C ExportCreateResult
 	CmdExportGet          = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET)           // C→S ExportGetRequest
 	CmdExportGetResult    = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET_RESULT)    // S→C ExportGetResult
+
+	// 撤回。独立命令而不是带特殊 body 的 Send:它的正文由服务端构造,
+	// 客户端只给 target_seq。
+	CmdRevoke    = uint16(gatewayv1.Cmd_CMD_REVOKE)     // C→S RevokeRequest
+	CmdRevokeAck = uint16(gatewayv1.Cmd_CMD_REVOKE_ACK) // S→C RevokeAck
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。
@@ -55,6 +60,12 @@ const (
 	CodeForbidden = gatewayv1.ErrorCode_ERROR_CODE_FORBIDDEN
 	// CodeNotFound 表示要的东西不存在或已过期。客户端应重建,不要重发。
 	CodeNotFound = gatewayv1.ErrorCode_ERROR_CODE_NOT_FOUND
+	// CodeRevokeDenied 表示这条消息不能撤回:不是自己的、不是可撤回的类型、
+	// 或者目标不存在。三种原因共用一个码 —— 对用户而言结论一样。
+	CodeRevokeDenied = gatewayv1.ErrorCode_ERROR_CODE_REVOKE_DENIED
+	// CodeRevokeExpired 表示超过撤回时间窗口。与 Denied 分开是为了让客户端
+	// 能说清「超过 2 分钟不能撤回」而不是笼统的「不能撤回」。
+	CodeRevokeExpired = gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED
 )
 
 // maxProtocolVersion 是服务端能安全解释的协议版本上限。

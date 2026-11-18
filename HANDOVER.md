@@ -41,12 +41,14 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 |---|---|---|
 | `gateway/` | 可用 | — |
 | `presence/` | 可用 | — |
-| `ingress/` | 可用 | — |
+| `ingress/` | 可用 | 无鉴权;撤回只支持撤自己的 |
 | `conv/` | 可用 | 无鉴权 |
 | `sequencer/` | 可用 | — |
-| `store/` + `history/` | 可用 | `conv_msg` 无归档 |
-| `pusher/` + `pushclient/` | 可用 | 无成员缓存，单分区串行 |
-| `cmd/gateway` `cmd/core` `cmd/ingress` `cmd/sequencer` `cmd/store` `cmd/pusher` | 可用 | — |
+| `store/` + `history/` | 可用 | — |
+| `archive/`（冷读） | 可用 | 导出对象/孤儿对象 GC 未做 |
+| `pusher/` + `pushclient/` | 可用 | — |
+| `bizevent/`（业务消费组） | 可用 | — |
+| `cmd/*` | 可用 | — |
 | `e2e/` | 可用 | 手工跑，没进 CI |
 
 两条概括：

@@ -49,12 +49,21 @@ func (e *BusiRejection) Error() string {
 	return e.Code.String()
 }
 
-// ServiceConfig 是 gRPC 服务的依赖。Validator 为 nil 表示不校验。
+// RevokePolicy 判定一条撤回能不能发生,并给出被撤回消息的权威信息。
+//
+// 名字不叫 Validator 是因为它比校验多做一件事:它决定服务端要构造的正文
+// (target_sender)。撤回的 body 不由客户端提供,这一点恰好和 Send 相反。
+type RevokePolicy interface {
+	Check(ctx context.Context, req *ingressv1.RevokeRequest) (RevokeTarget, error)
+}
+
+// ServiceConfig 是 gRPC 服务的依赖。Validator / RevokePolicy 为 nil 表示不校验。
 type ServiceConfig struct {
-	Deliverer   Deliverer
-	Validator   Validator
-	SendTimeout time.Duration // 等 seq 的上限,默认 5s
-	Logger      *slog.Logger
+	Deliverer    Deliverer
+	Validator    Validator
+	RevokePolicy RevokePolicy
+	SendTimeout  time.Duration // 等 seq 的上限,默认 5s
+	Logger       *slog.Logger
 }
 
 // Service 实现 IngressService:解码 → 校验 → 投递 → 返回 seq。
@@ -66,6 +75,7 @@ type Service struct {
 
 	d       Deliverer
 	v       Validator
+	rp      RevokePolicy
 	timeout time.Duration
 	log     *slog.Logger
 }
@@ -77,7 +87,13 @@ func NewService(cfg ServiceConfig) *Service {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Service{d: cfg.Deliverer, v: cfg.Validator, timeout: cfg.SendTimeout, log: cfg.Logger}
+	return &Service{
+		d:       cfg.Deliverer,
+		v:       cfg.Validator,
+		rp:      cfg.RevokePolicy,
+		timeout: cfg.SendTimeout,
+		log:     cfg.Logger,
+	}
 }
 
 func (s *Service) Send(ctx context.Context, req *ingressv1.SendRequest) (*ingressv1.SendResponse, error) {
@@ -125,15 +141,87 @@ func (s *Service) Send(ctx context.Context, req *ingressv1.SendRequest) (*ingres
 	// 代价:① 未知字段会丢(旧版服务端遇到新版客户端的字段就会吃掉它);
 	// ② 字节变化会让"同一条消息"在链路上有两种表示,排查时对不上。
 	// 解码只服务于校验,不改写报文。
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	res, err := s.d.Send(ctx, deliver.Outbound{
+	ack, err := s.deliver(ctx, deliver.Outbound{
 		Conv:   req.GetConv(),
 		Sender: strconv.FormatInt(req.GetUid(), 10),
 		Device: req.GetDevice(),
 		Cmid:   req.GetCmid(),
 		Body:   req.GetBody(),
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &ingressv1.SendResponse{Result: &ingressv1.SendResponse_Ok{Ok: ack}}, nil
+}
+
+// Revoke 撤回一条消息:校验 → 构造正文 → 投递。
+//
+// 它投进流的是一条 kind="revoke" 的记录,被撤回的那一行**一个字都不改**。
+// 原因见 BUSINESS.md 第 5 节:归档之后原文在对象存储里,对象不能原地修改;
+// 而不改又必然让冷读返回未撤回的原文 —— 那是数据泄露,不是显示问题。
+func (s *Service) Revoke(ctx context.Context, req *ingressv1.RevokeRequest) (*ingressv1.RevokeResponse, error) {
+	// 同 Send:这些字段网关已经校验过,这里再挡一次。
+	if req.GetUid() <= 0 || req.GetConv() == "" || req.GetCmid() == "" {
+		return nil, status.Error(codes.InvalidArgument, "uid, conv and cmid are required")
+	}
+	if req.GetTargetSeq() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "target_seq must be positive")
+	}
+
+	// 第一步:判定。不通过就什么都别写 —— 撤回一旦进了流,客户端会照着它
+	// 把一条不该消失的消息删掉,而 seq 已经占了位,收不回来。
+	// 关掉校验时(本地联调)按客户端说的 target_seq 构造:此时没有任何
+	// 归属保证,和「信任调用方」这个开关的语义一致。
+	tgt := RevokeTarget{Seq: req.GetTargetSeq()}
+	if s.rp != nil {
+		t, err := s.rp.Check(ctx, req)
+		if err != nil {
+			var rej *BusiRejection
+			if errors.As(err, &rej) {
+				return &ingressv1.RevokeResponse{Result: &ingressv1.RevokeResponse_Error{
+					Error: &ingressv1.BusiError{Code: rej.Code, Msg: rej.Msg},
+				}}, nil
+			}
+			// 含 ErrTargetNotStored:目标还没落库。调用方退避重发同一个
+			// cmid 是安全的,所以按可重试返回,不能报成「不能撤回」。
+			return nil, status.Errorf(codes.Unavailable, "revoke: %v", err)
+		}
+		tgt = t
+	}
+
+	// 第二步:构造正文。撤回的 body 由服务端写 —— target_sender 只有库里
+	// 有,客户端自报的话,一条群消息可以被伪造成「A 撤回了 B 的消息」。
+	body, err := proto.Marshal(&msgv1.Revoke{
+		TargetSeq:    tgt.Seq,
+		TargetSender: tgt.Sender,
+	})
+	if err != nil {
+		// proto3 没有必填字段,编码不会失败;走到这里是代码 bug。
+		return nil, status.Errorf(codes.Internal, "marshal revoke: %v", err)
+	}
+
+	ack, err := s.deliver(ctx, deliver.Outbound{
+		Kind:   deliver.KindRevoke,
+		Conv:   req.GetConv(),
+		Sender: strconv.FormatInt(req.GetUid(), 10),
+		Device: req.GetDevice(),
+		Cmid:   req.GetCmid(),
+		Body:   body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ingressv1.RevokeResponse{Result: &ingressv1.RevokeResponse_Ok{Ok: ack}}, nil
+}
+
+// deliver 是 Send 与 Revoke 的共同尾巴:投递 → 等 seq → 把结果翻成响应。
+//
+// 抽出来不是为了省几行:两条路径的失败语义必须一模一样(哪些算「可以重试」
+// 是协议的一部分),各写一遍迟早会漂。
+func (s *Service) deliver(ctx context.Context, m deliver.Outbound) (*ingressv1.SendAck, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	res, err := s.d.Send(ctx, m)
 	if err != nil {
 		// 无法确定这条是否已被分配 seq。用 Unavailable 表达"可以重试":
 		// 调用方重发同一条会命中去重,不会产生第二个 seq。
@@ -143,11 +231,5 @@ func (s *Service) Send(ctx context.Context, req *ingressv1.SendRequest) (*ingres
 		// sequencer 判定缺字段,说明网关漏了校验。系统 bug,不是客户端问题。
 		return nil, status.Error(codes.Internal, "sequencer rejected record as malformed")
 	}
-
-	return &ingressv1.SendResponse{
-		Result: &ingressv1.SendResponse_Ok{Ok: &ingressv1.SendAck{
-			Seq: res.Seq,
-			Dup: res.Dup,
-		}},
-	}, nil
+	return &ingressv1.SendAck{Seq: res.Seq, Dup: res.Dup}, nil
 }

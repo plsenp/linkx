@@ -31,6 +31,31 @@ message SendAck {
   bool dup = 2;
 }
 
+// RevokeRequest 撤回一条消息。
+//
+// 与 SendRequest 分开定义而不是给它加一个 kind 字段:两条路径的正文来源
+// 相反 —— Send 的 body 是客户端原样透传的字节,撤回的正文由 ingress 自己
+// 构造(target_sender 要查库)。合成一条 RPC 就要在「body 是 Content 还是
+// Revoke」上分支,而分支依据是客户端可控的字段,那正是要避免的东西。
+message RevokeRequest {
+  // uid 是网关认证过的操作者,不接受客户端自报。撤回的是不是他的消息,
+  // 由这里判定,不看客户端说什么。
+  int64 uid = 1;
+  string device = 2;
+  string conv = 3;
+  // cmid 是幂等键。撤回也要去重:超时重发不得产生第二条撤回记录。
+  string cmid = 4;
+  // target_seq 是被撤回消息的 seq。
+  int64 target_seq = 5;
+}
+
+message RevokeResponse {
+  oneof result {
+    SendAck ok = 1;
+    BusiError error = 2;
+  }
+}
+
 // BusiCode 是业务拒绝码。它与传输层的 ErrorCode 分开:前者由 ingress 的
 // 校验步骤判定,后者由网关判定,两者的重试语义不同。
 enum BusiCode {
@@ -40,6 +65,10 @@ enum BusiCode {
   BUSI_CODE_BLOCKED = 3;        // 被拉黑或全局封禁
   BUSI_CODE_CONV_NOT_FOUND = 4; // 会话不存在或已解散
   BUSI_CODE_CONTENT_REJECTED = 5; // 内容不合规:空/超长/审核不通过
+  // 不能撤回:不是自己的消息 / 不是可撤回的类型 / 目标不存在。
+  BUSI_CODE_REVOKE_DENIED = 6;
+  // 超过撤回时间窗口。
+  BUSI_CODE_REVOKE_EXPIRED = 7;
 }
 
 message BusiError {
@@ -64,4 +93,16 @@ service IngressService {
   //   - gRPC status:传输/内部故障,调用方应退避重试(重试安全,cmid 幂等);
   //   - SendResponse.error:业务拒绝,调用方不得重试。
   rpc Send(SendRequest) returns (SendResponse);
+
+  // Revoke 撤回一条消息:校验 → 构造正文 → 写 raw → 等 seq。
+  //
+  // 它投进流的是一条 kind="revoke" 的记录,**不改写被撤回的那一行**。
+  // 归档之后原文在对象存储里,对象不能原地修改 —— 而「不改写又返回原文」
+  // 就是数据泄露。所以撤回只能是追加,客户端负责合并。
+  //
+  // 失败语义同 Send:
+  //   - gRPC status:传输/内部故障,或目标消息尚未落库(见 ingress.ErrTargetNotStored),
+  //     调用方应退避重试,重试安全(cmid 幂等);
+  //   - RevokeResponse.error:业务拒绝,调用方不得重试。
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
 }

@@ -16,16 +16,36 @@ const (
 	// 这个字段只能由进程内调用方设置:gateway 的 SendRequest 没有对应字段,
 	// 客户端无法伪造它往消息流里注入「X 退群了」。
 	KindConvEvent = "conv_event"
+	// KindRevoke 标记一条撤回记录。它的 body 是 linkx.msg.v1.Revoke,
+	// 由 ingress 构造,不是客户端透传的字节。
+	//
+	// 撤回是一条**追加**的记录,不是对被撤回行的改写:归档之后原文在对象
+	// 存储里,改不动;而不改又必然让冷读返回原文。客户端负责把它合并到
+	// target_seq 上。见 BUSINESS.md 第 5 节。
+	KindRevoke = "revoke"
 )
 
 // Outbound 是一条待定序的上行消息。
 type Outbound struct {
-	Kind   string // 空 = 用户消息;KindConvEvent = 会话状态事件
+	Kind   string // 空 = 用户消息;其余见上面的常量
 	Conv   string
 	Sender string // 十进制 uid
 	Device string // 发送端设备标识,用于多端策略与风控
 	Cmid   string // 客户端幂等键
 	Body   []byte
+}
+
+// Revoke 是一条待定序的撤回请求。
+//
+// 它不复用 Outbound:撤回的正文由服务端构造(target_sender 要查库),客户端
+// 只给 target_seq。塞进 Outbound 会多出一个「只在 Kind=revoke 时有意义」
+// 的字段,而且 Body 与 TargetSeq 会互相矛盾 —— 到底以哪个为准?
+type Revoke struct {
+	Conv      string
+	Sender    string // 十进制 uid,来自网关认证
+	Device    string
+	Cmid      string // 幂等键,与 Send 同一套去重
+	TargetSeq int64
 }
 
 // Result 是投递结果。三态互斥,由高到低判断:

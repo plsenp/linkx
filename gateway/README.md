@@ -48,6 +48,17 @@
 | 9 | `CMD_KICK` | S→C | `Kick{reason}`,随后排空关闭 |
 | 10 | `CMD_HISTORY` | C→S | `HistoryRequest{conv, direction, seq, limit}` |
 | 11 | `CMD_HISTORY_RESULT` | S→C | `HistoryResult{msgs, has_more}`,帧头 Seq 与请求一致 |
+| 12 | `CMD_HISTORY_EXPORT_CREATE` | C→S | `ExportCreateRequest{conv, direction, seq, limit}` |
+| 13 | `CMD_HISTORY_EXPORT_CREATE_RESULT` | S→C | `ExportCreateResult{task}` |
+| 14 | `CMD_HISTORY_EXPORT_GET` | C→S | `ExportGetRequest{task_id, refresh}` |
+| 15 | `CMD_HISTORY_EXPORT_GET_RESULT` | S→C | `ExportGetResult{task}` |
+| 16 | `CMD_REVOKE` | C→S | `RevokeRequest{conv, cmid, target_seq}` |
+| 17 | `CMD_REVOKE_ACK` | S→C | `RevokeAck{cmid, seq, dup}`,seq 是**撤回记录自己**的 |
+
+`CMD_REVOKE` 不是「带特殊 body 的 `CMD_SEND`」:撤回的正文由服务端构造
+(`target_sender` 要查库),客户端只给 `target_seq`。
+`CMD_REVOKE_ACK.seq` 是这条撤回记录的 seq,不是 `target_seq` —— 撤回也占一个
+位置,客户端按它去重与排序。
 
 `CMD_PONG` / `CMD_ERROR` / `CMD_KICK` 走高优先级写队列,不被业务消息积压拖住
 (见 `gwx.WithPriority`)。
@@ -68,9 +79,20 @@
 | 6 | `KICKED` | 同 uid 同 device 顶号 | 不要立刻重连,否则两边互踢 |
 | 7 | `UNSUPPORTED_PROTO` | 客户端协议版本超上限 | 提示升级 App,别重试 |
 | 8 | `FORBIDDEN` | 不是这个会话的成员,不能读它的历史 | 不要重试,也别提示「网络错误」 |
+| 9 | `NOT_FOUND` | 要的东西不存在或已过期(导出任务) | 重建任务,别重发同一个请求 |
+| 100 | `NOT_IN_GROUP` | 发送者不在会话里 | 不重试 |
+| 101 | `MUTED` | 被禁言 | 不重试,`msg` 里有截止时间 |
+| 102 | `BLOCKED` | 被拉黑或全局封禁 | 不重试 |
+| 103 | `CONV_NOT_FOUND` | 会话不存在或已解散 | 不重试 |
+| 104 | `CONTENT_REJECTED` | 内容不合规(空/超长) | 改内容再发 |
+| 105 | `REVOKE_DENIED` | 这条不能撤回:不是你的 / 不是用户消息 / 目标不存在 | 不重试 |
+| 106 | `REVOKE_EXPIRED` | 超过撤回时间窗口 | 不重试,提示「超过 N 分钟」 |
 
 `TIMEOUT` 是唯一需要"盲目重发"的:网关无法确定那条记录是否已经被分配 seq,
 重发安全,不重发才可能丢消息。
+
+`REVOKE_DENIED` 与 `REVOKE_EXPIRED` 分开:前者是「这条不属于你或不能撤」,
+后者是「撤晚了」。对用户是两句不同的话,压成一个码就只能说「撤回失败」。
 
 ## 协议版本
 
@@ -100,6 +122,10 @@ gwx 关闭连接**。理由:这条记录可能已经进了 raw,继续处理后�
 的确认顺序与实际 seq 顺序错位。客户端重连后重发同一条,命中去重拿回原 seq。
 
 这是 gwx `OnMessage` 契约要求的做法(见 gwx/conn.go 的 Handler 注释)。
+
+**撤回是刻意的例外:失败不回 error、不断连接。** 撤回失败了就是没成,同 `cmid`
+重发会命中去重;它不影响后续消息的确认顺序。为一次越权撤回或一次超时踢掉
+一条连接,代价远大于收益。
 
 ## 线上开销
 

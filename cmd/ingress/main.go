@@ -103,6 +103,8 @@ func run(path string) error {
 	// 校验读的状态与 ConvService 写的状态是同一个 Store —— 这不是巧合,
 	// 是第 5 节「每份状态只有一个写入方」的落地方式。
 	convStore := conv.NewStore(pool)
+	// 消息表。历史查询与「撤回哪一条」的判定都读它,同一个池。
+	msgStore := store.New(pool)
 
 	// 内容校验始终开着:它不查库、不看会话状态,只判「正文本身合不合规」,
 	// 没有「联调时想关掉」的理由。而空消息一旦入库,下游每一处都得处理它。
@@ -110,15 +112,23 @@ func run(path string) error {
 	// 成员与封禁校验跟着 validation 开关走 —— 那个开关的语义是「信任调用方」,
 	// 只在本地联调时用。
 	validator := ingress.Validator(ingress.Chain{&ingress.ContentRules{}})
+	var revokePolicy ingress.RevokePolicy
 	if cfg.validationOn() {
 		validator = ingress.Chain{
 			ingress.NewRules(ingress.RulesConfig{Status: convStore}),
 			&ingress.ContentRules{},
 		}
+		// 撤回的归属与窗口校验。关掉它等于「谁都能撤回任何人的消息」,
+		// 所以它跟成员校验共用一个开关,不单独配。
+		revokePolicy = ingress.NewRevokeRules(ingress.RevokeRulesConfig{
+			Targets: msgStore,
+			Window:  cfg.RevokeWindow.Std(),
+		})
 	} else {
 		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
 		// 只在本地联调时关,不留成生产的默认值。
 		log.Warn("成员校验已关闭:所有消息跳过成员与封禁检查(内容校验仍生效)")
+		log.Warn("撤回校验已关闭:任何人都能撤回任何人的消息(仅本地联调)")
 	}
 
 	// ---- gRPC:对网关与业务后端的入口面 ----
@@ -129,10 +139,11 @@ func run(path string) error {
 	gs := grpc.NewServer()
 
 	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
-		Deliverer:   ing,
-		Validator:   validator,
-		SendTimeout: cfg.SendTimeout.Std(),
-		Logger:      log,
+		Deliverer:    ing,
+		Validator:    validator,
+		RevokePolicy: revokePolicy,
+		SendTimeout:  cfg.SendTimeout.Std(),
+		Logger:       log,
 	}))
 
 	// ---- relay:把 outbox 事件投到 raw,先于 ConvService 构造 ----
@@ -151,7 +162,6 @@ func run(path string) error {
 	}))
 
 	// ---- 历史:直接读 conv_msg,与 store 消费者解耦 ----
-	msgStore := store.New(pool)
 
 	// 冷读。对象存储没配就不装配:List 的 older 恒为 NONE,导出 RPC
 	// 返回 Unimplemented,客户端行为是「翻到热表头就停」。
@@ -292,6 +302,13 @@ type config struct {
 	EventSyncTimeout appconfig.Duration `json:"event_sync_timeout"`
 	ShutdownTimeout  appconfig.Duration `json:"shutdown_timeout"`
 
+	// RevokeWindow 是「发出后多久内可以撤回」。默认 2 分钟。
+	//
+	// 它同时是一条架构边界:窗口远小于热表保留期(默认 90 天),意味着
+	// 「撤回一条已归档的消息」不可能发生 —— 那种情况要决定已生成的导出
+	// 对象要不要重做,是另一个量级的工程。调大它之前先想清楚这件事。
+	RevokeWindow appconfig.Duration `json:"revoke_window"`
+
 	Validation struct {
 		// 指针区分「没配」和「配了 false」。忘配的部署应该落到
 		// 「严格」这一侧,而不是静默放行。
@@ -335,6 +352,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
+	}
+	if c.RevokeWindow <= 0 {
+		c.RevokeWindow = appconfig.Duration(2 * time.Minute)
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

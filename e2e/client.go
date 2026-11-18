@@ -7,7 +7,6 @@ import (
 	"net"
 	"sync"
 	"time"
-
 	"github.com/plsenp/gwx"
 	"github.com/plsenp/gwx/transport/codec"
 	"google.golang.org/protobuf/proto"
@@ -31,6 +30,9 @@ const (
 	cmdExportCreateResult = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT)
 	cmdExportGet          = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET)
 	cmdExportGetResult    = uint16(gatewayv1.Cmd_CMD_HISTORY_EXPORT_GET_RESULT)
+
+	cmdRevoke    = uint16(gatewayv1.Cmd_CMD_REVOKE)
+	cmdRevokeAck = uint16(gatewayv1.Cmd_CMD_REVOKE_ACK)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。
@@ -222,12 +224,27 @@ func (c *client) sendMsg(conv, cmid string, text []byte) int64 {
 // expectPush 等一条指定会话的推送。Push 的帧头 Seq 是 0(服务端主动发起),
 // 所以只能按 Cmd + conv 匹配。
 func (c *client) expectPush(conv string, timeout time.Duration) *gatewayv1.Push {
+	return c.expectPushWhere(conv, nil, timeout)
+}
+
+// expectPushKind 等一条指定 kind 的推送。
+//
+// 撤回场景里同一个会话会连着来两条推送(原消息 + 撤回),只按 conv 匹配
+// 会拿到错的那一条。按 kind 匹配之后,另一条留在 pending 里,后面还能取到。
+func (c *client) expectPushKind(conv, kind string, timeout time.Duration) *gatewayv1.Push {
+	return c.expectPushWhere(conv, func(p *gatewayv1.Push) bool { return p.GetKind() == kind }, timeout)
+}
+
+func (c *client) expectPushWhere(conv string, keep func(*gatewayv1.Push) bool, timeout time.Duration) *gatewayv1.Push {
 	isPush := func(f *gwx.Frame) bool {
 		if f.Cmd != cmdPush {
 			return false
 		}
 		var p gatewayv1.Push
-		return proto.Unmarshal(f.Payload, &p) == nil && p.GetConv() == conv
+		if proto.Unmarshal(f.Payload, &p) != nil || p.GetConv() != conv {
+			return false
+		}
+		return keep == nil || keep(&p)
 	}
 	unmarshal := func(f *gwx.Frame) *gatewayv1.Push {
 		var p gatewayv1.Push
@@ -306,6 +323,47 @@ func (c *client) historyErr(req *gatewayv1.HistoryRequest) gatewayv1.ErrorCode {
 	f := c.expect(cmdError, seq, 10*time.Second)
 	if f == nil || f.Cmd != cmdError {
 		fail("拉历史期望错误帧,拿到 cmd=%v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}
+
+// revoke 撤回一条消息,返回**撤回记录自己**的 seq。
+func (c *client) revoke(conv, cmid string, target int64) (int64, bool) {
+	seq := c.send(cmdRevoke, mustMarshal(&gatewayv1.RevokeRequest{
+		Conv: conv, Cmid: cmid, TargetSeq: target,
+	}))
+	f := c.expect(cmdRevokeAck, seq, 10*time.Second)
+	if f == nil {
+		fatal("revoke", fmt.Errorf("no ack"))
+	}
+	// 错误帧也会被 matchReq 收下(它是这次请求的应答)。不显式判一下,
+	// proto.Unmarshal 会把它当成「一堆未知字段」解成空 ack —— seq 静默变成
+	// 0,断言看起来还在跑,其实什么都没验。
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fatal("revoke", fmt.Errorf("error frame: %v %s", e.GetCode(), e.GetMsg()))
+	}
+	var ack gatewayv1.RevokeAck
+	if err := proto.Unmarshal(f.Payload, &ack); err != nil {
+		fatal("decode RevokeAck", err)
+	}
+	return ack.Seq, ack.Dup
+}
+
+// revokeErr 撤回一条本该被拒的消息,返回错误码。
+func (c *client) revokeErr(conv, cmid string, target int64) gatewayv1.ErrorCode {
+	seq := c.send(cmdRevoke, mustMarshal(&gatewayv1.RevokeRequest{
+		Conv: conv, Cmid: cmid, TargetSeq: target,
+	}))
+	f := c.expect(cmdError, seq, 10*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("撤回期望错误帧,拿到 cmd=%v", f)
 		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
 	}
 	var e gatewayv1.Error

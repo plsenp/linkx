@@ -56,6 +56,12 @@ const (
 	Cmd_CMD_HISTORY_EXPORT_CREATE_RESULT Cmd = 13 // S→C ExportCreateResult
 	Cmd_CMD_HISTORY_EXPORT_GET           Cmd = 14 // C→S ExportGetRequest
 	Cmd_CMD_HISTORY_EXPORT_GET_RESULT    Cmd = 15 // S→C ExportGetResult
+	// 撤回是一条独立的命令,不是「body 里带特殊内容的 Send」:撤回的正文
+	// 由服务端构造(target_sender 要查库),客户端只给 target_seq。合成一条
+	// 命令会让 Send 的 body 变成「有时是 Content、有时不是」,而分支依据
+	// 是客户端可控的字段。
+	Cmd_CMD_REVOKE     Cmd = 16 // C→S RevokeRequest
+	Cmd_CMD_REVOKE_ACK Cmd = 17 // S→C RevokeAck
 )
 
 // Enum value maps for Cmd.
@@ -77,6 +83,8 @@ var (
 		13: "CMD_HISTORY_EXPORT_CREATE_RESULT",
 		14: "CMD_HISTORY_EXPORT_GET",
 		15: "CMD_HISTORY_EXPORT_GET_RESULT",
+		16: "CMD_REVOKE",
+		17: "CMD_REVOKE_ACK",
 	}
 	Cmd_value = map[string]int32{
 		"CMD_UNSPECIFIED":                  0,
@@ -95,6 +103,8 @@ var (
 		"CMD_HISTORY_EXPORT_CREATE_RESULT": 13,
 		"CMD_HISTORY_EXPORT_GET":           14,
 		"CMD_HISTORY_EXPORT_GET_RESULT":    15,
+		"CMD_REVOKE":                       16,
+		"CMD_REVOKE_ACK":                   17,
 	}
 )
 
@@ -153,6 +163,12 @@ const (
 	// 与 BAD_REQUEST 分开:那个是「报文本身畸形」(客户端 bug,要升级),
 	// 这个是「内容不能发」(用户改一下就能发)。两者对用户的提示不同。
 	ErrorCode_ERROR_CODE_CONTENT_REJECTED ErrorCode = 104
+	// 这条消息不能撤回。三种原因共用一个码:不是自己的消息、不是可撤回的
+	// 类型(会话事件、另一条撤回)、目标不存在。对用户而言结论一样。
+	ErrorCode_ERROR_CODE_REVOKE_DENIED ErrorCode = 105
+	// 超过撤回时间窗口。客户端据此提示「超过 2 分钟不能撤回」,
+	// 而不是笼统的「不能撤回」。
+	ErrorCode_ERROR_CODE_REVOKE_EXPIRED ErrorCode = 106
 )
 
 // Enum value maps for ErrorCode.
@@ -173,6 +189,8 @@ var (
 		102: "ERROR_CODE_BLOCKED",
 		103: "ERROR_CODE_CONV_NOT_FOUND",
 		104: "ERROR_CODE_CONTENT_REJECTED",
+		105: "ERROR_CODE_REVOKE_DENIED",
+		106: "ERROR_CODE_REVOKE_EXPIRED",
 	}
 	ErrorCode_value = map[string]int32{
 		"ERROR_CODE_UNSPECIFIED":       0,
@@ -190,6 +208,8 @@ var (
 		"ERROR_CODE_BLOCKED":           102,
 		"ERROR_CODE_CONV_NOT_FOUND":    103,
 		"ERROR_CODE_CONTENT_REJECTED":  104,
+		"ERROR_CODE_REVOKE_DENIED":     105,
+		"ERROR_CODE_REVOKE_EXPIRED":    106,
 	}
 )
 
@@ -503,6 +523,136 @@ func (x *Error) GetMsg() string {
 	return ""
 }
 
+// RevokeRequest 撤回一条消息。
+//
+// 权限:只能撤回自己的、窗口内的用户消息。窗口由服务端配置(默认 2 分钟),
+// 客户端不该硬编码 —— 它只是提示文案的依据,判定永远在服务端。
+type RevokeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// cmid 是幂等键,语义同 SendRequest.cmid:超时重发不得产生第二条撤回。
+	Cmid string `protobuf:"bytes,2,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	// target_seq 是被撤回消息的 seq。
+	TargetSeq     int64 `protobuf:"varint,3,opt,name=target_seq,json=targetSeq,proto3" json:"target_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevokeRequest) Reset() {
+	*x = RevokeRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevokeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevokeRequest) ProtoMessage() {}
+
+func (x *RevokeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevokeRequest.ProtoReflect.Descriptor instead.
+func (*RevokeRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *RevokeRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *RevokeRequest) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+func (x *RevokeRequest) GetTargetSeq() int64 {
+	if x != nil {
+		return x.TargetSeq
+	}
+	return 0
+}
+
+// RevokeAck 是撤回被定序的确认。
+type RevokeAck struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// cmid 回显,客户端不必依赖帧头 Seq 关联。
+	Cmid string `protobuf:"bytes,1,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	// seq 是**这条撤回记录自己**的 seq,不是 target_seq。客户端按它去重与
+	// 排序:撤回也是流里的一条记录,占用一个位置。
+	Seq           int64 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	Dup           bool  `protobuf:"varint,3,opt,name=dup,proto3" json:"dup,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevokeAck) Reset() {
+	*x = RevokeAck{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevokeAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevokeAck) ProtoMessage() {}
+
+func (x *RevokeAck) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevokeAck.ProtoReflect.Descriptor instead.
+func (*RevokeAck) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *RevokeAck) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+func (x *RevokeAck) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *RevokeAck) GetDup() bool {
+	if x != nil {
+		return x.Dup
+	}
+	return false
+}
+
 // Push 是 pusher 的下行消息。
 type Push struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -515,13 +665,14 @@ type Push struct {
 	// 取。它只用于展示排序的兜底 —— 客户端要算时延必须用自己的时钟对齐,
 	// 不能拿它和服务端墙钟相减。
 	Ts int64 `protobuf:"varint,5,opt,name=ts,proto3" json:"ts,omitempty"`
-	// kind 区分用户消息与会话事件,取值与 deliver.Kind 一致:
-	//   ""           用户消息,body 是业务载荷
+	// kind 区分记录的性质,取值与 deliver.Kind 一致:
+	//   ""           用户消息,body 是 linkx.msg.v1.Content
 	//   "conv_event" 状态变更,body 是 linkx.conv.v1.ConvEvent
+	//   "revoke"     撤回,body 是 linkx.msg.v1.Revoke,要合并到 target_seq 上
 	//
 	// 它只能由服务端填:gateway 的 SendRequest 没有对应字段,客户端无法
-	// 伪造一条「X 退群了」注入消息流。用 string 而不是 enum 是为了和
-	// kafka header 里的取值原样对应,省掉一层映射表。
+	// 伪造一条「X 退群了」或「这条被撤回了」注入消息流。用 string 而不是
+	// enum 是为了和 kafka header 里的取值原样对应,省掉一层映射表。
 	Kind          string `protobuf:"bytes,6,opt,name=kind,proto3" json:"kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -529,7 +680,7 @@ type Push struct {
 
 func (x *Push) Reset() {
 	*x = Push{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[5]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -541,7 +692,7 @@ func (x *Push) String() string {
 func (*Push) ProtoMessage() {}
 
 func (x *Push) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[5]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -554,7 +705,7 @@ func (x *Push) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Push.ProtoReflect.Descriptor instead.
 func (*Push) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{5}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Push) GetConv() string {
@@ -608,7 +759,7 @@ type Kick struct {
 
 func (x *Kick) Reset() {
 	*x = Kick{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[6]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -620,7 +771,7 @@ func (x *Kick) String() string {
 func (*Kick) ProtoMessage() {}
 
 func (x *Kick) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[6]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -633,7 +784,7 @@ func (x *Kick) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Kick.ProtoReflect.Descriptor instead.
 func (*Kick) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{6}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Kick) GetReason() string {
@@ -667,7 +818,7 @@ type HistoryRequest struct {
 
 func (x *HistoryRequest) Reset() {
 	*x = HistoryRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[7]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -679,7 +830,7 @@ func (x *HistoryRequest) String() string {
 func (*HistoryRequest) ProtoMessage() {}
 
 func (x *HistoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[7]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -692,7 +843,7 @@ func (x *HistoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryRequest.ProtoReflect.Descriptor instead.
 func (*HistoryRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{7}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *HistoryRequest) GetConv() string {
@@ -738,7 +889,7 @@ type HistoryResult struct {
 
 func (x *HistoryResult) Reset() {
 	*x = HistoryResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[8]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -750,7 +901,7 @@ func (x *HistoryResult) String() string {
 func (*HistoryResult) ProtoMessage() {}
 
 func (x *HistoryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[8]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -763,7 +914,7 @@ func (x *HistoryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryResult.ProtoReflect.Descriptor instead.
 func (*HistoryResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{8}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *HistoryResult) GetMsgs() []*v1.Message {
@@ -811,7 +962,7 @@ type ExportCreateRequest struct {
 
 func (x *ExportCreateRequest) Reset() {
 	*x = ExportCreateRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -823,7 +974,7 @@ func (x *ExportCreateRequest) String() string {
 func (*ExportCreateRequest) ProtoMessage() {}
 
 func (x *ExportCreateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[9]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -836,7 +987,7 @@ func (x *ExportCreateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportCreateRequest.ProtoReflect.Descriptor instead.
 func (*ExportCreateRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{9}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ExportCreateRequest) GetConv() string {
@@ -876,7 +1027,7 @@ type ExportCreateResult struct {
 
 func (x *ExportCreateResult) Reset() {
 	*x = ExportCreateResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -888,7 +1039,7 @@ func (x *ExportCreateResult) String() string {
 func (*ExportCreateResult) ProtoMessage() {}
 
 func (x *ExportCreateResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[10]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -901,7 +1052,7 @@ func (x *ExportCreateResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportCreateResult.ProtoReflect.Descriptor instead.
 func (*ExportCreateResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{10}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ExportCreateResult) GetTask() *v1.ExportTask {
@@ -926,7 +1077,7 @@ type ExportGetRequest struct {
 
 func (x *ExportGetRequest) Reset() {
 	*x = ExportGetRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -938,7 +1089,7 @@ func (x *ExportGetRequest) String() string {
 func (*ExportGetRequest) ProtoMessage() {}
 
 func (x *ExportGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[11]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -951,7 +1102,7 @@ func (x *ExportGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportGetRequest.ProtoReflect.Descriptor instead.
 func (*ExportGetRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{11}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ExportGetRequest) GetTaskId() string {
@@ -977,7 +1128,7 @@ type ExportGetResult struct {
 
 func (x *ExportGetResult) Reset() {
 	*x = ExportGetResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -989,7 +1140,7 @@ func (x *ExportGetResult) String() string {
 func (*ExportGetResult) ProtoMessage() {}
 
 func (x *ExportGetResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[12]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1002,7 +1153,7 @@ func (x *ExportGetResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportGetResult.ProtoReflect.Descriptor instead.
 func (*ExportGetResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{12}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExportGetResult) GetTask() *v1.ExportTask {
@@ -1033,7 +1184,16 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x03dup\x18\x03 \x01(\bR\x03dup\"J\n" +
 	"\x05Error\x12/\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x1b.linkx.gateway.v1.ErrorCodeR\x04code\x12\x10\n" +
-	"\x03msg\x18\x02 \x01(\tR\x03msg\"|\n" +
+	"\x03msg\x18\x02 \x01(\tR\x03msg\"V\n" +
+	"\rRevokeRequest\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x12\n" +
+	"\x04cmid\x18\x02 \x01(\tR\x04cmid\x12\x1d\n" +
+	"\n" +
+	"target_seq\x18\x03 \x01(\x03R\ttargetSeq\"C\n" +
+	"\tRevokeAck\x12\x12\n" +
+	"\x04cmid\x18\x01 \x01(\tR\x04cmid\x12\x10\n" +
+	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x10\n" +
+	"\x03dup\x18\x03 \x01(\bR\x03dup\"|\n" +
 	"\x04Push\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x12\n" +
@@ -1064,7 +1224,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x18\n" +
 	"\arefresh\x18\x02 \x01(\bR\arefresh\"C\n" +
 	"\x0fExportGetResult\x120\n" +
-	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task*\xcd\x02\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task*\xf1\x02\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bCMD_AUTH\x10\x01\x12\x0f\n" +
@@ -1082,7 +1242,10 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x19CMD_HISTORY_EXPORT_CREATE\x10\f\x12$\n" +
 	" CMD_HISTORY_EXPORT_CREATE_RESULT\x10\r\x12\x1a\n" +
 	"\x16CMD_HISTORY_EXPORT_GET\x10\x0e\x12!\n" +
-	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f*\xa1\x03\n" +
+	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f\x12\x0e\n" +
+	"\n" +
+	"CMD_REVOKE\x10\x10\x12\x12\n" +
+	"\x0eCMD_REVOKE_ACK\x10\x11*\xde\x03\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -1098,7 +1261,9 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
 	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +
 	"\x19ERROR_CODE_CONV_NOT_FOUND\x10g\x12\x1f\n" +
-	"\x1bERROR_CODE_CONTENT_REJECTED\x10hB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x1bERROR_CODE_CONTENT_REJECTED\x10h\x12\x1c\n" +
+	"\x18ERROR_CODE_REVOKE_DENIED\x10i\x12\x1d\n" +
+	"\x19ERROR_CODE_REVOKE_EXPIRED\x10jB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once
@@ -1113,7 +1278,7 @@ func file_linkx_gateway_v1_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_gateway_v1_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(Cmd)(0),                    // 0: linkx.gateway.v1.Cmd
 	(ErrorCode)(0),              // 1: linkx.gateway.v1.ErrorCode
@@ -1122,27 +1287,29 @@ var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(*SendRequest)(nil),         // 4: linkx.gateway.v1.SendRequest
 	(*SendAck)(nil),             // 5: linkx.gateway.v1.SendAck
 	(*Error)(nil),               // 6: linkx.gateway.v1.Error
-	(*Push)(nil),                // 7: linkx.gateway.v1.Push
-	(*Kick)(nil),                // 8: linkx.gateway.v1.Kick
-	(*HistoryRequest)(nil),      // 9: linkx.gateway.v1.HistoryRequest
-	(*HistoryResult)(nil),       // 10: linkx.gateway.v1.HistoryResult
-	(*ExportCreateRequest)(nil), // 11: linkx.gateway.v1.ExportCreateRequest
-	(*ExportCreateResult)(nil),  // 12: linkx.gateway.v1.ExportCreateResult
-	(*ExportGetRequest)(nil),    // 13: linkx.gateway.v1.ExportGetRequest
-	(*ExportGetResult)(nil),     // 14: linkx.gateway.v1.ExportGetResult
-	(v1.Direction)(0),           // 15: linkx.history.v1.Direction
-	(*v1.Message)(nil),          // 16: linkx.history.v1.Message
-	(v1.OlderState)(0),          // 17: linkx.history.v1.OlderState
-	(*v1.ExportTask)(nil),       // 18: linkx.history.v1.ExportTask
+	(*RevokeRequest)(nil),       // 7: linkx.gateway.v1.RevokeRequest
+	(*RevokeAck)(nil),           // 8: linkx.gateway.v1.RevokeAck
+	(*Push)(nil),                // 9: linkx.gateway.v1.Push
+	(*Kick)(nil),                // 10: linkx.gateway.v1.Kick
+	(*HistoryRequest)(nil),      // 11: linkx.gateway.v1.HistoryRequest
+	(*HistoryResult)(nil),       // 12: linkx.gateway.v1.HistoryResult
+	(*ExportCreateRequest)(nil), // 13: linkx.gateway.v1.ExportCreateRequest
+	(*ExportCreateResult)(nil),  // 14: linkx.gateway.v1.ExportCreateResult
+	(*ExportGetRequest)(nil),    // 15: linkx.gateway.v1.ExportGetRequest
+	(*ExportGetResult)(nil),     // 16: linkx.gateway.v1.ExportGetResult
+	(v1.Direction)(0),           // 17: linkx.history.v1.Direction
+	(*v1.Message)(nil),          // 18: linkx.history.v1.Message
+	(v1.OlderState)(0),          // 19: linkx.history.v1.OlderState
+	(*v1.ExportTask)(nil),       // 20: linkx.history.v1.ExportTask
 }
 var file_linkx_gateway_v1_gateway_proto_depIdxs = []int32{
 	1,  // 0: linkx.gateway.v1.Error.code:type_name -> linkx.gateway.v1.ErrorCode
-	15, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
-	16, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
-	17, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
-	15, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
-	18, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
-	18, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
+	17, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
+	18, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
+	19, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
+	17, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
+	20, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
+	20, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
 	7,  // [7:7] is the sub-list for method output_type
 	7,  // [7:7] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
@@ -1161,7 +1328,7 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_gateway_v1_gateway_proto_rawDesc), len(file_linkx_gateway_v1_gateway_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

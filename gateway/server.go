@@ -22,6 +22,9 @@ type Config struct {
 	Listen string
 	Auth   Authenticator
 	Sender Sender
+	// Revoker 撤回消息。为 nil 时客户端撤不回(收到 CodeInternal),
+	// 收发消息不受影响。
+	Revoker Revoker
 	// Presence 维护「谁在线、在哪个网关」。为 nil 时网关不参与在线状态,
 	// 推送方就找不到这个实例上的连接 —— 只发不收的部署可以留空。
 	Presence Presence
@@ -113,6 +116,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	h := NewHandler(ctx, HandlerConfig{
 		Auth:           cfg.Auth,
 		Sender:         cfg.Sender,
+		Revoker:        cfg.Revoker,
 		Presence:       cfg.Presence,
 		History:        cfg.History,
 		Exports:        cfg.Exports,

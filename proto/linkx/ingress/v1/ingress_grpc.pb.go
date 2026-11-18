@@ -28,7 +28,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	IngressService_Send_FullMethodName = "/linkx.ingress.v1.IngressService/Send"
+	IngressService_Send_FullMethodName   = "/linkx.ingress.v1.IngressService/Send"
+	IngressService_Revoke_FullMethodName = "/linkx.ingress.v1.IngressService/Revoke"
 )
 
 // IngressServiceClient is the client API for IngressService service.
@@ -40,6 +41,17 @@ type IngressServiceClient interface {
 	//   - gRPC status:传输/内部故障,调用方应退避重试(重试安全,cmid 幂等);
 	//   - SendResponse.error:业务拒绝,调用方不得重试。
 	Send(ctx context.Context, in *SendRequest, opts ...grpc.CallOption) (*SendResponse, error)
+	// Revoke 撤回一条消息:校验 → 构造正文 → 写 raw → 等 seq。
+	//
+	// 它投进流的是一条 kind="revoke" 的记录,**不改写被撤回的那一行**。
+	// 归档之后原文在对象存储里,对象不能原地修改 —— 而「不改写又返回原文」
+	// 就是数据泄露。所以撤回只能是追加,客户端负责合并。
+	//
+	// 失败语义同 Send:
+	//   - gRPC status:传输/内部故障,或目标消息尚未落库(见 ingress.ErrTargetNotStored),
+	//     调用方应退避重试,重试安全(cmid 幂等);
+	//   - RevokeResponse.error:业务拒绝,调用方不得重试。
+	Revoke(ctx context.Context, in *RevokeRequest, opts ...grpc.CallOption) (*RevokeResponse, error)
 }
 
 type ingressServiceClient struct {
@@ -60,6 +72,16 @@ func (c *ingressServiceClient) Send(ctx context.Context, in *SendRequest, opts .
 	return out, nil
 }
 
+func (c *ingressServiceClient) Revoke(ctx context.Context, in *RevokeRequest, opts ...grpc.CallOption) (*RevokeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevokeResponse)
+	err := c.cc.Invoke(ctx, IngressService_Revoke_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // IngressServiceServer is the server API for IngressService service.
 // All implementations must embed UnimplementedIngressServiceServer
 // for forward compatibility.
@@ -69,6 +91,17 @@ type IngressServiceServer interface {
 	//   - gRPC status:传输/内部故障,调用方应退避重试(重试安全,cmid 幂等);
 	//   - SendResponse.error:业务拒绝,调用方不得重试。
 	Send(context.Context, *SendRequest) (*SendResponse, error)
+	// Revoke 撤回一条消息:校验 → 构造正文 → 写 raw → 等 seq。
+	//
+	// 它投进流的是一条 kind="revoke" 的记录,**不改写被撤回的那一行**。
+	// 归档之后原文在对象存储里,对象不能原地修改 —— 而「不改写又返回原文」
+	// 就是数据泄露。所以撤回只能是追加,客户端负责合并。
+	//
+	// 失败语义同 Send:
+	//   - gRPC status:传输/内部故障,或目标消息尚未落库(见 ingress.ErrTargetNotStored),
+	//     调用方应退避重试,重试安全(cmid 幂等);
+	//   - RevokeResponse.error:业务拒绝,调用方不得重试。
+	Revoke(context.Context, *RevokeRequest) (*RevokeResponse, error)
 	mustEmbedUnimplementedIngressServiceServer()
 }
 
@@ -81,6 +114,9 @@ type UnimplementedIngressServiceServer struct{}
 
 func (UnimplementedIngressServiceServer) Send(context.Context, *SendRequest) (*SendResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Send not implemented")
+}
+func (UnimplementedIngressServiceServer) Revoke(context.Context, *RevokeRequest) (*RevokeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Revoke not implemented")
 }
 func (UnimplementedIngressServiceServer) mustEmbedUnimplementedIngressServiceServer() {}
 func (UnimplementedIngressServiceServer) testEmbeddedByValue()                        {}
@@ -121,6 +157,24 @@ func _IngressService_Send_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _IngressService_Revoke_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevokeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IngressServiceServer).Revoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: IngressService_Revoke_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IngressServiceServer).Revoke(ctx, req.(*RevokeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // IngressService_ServiceDesc is the grpc.ServiceDesc for IngressService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -131,6 +185,10 @@ var IngressService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Send",
 			Handler:    _IngressService_Send_Handler,
+		},
+		{
+			MethodName: "Revoke",
+			Handler:    _IngressService_Revoke_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

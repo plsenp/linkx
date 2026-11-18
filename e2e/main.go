@@ -51,6 +51,7 @@ func main() {
 	rebal := flag.Bool("rebalance", false, "消费组扩缩容套件(形态 B 拓扑,必须先 reset.sh)")
 	arc := flag.Bool("archive", false, "归档与冷读套件(需要 -pg,必须先 reset.sh)")
 	audit := flag.Bool("audit", false, "业务消费组契约(必须先 reset.sh:用 FromStart 读全量)")
+	revoke := flag.Bool("revoke", false, "撤回套件(需要 ingress/core 配了很短的 revoke_window,先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
@@ -77,6 +78,12 @@ func main() {
 	}
 	if *audit {
 		if !runAudit() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *revoke {
+		if !runRevoke() {
 			os.Exit(1)
 		}
 		return

@@ -87,6 +87,41 @@ func (c *Client) Send(ctx context.Context, m deliver.Outbound) (deliver.Result, 
 	}
 }
 
+// Revoke 实现 gateway.Revoker。
+//
+// 三类结果的映射与 Send 相同。注意服务端的「目标还没落库」是 gRPC
+// Unavailable(可重试),不是业务拒绝 —— 网关拿到它回 TIMEOUT,客户端
+// 用同一个 cmid 重发是安全的。
+func (c *Client) Revoke(ctx context.Context, m deliver.Revoke) (deliver.Result, error) {
+	uid, err := strconv.ParseInt(m.Sender, 10, 64)
+	if err != nil {
+		return deliver.Result{}, fmt.Errorf("ingressclient: invalid sender %q", m.Sender)
+	}
+
+	resp, err := c.svc.Revoke(ctx, &ingressv1.RevokeRequest{
+		Uid:       uid,
+		Device:    m.Device,
+		Conv:      m.Conv,
+		Cmid:      m.Cmid,
+		TargetSeq: m.TargetSeq,
+	})
+	if err != nil {
+		return deliver.Result{}, err
+	}
+
+	switch r := resp.GetResult().(type) {
+	case *ingressv1.RevokeResponse_Ok:
+		return deliver.Result{Seq: r.Ok.GetSeq(), Dup: r.Ok.GetDup()}, nil
+	case *ingressv1.RevokeResponse_Error:
+		return deliver.Result{Busi: &deliver.BusiError{
+			Code: int32(busiToGatewayCode(r.Error.GetCode())),
+			Msg:  r.Error.GetMsg(),
+		}}, nil
+	default:
+		return deliver.Result{}, fmt.Errorf("ingressclient: empty RevokeResponse")
+	}
+}
+
 // busiToGatewayCode 把 ingress 的业务码翻译成网关协议的错误码。
 // 映射放在 client 而不是 gateway 包:gateway 不应该知道 IngressService 的枚举。
 func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {
@@ -101,6 +136,10 @@ func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {
 		return gatewayv1.ErrorCode_ERROR_CODE_CONV_NOT_FOUND
 	case ingressv1.BusiCode_BUSI_CODE_CONTENT_REJECTED:
 		return gatewayv1.ErrorCode_ERROR_CODE_CONTENT_REJECTED
+	case ingressv1.BusiCode_BUSI_CODE_REVOKE_DENIED:
+		return gatewayv1.ErrorCode_ERROR_CODE_REVOKE_DENIED
+	case ingressv1.BusiCode_BUSI_CODE_REVOKE_EXPIRED:
+		return gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED
 	default:
 		// 新增 BusiCode 忘了在这里加映射时会落到 BAD_REQUEST,而 BAD_REQUEST
 		// 的语义是「报文畸形,升级客户端」—— 对「内容不合规,改一下再发」

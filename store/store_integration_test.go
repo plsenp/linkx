@@ -220,6 +220,43 @@ func TestKindIsPreserved(t *testing.T) {
 	}
 }
 
+// LoadTarget 把「这一行不存在」表达成 (false, nil) 而不是 error。
+//
+// 撤回路径依赖这一点:a 发送 ack 只表示 seq 已分配,落库是另一个消费者。
+// 把「还没落库」也做成 error,调用方只能靠猜,猜错的后果是「刚发出去就
+// 想撤」被判成「消息不存在」。
+func TestLoadTargetMissingIsNotAnError(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t)
+	resetSchema(t, pool)
+	st := store.New(pool)
+
+	if _, err := st.Insert(ctx, []store.Message{msg("g:1", 1, 1001)}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	got, ok, err := st.LoadTarget(ctx, "g:1", 1)
+	if err != nil || !ok {
+		t.Fatalf("load existing: ok=%v err=%v", ok, err)
+	}
+	if got.Sender != 1001 || got.Seq != 1 {
+		t.Fatalf("target = %+v", got)
+	}
+
+	_, ok, err = st.LoadTarget(ctx, "g:1", 2)
+	if err != nil {
+		t.Fatalf("missing row must not be an error: %v", err)
+	}
+	if ok {
+		t.Fatal("missing row reported as found")
+	}
+
+	// 不存在的会话同样只是「没有」,不是故障。
+	if _, ok, err = st.LoadTarget(ctx, "g:none", 1); err != nil || ok {
+		t.Fatalf("unknown conv: ok=%v err=%v", ok, err)
+	}
+}
+
 // seq 是会话内序号,不同会话可以有相同的 seq。
 // 主键是 (conv_id, seq) 而不是 seq —— 这条验证它。
 func TestSeqIsScopedToConv(t *testing.T) {

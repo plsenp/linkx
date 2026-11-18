@@ -41,6 +41,12 @@ enum Cmd {
   CMD_HISTORY_EXPORT_CREATE_RESULT = 13; // S→C ExportCreateResult
   CMD_HISTORY_EXPORT_GET = 14;           // C→S ExportGetRequest
   CMD_HISTORY_EXPORT_GET_RESULT = 15;    // S→C ExportGetResult
+  // 撤回是一条独立的命令,不是「body 里带特殊内容的 Send」:撤回的正文
+  // 由服务端构造(target_sender 要查库),客户端只给 target_seq。合成一条
+  // 命令会让 Send 的 body 变成「有时是 Content、有时不是」,而分支依据
+  // 是客户端可控的字段。
+  CMD_REVOKE = 16;      // C→S RevokeRequest
+  CMD_REVOKE_ACK = 17;  // S→C RevokeAck
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -70,6 +76,12 @@ enum ErrorCode {
   // 与 BAD_REQUEST 分开:那个是「报文本身畸形」(客户端 bug,要升级),
   // 这个是「内容不能发」(用户改一下就能发)。两者对用户的提示不同。
   ERROR_CODE_CONTENT_REJECTED = 104;
+  // 这条消息不能撤回。三种原因共用一个码:不是自己的消息、不是可撤回的
+  // 类型(会话事件、另一条撤回)、目标不存在。对用户而言结论一样。
+  ERROR_CODE_REVOKE_DENIED = 105;
+  // 超过撤回时间窗口。客户端据此提示「超过 2 分钟不能撤回」,
+  // 而不是笼统的「不能撤回」。
+  ERROR_CODE_REVOKE_EXPIRED = 106;
 }
 
 // AuthRequest 必须是连接上的第一帧。
@@ -106,6 +118,28 @@ message Error {
   string msg = 2;
 }
 
+// RevokeRequest 撤回一条消息。
+//
+// 权限:只能撤回自己的、窗口内的用户消息。窗口由服务端配置(默认 2 分钟),
+// 客户端不该硬编码 —— 它只是提示文案的依据,判定永远在服务端。
+message RevokeRequest {
+  string conv = 1;
+  // cmid 是幂等键,语义同 SendRequest.cmid:超时重发不得产生第二条撤回。
+  string cmid = 2;
+  // target_seq 是被撤回消息的 seq。
+  int64 target_seq = 3;
+}
+
+// RevokeAck 是撤回被定序的确认。
+message RevokeAck {
+  // cmid 回显,客户端不必依赖帧头 Seq 关联。
+  string cmid = 1;
+  // seq 是**这条撤回记录自己**的 seq,不是 target_seq。客户端按它去重与
+  // 排序:撤回也是流里的一条记录,占用一个位置。
+  int64 seq = 2;
+  bool dup = 3;
+}
+
 // Push 是 pusher 的下行消息。
 message Push {
   string conv = 1;
@@ -117,13 +151,14 @@ message Push {
   // 取。它只用于展示排序的兜底 —— 客户端要算时延必须用自己的时钟对齐,
   // 不能拿它和服务端墙钟相减。
   int64 ts = 5;
-  // kind 区分用户消息与会话事件,取值与 deliver.Kind 一致:
-  //   ""           用户消息,body 是业务载荷
+  // kind 区分记录的性质,取值与 deliver.Kind 一致:
+  //   ""           用户消息,body 是 linkx.msg.v1.Content
   //   "conv_event" 状态变更,body 是 linkx.conv.v1.ConvEvent
+  //   "revoke"     撤回,body 是 linkx.msg.v1.Revoke,要合并到 target_seq 上
   //
   // 它只能由服务端填:gateway 的 SendRequest 没有对应字段,客户端无法
-  // 伪造一条「X 退群了」注入消息流。用 string 而不是 enum 是为了和
-  // kafka header 里的取值原样对应,省掉一层映射表。
+  // 伪造一条「X 退群了」或「这条被撤回了」注入消息流。用 string 而不是
+  // enum 是为了和 kafka header 里的取值原样对应,省掉一层映射表。
   string kind = 6;
 }
 

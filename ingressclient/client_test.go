@@ -34,13 +34,16 @@ func (f *fakeDeliverer) Send(_ context.Context, m deliver.Outbound) (deliver.Res
 // 这样验证的是 oneof 的编解码与错误映射,而不只是 client 的本地逻辑。
 func start(t *testing.T, d *fakeDeliverer, v ingress.Validator) *Client {
 	t.Helper()
+	return startWith(t, ingress.ServiceConfig{Deliverer: d, Validator: v})
+}
+
+// startWith 允许用例定制整个 ServiceConfig(撤回策略、超时……)。
+func startWith(t *testing.T, cfg ingress.ServiceConfig) *Client {
+	t.Helper()
+	cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
-		Deliverer: d,
-		Validator: v,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}))
+	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(cfg))
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 
@@ -116,6 +119,60 @@ func TestBusiToGatewayCode(t *testing.T) {
 			t.Fatalf("busiToGatewayCode(%v) = %v, want %v", c.in, got, c.want)
 		}
 	}
+}
+
+// 撤回的往返:uid 来自 Outbound.Sender(网关填的),target_seq 原样透传,
+// 正文由服务端构造 —— client 只负责把三个返回分支翻成 Result。
+func TestRevokeRoundTrip(t *testing.T) {
+	d := &fakeDeliverer{res: deliver.Result{Seq: 21, Dup: true}}
+	c := startWith(t, ingress.ServiceConfig{
+		Deliverer:    d,
+		RevokePolicy: allowRevoke{},
+	})
+
+	res, err := c.Revoke(context.Background(), deliver.Revoke{
+		Conv: "c1", Sender: "1001", Device: "ios", Cmid: "r1", TargetSeq: 19,
+	})
+	if err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if res.Seq != 21 || !res.Dup || res.Busi != nil {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(d.calls) != 1 || d.calls[0].Kind != deliver.KindRevoke || d.calls[0].Cmid != "r1" {
+		t.Fatalf("calls = %+v", d.calls)
+	}
+}
+
+func TestRevokeBusinessErrorRoundTrip(t *testing.T) {
+	c := startWith(t, ingress.ServiceConfig{
+		Deliverer:    &fakeDeliverer{},
+		RevokePolicy: denyRevoke{code: ingressv1.BusiCode_BUSI_CODE_REVOKE_EXPIRED},
+	})
+	res, err := c.Revoke(context.Background(), deliver.Revoke{
+		Conv: "c1", Sender: "1001", Cmid: "r1", TargetSeq: 19,
+	})
+	if err != nil {
+		t.Fatalf("业务拒绝不得报成 error: %v", err)
+	}
+	if res.Busi == nil {
+		t.Fatal("want Busi, got nil")
+	}
+	if res.Busi.Code != int32(gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED) {
+		t.Fatalf("code = %v, want REVOKE_EXPIRED", gatewayv1.ErrorCode(res.Busi.Code))
+	}
+}
+
+type allowRevoke struct{}
+
+func (allowRevoke) Check(_ context.Context, req *ingressv1.RevokeRequest) (ingress.RevokeTarget, error) {
+	return ingress.RevokeTarget{Seq: req.GetTargetSeq(), Sender: req.GetUid()}, nil
+}
+
+type denyRevoke struct{ code ingressv1.BusiCode }
+
+func (d denyRevoke) Check(context.Context, *ingressv1.RevokeRequest) (ingress.RevokeTarget, error) {
+	return ingress.RevokeTarget{}, &ingress.BusiRejection{Code: d.code, Msg: "rejected"}
 }
 
 func TestDeliverFailureIsError(t *testing.T) {

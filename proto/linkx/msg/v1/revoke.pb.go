@@ -36,6 +36,62 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// RevokeMode 说明这条撤回是谁发起的。客户端据此选文案 —— 这两种撤回对
+// 用户是两件不同的事,不能靠猜。
+type RevokeMode int32
+
+const (
+	// 零值按 SELF 处理:P3 时期的记录没有这个字段,它们全是本人撤回。
+	RevokeMode_REVOKE_MODE_UNSPECIFIED RevokeMode = 0
+	// 发送者自己撤回。客户端显示「某某撤回了一条消息」。
+	RevokeMode_REVOKE_MODE_SELF RevokeMode = 1
+	// 平台移除(被举报 / 审核漏掉)。客户端显示「该消息已被移除」。
+	// 与 SELF 分开是必须的:「本人后悔了」和「平台认定违规」不是同一种语义,
+	// 混在一起用户会以为发送者自己撤的。
+	RevokeMode_REVOKE_MODE_MODERATION RevokeMode = 2
+)
+
+// Enum value maps for RevokeMode.
+var (
+	RevokeMode_name = map[int32]string{
+		0: "REVOKE_MODE_UNSPECIFIED",
+		1: "REVOKE_MODE_SELF",
+		2: "REVOKE_MODE_MODERATION",
+	}
+	RevokeMode_value = map[string]int32{
+		"REVOKE_MODE_UNSPECIFIED": 0,
+		"REVOKE_MODE_SELF":        1,
+		"REVOKE_MODE_MODERATION":  2,
+	}
+)
+
+func (x RevokeMode) Enum() *RevokeMode {
+	p := new(RevokeMode)
+	*p = x
+	return p
+}
+
+func (x RevokeMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RevokeMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_linkx_msg_v1_revoke_proto_enumTypes[0].Descriptor()
+}
+
+func (RevokeMode) Type() protoreflect.EnumType {
+	return &file_linkx_msg_v1_revoke_proto_enumTypes[0]
+}
+
+func (x RevokeMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RevokeMode.Descriptor instead.
+func (RevokeMode) EnumDescriptor() ([]byte, []int) {
+	return file_linkx_msg_v1_revoke_proto_rawDescGZIP(), []int{0}
+}
+
 // Revoke 撤回流里的一条消息。
 type Revoke struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -47,7 +103,19 @@ type Revoke struct {
 	// 客户端本地若没有 target_seq 对应的消息(分页刚好切在两者之间、本地库
 	// 被清过、或换设备重装),靠它渲染「某某撤回了一条消息」。为 0 表示服务端
 	// 没有提供(本地联调关掉校验时会出现),此时只能渲染匿名占位。
-	TargetSender  int64 `protobuf:"varint,2,opt,name=target_sender,json=targetSender,proto3" json:"target_sender,omitempty"`
+	TargetSender int64      `protobuf:"varint,2,opt,name=target_sender,json=targetSender,proto3" json:"target_sender,omitempty"`
+	Mode         RevokeMode `protobuf:"varint,3,opt,name=mode,proto3,enum=linkx.msg.v1.RevokeMode" json:"mode,omitempty"`
+	// reason 是稳定的短标识(如 "porn" / "abuse"),不是给人看的句子。
+	//
+	// 传自由文本的代价是它本身又变成一段要审核的内容,而「审一条删除理由」
+	// 很荒谬。文案由客户端按 mode 选,reason 只用于统计与合规留痕。
+	// 本人撤回时为空。
+	Reason string `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	// case_ref 关联举报单/工单,不透明(IM 不解析它)。
+	//
+	// 审计链路不靠额外的表:业务方消费 kafka-seq 就能拿到这条记录里的
+	// reason 与 case_ref —— 与「统计/计费/审计走旁路消费组」是同一个机制。
+	CaseRef       string `protobuf:"bytes,5,opt,name=case_ref,json=caseRef,proto3" json:"case_ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -96,15 +164,44 @@ func (x *Revoke) GetTargetSender() int64 {
 	return 0
 }
 
+func (x *Revoke) GetMode() RevokeMode {
+	if x != nil {
+		return x.Mode
+	}
+	return RevokeMode_REVOKE_MODE_UNSPECIFIED
+}
+
+func (x *Revoke) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *Revoke) GetCaseRef() string {
+	if x != nil {
+		return x.CaseRef
+	}
+	return ""
+}
+
 var File_linkx_msg_v1_revoke_proto protoreflect.FileDescriptor
 
 const file_linkx_msg_v1_revoke_proto_rawDesc = "" +
 	"\n" +
-	"\x19linkx/msg/v1/revoke.proto\x12\flinkx.msg.v1\"L\n" +
+	"\x19linkx/msg/v1/revoke.proto\x12\flinkx.msg.v1\"\xad\x01\n" +
 	"\x06Revoke\x12\x1d\n" +
 	"\n" +
 	"target_seq\x18\x01 \x01(\x03R\ttargetSeq\x12#\n" +
-	"\rtarget_sender\x18\x02 \x01(\x03R\ftargetSenderB2Z0github.com/plsenp/linkx/proto/linkx/msg/v1;msgv1b\x06proto3"
+	"\rtarget_sender\x18\x02 \x01(\x03R\ftargetSender\x12,\n" +
+	"\x04mode\x18\x03 \x01(\x0e2\x18.linkx.msg.v1.RevokeModeR\x04mode\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12\x19\n" +
+	"\bcase_ref\x18\x05 \x01(\tR\acaseRef*[\n" +
+	"\n" +
+	"RevokeMode\x12\x1b\n" +
+	"\x17REVOKE_MODE_UNSPECIFIED\x10\x00\x12\x14\n" +
+	"\x10REVOKE_MODE_SELF\x10\x01\x12\x1a\n" +
+	"\x16REVOKE_MODE_MODERATION\x10\x02B2Z0github.com/plsenp/linkx/proto/linkx/msg/v1;msgv1b\x06proto3"
 
 var (
 	file_linkx_msg_v1_revoke_proto_rawDescOnce sync.Once
@@ -118,16 +215,19 @@ func file_linkx_msg_v1_revoke_proto_rawDescGZIP() []byte {
 	return file_linkx_msg_v1_revoke_proto_rawDescData
 }
 
+var file_linkx_msg_v1_revoke_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_linkx_msg_v1_revoke_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
 var file_linkx_msg_v1_revoke_proto_goTypes = []any{
-	(*Revoke)(nil), // 0: linkx.msg.v1.Revoke
+	(RevokeMode)(0), // 0: linkx.msg.v1.RevokeMode
+	(*Revoke)(nil),  // 1: linkx.msg.v1.Revoke
 }
 var file_linkx_msg_v1_revoke_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0, // 0: linkx.msg.v1.Revoke.mode:type_name -> linkx.msg.v1.RevokeMode
+	1, // [1:1] is the sub-list for method output_type
+	1, // [1:1] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_linkx_msg_v1_revoke_proto_init() }
@@ -140,13 +240,14 @@ func file_linkx_msg_v1_revoke_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_msg_v1_revoke_proto_rawDesc), len(file_linkx_msg_v1_revoke_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   1,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_linkx_msg_v1_revoke_proto_goTypes,
 		DependencyIndexes: file_linkx_msg_v1_revoke_proto_depIdxs,
+		EnumInfos:         file_linkx_msg_v1_revoke_proto_enumTypes,
 		MessageInfos:      file_linkx_msg_v1_revoke_proto_msgTypes,
 	}.Build()
 	File_linkx_msg_v1_revoke_proto = out.File

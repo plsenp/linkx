@@ -12,7 +12,17 @@
 |---|---|---|---|
 | `""` | `linkx.msg.v1.Content` | 客户端经 `CMD_SEND` | 按 `Content` 的分支渲染 |
 | `conv_event` | `linkx.conv.v1.ConvEvent` | relay(outbox),进程内 | 更新会话状态(成员、群名、禁言) |
-| `revoke` | `linkx.msg.v1.Revoke` | ingress 的 `Revoke` RPC | 把 `target_seq` 那条标记为已撤回 |
+| `revoke` | `linkx.msg.v1.Revoke` | ingress 的 `Revoke`(本人)或 `AdminRevoke`(后台) | 把 `target_seq` 那条标记为已撤回 |
+
+`revoke` 的 `Revoke.mode` 是**同一性质下的属性**,不是新 kind:
+
+| mode | 谁发起 | 客户端文案 |
+|---|---|---|
+| `SELF`(及零值) | 发送者本人,经网关 | 「某某撤回了一条消息」 |
+| `MODERATION` | 管理后台,经 `AdminRevoke` | 「该消息已被移除」 |
+
+判据见下面第 1 条的补充:多一个 kind 要多一套渲染与合并分支;多一个 enum
+值只多一个 case,合并逻辑完全复用。
 
 ## 加一个 kind 时必须回答的四个问题
 

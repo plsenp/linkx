@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/plsenp/linkx/deliver"
+	"github.com/plsenp/linkx/internal/caller"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
@@ -57,13 +58,22 @@ type RevokePolicy interface {
 	Check(ctx context.Context, req *ingressv1.RevokeRequest) (RevokeTarget, error)
 }
 
-// ServiceConfig 是 gRPC 服务的依赖。Validator / RevokePolicy 为 nil 表示不校验。
+// AdminRevokePolicy 判定管理后台的撤回。与 RevokePolicy 的差别见
+// AdminRevokeRules 的注释。
+type AdminRevokePolicy interface {
+	Check(ctx context.Context, req *ingressv1.AdminRevokeRequest) (RevokeTarget, error)
+}
+
+// ServiceConfig 是 gRPC 服务的依赖。Validator / 策略为 nil 表示不校验/未启用。
 type ServiceConfig struct {
 	Deliverer    Deliverer
 	Validator    Validator
 	RevokePolicy RevokePolicy
-	SendTimeout  time.Duration // 等 seq 的上限,默认 5s
-	Logger       *slog.Logger
+	// AdminRevokePolicy 为 nil 时 AdminRevoke 返回 Unimplemented:
+	// 没接管理后台的部署不该有一条能用的删消息接口。
+	AdminRevokePolicy AdminRevokePolicy
+	SendTimeout       time.Duration // 等 seq 的上限,默认 5s
+	Logger            *slog.Logger
 }
 
 // Service 实现 IngressService:解码 → 校验 → 投递 → 返回 seq。
@@ -76,6 +86,7 @@ type Service struct {
 	d       Deliverer
 	v       Validator
 	rp      RevokePolicy
+	arp     AdminRevokePolicy
 	timeout time.Duration
 	log     *slog.Logger
 }
@@ -91,6 +102,7 @@ func NewService(cfg ServiceConfig) *Service {
 		d:       cfg.Deliverer,
 		v:       cfg.Validator,
 		rp:      cfg.RevokePolicy,
+		arp:     cfg.AdminRevokePolicy,
 		timeout: cfg.SendTimeout,
 		log:     cfg.Logger,
 	}
@@ -194,6 +206,7 @@ func (s *Service) Revoke(ctx context.Context, req *ingressv1.RevokeRequest) (*in
 	body, err := proto.Marshal(&msgv1.Revoke{
 		TargetSeq:    tgt.Seq,
 		TargetSender: tgt.Sender,
+		Mode:         msgv1.RevokeMode_REVOKE_MODE_SELF,
 	})
 	if err != nil {
 		// proto3 没有必填字段,编码不会失败;走到这里是代码 bug。
@@ -214,8 +227,77 @@ func (s *Service) Revoke(ctx context.Context, req *ingressv1.RevokeRequest) (*in
 	return &ingressv1.RevokeResponse{Result: &ingressv1.RevokeResponse_Ok{Ok: ack}}, nil
 }
 
-// deliver 是 Send 与 Revoke 的共同尾巴:投递 → 等 seq → 把结果翻成响应。
+// AdminRevoke 移除一条被举报或审核漏掉的消息。
 //
+// 权限有两道,刻意冗余:
+//  1. 调用方令牌必须被认证为管理端(caller 包的白名单);
+//  2. 这里再查一次 ctx 里的 admin 标记。
+//
+// 第二道看起来多余,但它守的是唯一一条「配错了就能删任何人的消息」的路径:
+// 白名单里手滑给网关写个 "*",第一道就形同虚设,而这一条仍然拦得住。
+//
+// 鉴权关掉的部署(本地联调)没有调用方身份,所以这条 RPC 恒为 PermissionDenied
+// —— 「关掉鉴权」和「保留后台删消息的能力」不该同时成立。
+func (s *Service) AdminRevoke(ctx context.Context, req *ingressv1.AdminRevokeRequest) (*ingressv1.AdminRevokeResponse, error) {
+	if !caller.IsAdmin(ctx) {
+		return nil, status.Error(codes.PermissionDenied, "admin caller required")
+	}
+	if s.arp == nil {
+		// 没接管理后台:不要留一条能用的删消息接口。
+		return nil, status.Error(codes.Unimplemented, "admin revoke is not configured")
+	}
+	if req.GetConv() == "" || req.GetCmid() == "" {
+		return nil, status.Error(codes.InvalidArgument, "conv and cmid are required")
+	}
+	if req.GetOperatorUid() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "operator_uid is required")
+	}
+	if req.GetTargetSeq() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "target_seq must be positive")
+	}
+
+	tgt, err := s.arp.Check(ctx, req)
+	if err != nil {
+		var rej *BusiRejection
+		if errors.As(err, &rej) {
+			return &ingressv1.AdminRevokeResponse{Result: &ingressv1.AdminRevokeResponse_Error{
+				Error: &ingressv1.BusiError{Code: rej.Code, Msg: rej.Msg},
+			}}, nil
+		}
+		return nil, status.Errorf(codes.Unavailable, "admin revoke: %v", err)
+	}
+
+	body, err := proto.Marshal(&msgv1.Revoke{
+		TargetSeq:    tgt.Seq,
+		TargetSender: tgt.Sender,
+		Mode:         msgv1.RevokeMode_REVOKE_MODE_MODERATION,
+		Reason:       req.GetReason(),
+		CaseRef:      req.GetCaseRef(),
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "marshal admin revoke: %v", err)
+	}
+
+	// 记录的 sender 是操作人,不是原发送者。客户端靠 mode 而不是 sender
+	// 判断该怎么渲染 —— 让客户端从「sender 是不是群成员」去猜是不可靠的。
+	ack, err := s.deliver(ctx, deliver.Outbound{
+		Kind:   deliver.KindRevoke,
+		Conv:   req.GetConv(),
+		Sender: strconv.FormatInt(req.GetOperatorUid(), 10),
+		Cmid:   req.GetCmid(),
+		Body:   body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.log.Info("admin revoke",
+		"conv", req.GetConv(), "target_seq", tgt.Seq, "target_sender", tgt.Sender,
+		"operator", req.GetOperatorUid(), "reason", req.GetReason(),
+		"case_ref", req.GetCaseRef(), "seq", ack.GetSeq())
+	return &ingressv1.AdminRevokeResponse{Result: &ingressv1.AdminRevokeResponse_Ok{Ok: ack}}, nil
+}
+
+// deliver 是 Send 与 Revoke 的共同尾巴:投递 → 等 seq → 把结果翻成响应。//
 // 抽出来不是为了省几行:两条路径的失败语义必须一模一样(哪些算「可以重试」
 // 是协议的一部分),各写一遍迟早会漂。
 func (s *Service) deliver(ctx context.Context, m deliver.Outbound) (*ingressv1.SendAck, error) {

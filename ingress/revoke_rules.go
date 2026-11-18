@@ -36,6 +36,38 @@ type RevokeTarget struct {
 	Sender int64
 }
 
+// waitTarget 读目标行,给它 attempts-1 次重试的时间落库。
+//
+// 本人撤回与后台撤回共用它,但「等不到」的含义不同:前者说明 store 落后了
+// 或者这条根本不存在(二分不出来),后者说明消息已经归档或确实不存在。
+// 判定留各自的规则做,这里只负责「等够了没有」。
+func waitTarget(ctx context.Context, targets TargetLoader, conv string, seq int64,
+	attempts int, interval time.Duration, sleep func(context.Context, time.Duration),
+) (seqmsg.Message, bool, error) {
+	var (
+		m  seqmsg.Message
+		ok bool
+	)
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			sleep(ctx, interval)
+		}
+		var err error
+		m, ok, err = targets.LoadTarget(ctx, conv, seq)
+		if err != nil {
+			return seqmsg.Message{}, false, fmt.Errorf("load revoke target: %w", err)
+		}
+		if ok {
+			return m, true, nil
+		}
+		if ctx.Err() != nil {
+			// 调用方已经走了(网关超时、连接断开),不必再等。
+			return seqmsg.Message{}, false, ctx.Err()
+		}
+	}
+	return m, false, nil
+}
+
 // RevokeRulesConfig 是 RevokeRules 的依赖。
 type RevokeRulesConfig struct {
 	Targets TargetLoader
@@ -107,26 +139,10 @@ func NewRevokeRules(cfg RevokeRulesConfig) *RevokeRules {
 //     对它没有意义,先判归属会给出误导性的原因。
 //   - 归属在窗口之前:不是你的消息,就不该顺带告诉调用方「它过期了没有」。
 func (r *RevokeRules) Check(ctx context.Context, req *ingressv1.RevokeRequest) (RevokeTarget, error) {
-	var (
-		m  seqmsg.Message
-		ok bool
-	)
-	for i := 0; i < r.attempts; i++ {
-		if i > 0 {
-			r.sleep(ctx, r.interval)
-		}
-		var err error
-		m, ok, err = r.targets.LoadTarget(ctx, req.GetConv(), req.GetTargetSeq())
-		if err != nil {
-			return RevokeTarget{}, fmt.Errorf("load revoke target: %w", err)
-		}
-		if ok {
-			break
-		}
-		if ctx.Err() != nil {
-			// 调用方已经走了(网关超时、连接断开),不必再等。
-			return RevokeTarget{}, ctx.Err()
-		}
+	m, ok, err := waitTarget(ctx, r.targets, req.GetConv(), req.GetTargetSeq(),
+		r.attempts, r.interval, r.sleep)
+	if err != nil {
+		return RevokeTarget{}, err
 	}
 	if !ok {
 		return RevokeTarget{}, ErrTargetNotStored

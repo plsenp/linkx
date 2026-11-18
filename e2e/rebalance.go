@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/plsenp/linkx/internal/caller"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
@@ -250,7 +251,9 @@ func awaitPush(c *client, conv string, want int64, timeout time.Duration) *gatew
 func runRebalance() bool {
 	defer runCleanups()
 
-	conn, err := grpc.NewClient(coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(coreAddr, append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, caller.DialOptions(callerE2E, callerToken)...)...)
 	if err != nil {
 		fatal("dial core", err)
 	}

@@ -22,11 +22,14 @@ type Client struct {
 	svc  ingressv1.IngressServiceClient
 }
 
-// Dial 建立到 ingress 的连接。默认走明文(内网);要 mTLS 就自己传 DialOption。
+// Dial 建立到 ingress 的连接。默认走明文(内网);要 mTLS 就自己传 DialOption,
+// 它会覆盖下面这条默认值。
+//
+// 不能写成「opts 为空才补传输凭证」:调用方一旦传了鉴权拦截器(非空 opts),
+// 传输凭证就没人补了,连接建不起来,而报错是 "no transport security set",
+// 与真正的原因(少了一个 DialOption)毫无关系。
 func Dial(addr string, opts ...grpc.DialOption) (*Client, error) {
-	if len(opts) == 0 {
-		opts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	}
+	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("ingressclient: dial %s: %w", addr, err)
@@ -122,6 +125,34 @@ func (c *Client) Revoke(ctx context.Context, m deliver.Revoke) (deliver.Result, 
 	}
 }
 
+// AdminRevoke 是管理后台的撤回入口。调用方必须持有管理端令牌
+// (见 internal/caller),否则服务端返回 PermissionDenied。
+func (c *Client) AdminRevoke(ctx context.Context, m deliver.AdminRevoke) (deliver.Result, error) {
+	resp, err := c.svc.AdminRevoke(ctx, &ingressv1.AdminRevokeRequest{
+		Conv:        m.Conv,
+		TargetSeq:   m.TargetSeq,
+		OperatorUid: m.OperatorUID,
+		Cmid:        m.Cmid,
+		Reason:      m.Reason,
+		CaseRef:     m.CaseRef,
+	})
+	if err != nil {
+		return deliver.Result{}, err
+	}
+
+	switch r := resp.GetResult().(type) {
+	case *ingressv1.AdminRevokeResponse_Ok:
+		return deliver.Result{Seq: r.Ok.GetSeq(), Dup: r.Ok.GetDup()}, nil
+	case *ingressv1.AdminRevokeResponse_Error:
+		return deliver.Result{Busi: &deliver.BusiError{
+			Code: int32(busiToGatewayCode(r.Error.GetCode())),
+			Msg:  r.Error.GetMsg(),
+		}}, nil
+	default:
+		return deliver.Result{}, fmt.Errorf("ingressclient: empty AdminRevokeResponse")
+	}
+}
+
 // busiToGatewayCode 把 ingress 的业务码翻译成网关协议的错误码。
 // 映射放在 client 而不是 gateway 包:gateway 不应该知道 IngressService 的枚举。
 func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {
@@ -140,6 +171,10 @@ func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {
 		return gatewayv1.ErrorCode_ERROR_CODE_REVOKE_DENIED
 	case ingressv1.BusiCode_BUSI_CODE_REVOKE_EXPIRED:
 		return gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED
+	case ingressv1.BusiCode_BUSI_CODE_REVOKE_NOT_FOUND:
+		// 后台专用:目标不在热区。「不存在/已过期」在网关协议里已经有码,
+		// 不再加一个只有管理端会看到的枚举。
+		return gatewayv1.ErrorCode_ERROR_CODE_NOT_FOUND
 	default:
 		// 新增 BusiCode 忘了在这里加映射时会落到 BAD_REQUEST,而 BAD_REQUEST
 		// 的语义是「报文畸形,升级客户端」—— 对「内容不合规,改一下再发」

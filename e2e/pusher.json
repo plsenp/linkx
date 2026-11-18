@@ -22,5 +22,12 @@
     "ttl": "30s",
     "max_entries": 4096,
     "max_uids": 2000000
+  },
+
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "tk-pusher"
+    }
   }
 }

@@ -23,5 +23,20 @@
   "max_unauth": 10000,
   "max_unauth_per_ip": 200,
   "log_level": "debug",
-  "shutdown_timeout": "15s"
+  "shutdown_timeout": "15s",
+
+  "auth": {
+    "self": {
+      "name": "gateway",
+      "token": "tk-gateway"
+    },
+    "callers": {
+      "pusher": {
+        "token": "tk-pusher",
+        "allow": [
+          "/linkx.gateway.v1.GatewayPushService/*"
+        ]
+      }
+    }
+  }
 }

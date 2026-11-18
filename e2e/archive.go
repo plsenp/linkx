@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/plsenp/linkx/internal/caller"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
@@ -53,7 +54,9 @@ func runArchive(pgDSN string) bool {
 	}
 
 	// ---- 1. 建群 + 两个客户端 ----
-	conn, err := grpc.NewClient(coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(coreAddr, append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, caller.DialOptions(callerE2E, callerToken)...)...)
 	if err != nil {
 		fatal("dial core", err)
 	}

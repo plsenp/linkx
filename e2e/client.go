@@ -3,13 +3,13 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/plsenp/gwx"
+	"github.com/plsenp/gwx/transport/codec"
+	"google.golang.org/protobuf/proto"
 	"io"
 	"net"
 	"sync"
 	"time"
-	"github.com/plsenp/gwx"
-	"github.com/plsenp/gwx/transport/codec"
-	"google.golang.org/protobuf/proto"
 
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"

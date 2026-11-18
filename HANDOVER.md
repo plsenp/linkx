@@ -41,8 +41,9 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 |---|---|---|
 | `gateway/` | 可用 | — |
 | `presence/` | 可用 | — |
-| `ingress/` | 可用 | 无鉴权;撤回只支持撤自己的 |
-| `conv/` | 可用 | 无鉴权 |
+| `ingress/` | 可用 | 后台撤回限 90 天(热窗口),更早的归档消息撤不了 |
+| `conv/` | 可用 | `actor_uid` 仍由调用方自报(令牌只证明调用方是谁) |
+| `internal/caller/` | 可用 | 只有令牌,没有 mTLS;只覆盖 gRPC 面 |
 | `sequencer/` | 可用 | — |
 | `store/` + `history/` | 可用 | — |
 | `archive/`（冷读） | 可用 | 导出对象/孤儿对象 GC 未做 |

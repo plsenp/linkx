@@ -18,6 +18,19 @@ package linkx.msg.v1;
 
 option go_package = "github.com/plsenp/linkx/proto/linkx/msg/v1;msgv1";
 
+// RevokeMode 说明这条撤回是谁发起的。客户端据此选文案 —— 这两种撤回对
+// 用户是两件不同的事,不能靠猜。
+enum RevokeMode {
+  // 零值按 SELF 处理:P3 时期的记录没有这个字段,它们全是本人撤回。
+  REVOKE_MODE_UNSPECIFIED = 0;
+  // 发送者自己撤回。客户端显示「某某撤回了一条消息」。
+  REVOKE_MODE_SELF = 1;
+  // 平台移除(被举报 / 审核漏掉)。客户端显示「该消息已被移除」。
+  // 与 SELF 分开是必须的:「本人后悔了」和「平台认定违规」不是同一种语义,
+  // 混在一起用户会以为发送者自己撤的。
+  REVOKE_MODE_MODERATION = 2;
+}
+
 // Revoke 撤回流里的一条消息。
 message Revoke {
   // target_seq 是被撤回消息的 seq。它与本条记录同属一个会话,且必然小于
@@ -30,4 +43,19 @@ message Revoke {
   // 被清过、或换设备重装),靠它渲染「某某撤回了一条消息」。为 0 表示服务端
   // 没有提供(本地联调关掉校验时会出现),此时只能渲染匿名占位。
   int64 target_sender = 2;
+
+  RevokeMode mode = 3;
+
+  // reason 是稳定的短标识(如 "porn" / "abuse"),不是给人看的句子。
+  //
+  // 传自由文本的代价是它本身又变成一段要审核的内容,而「审一条删除理由」
+  // 很荒谬。文案由客户端按 mode 选,reason 只用于统计与合规留痕。
+  // 本人撤回时为空。
+  string reason = 4;
+
+  // case_ref 关联举报单/工单,不透明(IM 不解析它)。
+  //
+  // 审计链路不靠额外的表:业务方消费 kafka-seq 就能拿到这条记录里的
+  // reason 与 case_ref —— 与「统计/计费/审计走旁路消费组」是同一个机制。
+  string case_ref = 5;
 }

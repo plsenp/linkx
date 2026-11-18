@@ -34,6 +34,7 @@ import (
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
+	"github.com/plsenp/linkx/internal/caller"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
@@ -156,7 +157,7 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(cfg.Auth.ServerOptions()...)
 
 	// 校验读的状态与 ConvService 写的状态是同一个 Store:
 	// 分开实例化并不影响正确性(都落到同一个 PG),但会让「这里配了没」
@@ -189,12 +190,21 @@ func run(path string) error {
 		log.Warn("成员校验已关闭:所有消息跳过成员与封禁检查(内容校验仍生效)")
 		log.Warn("撤回校验已关闭:任何人都能撤回任何人的消息(仅本地联调)")
 	}
+	// 后台撤回的判定。它不跟 validation 开关走:那个开关的语义是
+	// 「信任调用方」,而后台撤回本来就只有被令牌认证为管理端的调用方
+	// 才够得着 —— 两道门是独立的。
+	adminRevoke := ingress.AdminRevokePolicy(ingress.NewAdminRevokeRules(ingress.AdminRevokeRulesConfig{
+		Targets: msgStore,
+		Window:  cfg.AdminRevokeWindow.Std(),
+	}))
+
 	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
-		Deliverer:    ing,
-		Validator:    validator,
-		RevokePolicy: revokePolicy,
-		SendTimeout:  cfg.SendTimeout.Std(),
-		Logger:       log,
+		Deliverer:         ing,
+		Validator:         validator,
+		RevokePolicy:      revokePolicy,
+		AdminRevokePolicy: adminRevoke,
+		SendTimeout:       cfg.SendTimeout.Std(),
+		Logger:            log,
 	}))
 	// ---- outbox relay:把状态变更事件投到 raw ----
 	//
@@ -340,7 +350,7 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
-		pc := pushclient.New(log)
+		pc := pushclient.New(log, cfg.Auth.DialOptions()...)
 		defer pc.Close()
 
 		// 收件人来自 convStore:校验读的状态、ConvService 写的状态、
@@ -470,6 +480,10 @@ type config struct {
 	// 才不可能发生。调大它之前先想清楚导出对象要不要重做。
 	RevokeWindow appconfig.Duration `json:"revoke_window"`
 
+	// AdminRevokeWindow 是后台可撤回的时间范围,默认 90 天。它必须是热表
+	// 保留期的下界 —— 超过热窗口的消息归档了,热表查不到行,判定无从做起。
+	AdminRevokeWindow appconfig.Duration `json:"admin_revoke_window"`
+
 	// Redis 目前只有 pusher 用:读在线状态(HVALS)。网关是写端,两边
 	// 必须指向同一个实例、同一个 db、同一个 key 前缀 —— 不然表现为
 	// 「推送永远找不到人」,且没有任何报错。
@@ -488,6 +502,10 @@ type config struct {
 		// 部署静默跳过校验,那是最危险的方向。
 		Enabled *bool `json:"enabled"`
 	} `json:"validation"`
+
+	// Auth 是调用方鉴权:谁能连进来、能调哪些 RPC。默认开启,
+	// 没配 callers 直接启动失败 —— 漏配的部署不该变成「内网通即有权」。
+	Auth caller.Settings `json:"auth"`
 
 	Store struct {
 		// 同样默认开启:核心链路跑通比「省一个消费者」重要。
@@ -579,6 +597,9 @@ func (c *config) setDefaults() error {
 	if c.RevokeWindow <= 0 {
 		c.RevokeWindow = appconfig.Duration(2 * time.Minute)
 	}
+	if c.AdminRevokeWindow <= 0 {
+		c.AdminRevokeWindow = appconfig.Duration(90 * 24 * time.Hour)
+	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)
 	}
@@ -602,6 +623,16 @@ func (c *config) setDefaults() error {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if err := c.Auth.ValidateInbound(); err != nil {
+		return err
+	}
+	// 内嵌 pusher 要调网关的推送服务,所以也要出站凭据;
+	// 关掉 pusher 的部署(形态 B 的 core)不该被迫配一个用不上的令牌。
+	if c.pusherOn() {
+		if err := c.Auth.ValidateOutbound(); err != nil {
+			return err
+		}
 	}
 	if c.PGDSN == "" {
 		return errors.New("pg_dsn 不能为空")

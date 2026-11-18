@@ -209,6 +209,10 @@ func TestRevokeDeliversServerBuiltBody(t *testing.T) {
 	if body.GetTargetSeq() != 3 || body.GetTargetSender() != revokeUID {
 		t.Fatalf("revoke body = %+v", &body)
 	}
+	// 本人撤回带 SELF。客户端靠 mode 选文案,不靠「sender 是不是群成员」猜。
+	if body.GetMode() != msgv1.RevokeMode_REVOKE_MODE_SELF {
+		t.Fatalf("mode = %v, want SELF", body.GetMode())
+	}
 }
 
 func TestRevokeRejectionDoesNotDeliver(t *testing.T) {

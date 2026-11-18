@@ -62,5 +62,37 @@
   },
   "cold_http": {
     "addr": "127.0.0.1:9095"
+  },
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "tk-pusher"
+    },
+    "callers": {
+      "gateway": {
+        "token": "tk-gateway",
+        "allow": [
+          "/linkx.ingress.v1.IngressService/Send",
+          "/linkx.ingress.v1.IngressService/Revoke",
+          "/linkx.history.v1.HistoryService/List",
+          "/linkx.history.v1.HistoryService/CreateExport",
+          "/linkx.history.v1.HistoryService/GetExport",
+          "/linkx.history.v1.HistoryService/RefreshExport"
+        ]
+      },
+      "admin": {
+        "token": "tk-admin",
+        "admin": true,
+        "allow": [
+          "/linkx.ingress.v1.IngressService/AdminRevoke"
+        ]
+      },
+      "e2e": {
+        "token": "tk-e2e",
+        "allow": [
+          "/linkx.conv.v1.ConvService/*"
+        ]
+      }
+    }
   }
 }

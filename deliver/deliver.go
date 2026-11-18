@@ -48,6 +48,20 @@ type Revoke struct {
 	TargetSeq int64
 }
 
+// AdminRevoke 是一条待定序的**后台**撤回请求。
+//
+// 与 Revoke 分开:它没有 Sender(发送者是谁要查库,不是调用方说的),
+// 多两个审计字段。合并成一个结构会让「Sender 到底是谁」变得含糊,
+// 而这正是两条路径最关键的区别。
+type AdminRevoke struct {
+	Conv        string
+	TargetSeq   int64
+	OperatorUID int64  // 操作人,写进记录的 sender
+	Cmid        string // 幂等键,后台生成
+	Reason      string // 稳定的短标识,不是给人看的句子
+	CaseRef     string // 关联举报单/工单,不透明
+}
+
 // Result 是投递结果。三态互斥,由高到低判断:
 //
 //	Invalid  sequencer 判定记录畸形(系统 bug)

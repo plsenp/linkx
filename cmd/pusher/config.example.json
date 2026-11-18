@@ -15,5 +15,11 @@
   "route_timeout": "5s",
   "retry_budget": "2m",
   "shutdown_timeout": "15s",
-  "log_level": "info"
+  "log_level": "info",
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "CHANGE-ME-pusher"
+    }
+  }
 }

@@ -46,6 +46,7 @@ import (
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
 	"github.com/plsenp/linkx/ingress"
+	"github.com/plsenp/linkx/internal/caller"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
@@ -136,14 +137,23 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(cfg.Auth.ServerOptions()...)
+
+	// 后台撤回的判定。它不跟 validation 开关走:那个开关的语义是
+	// 「信任调用方」,而后台撤回本来就只有被令牌认证为管理端的调用方
+	// 才够得着 —— 两道门是独立的。
+	adminRevoke := ingress.AdminRevokePolicy(ingress.NewAdminRevokeRules(ingress.AdminRevokeRulesConfig{
+		Targets: msgStore,
+		Window:  cfg.AdminRevokeWindow.Std(),
+	}))
 
 	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
-		Deliverer:    ing,
-		Validator:    validator,
-		RevokePolicy: revokePolicy,
-		SendTimeout:  cfg.SendTimeout.Std(),
-		Logger:       log,
+		Deliverer:         ing,
+		Validator:         validator,
+		RevokePolicy:      revokePolicy,
+		AdminRevokePolicy: adminRevoke,
+		SendTimeout:       cfg.SendTimeout.Std(),
+		Logger:            log,
 	}))
 
 	// ---- relay:把 outbox 事件投到 raw,先于 ConvService 构造 ----
@@ -309,6 +319,13 @@ type config struct {
 	// 对象要不要重做,是另一个量级的工程。调大它之前先想清楚这件事。
 	RevokeWindow appconfig.Duration `json:"revoke_window"`
 
+	// AdminRevokeWindow 是后台可撤回的时间范围,默认 90 天。
+	//
+	// 它必须是热表保留期的**下界**(不能比归档更久),否则「撤回一条已归档
+	// 的消息」会变成一个未定义行为:热表查不到行,判定无从做起,而归档对象
+	// 又不能原地改写。真要放开,先解决归档那一侧。
+	AdminRevokeWindow appconfig.Duration `json:"admin_revoke_window"`
+
 	Validation struct {
 		// 指针区分「没配」和「配了 false」。忘配的部署应该落到
 		// 「严格」这一侧,而不是静默放行。
@@ -329,6 +346,10 @@ type config struct {
 	ColdHTTP struct {
 		Addr string `json:"addr"`
 	} `json:"cold_http"`
+
+	// Auth 是调用方鉴权:谁能连进来、能调哪些 RPC。默认开启,
+	// 没配 callers 直接启动失败 —— 漏配的部署不该变成「内网通即有权」。
+	Auth caller.Settings `json:"auth"`
 }
 
 func (c *config) setDefaults() error {
@@ -356,8 +377,14 @@ func (c *config) setDefaults() error {
 	if c.RevokeWindow <= 0 {
 		c.RevokeWindow = appconfig.Duration(2 * time.Minute)
 	}
+	if c.AdminRevokeWindow <= 0 {
+		c.AdminRevokeWindow = appconfig.Duration(90 * 24 * time.Hour)
+	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if err := c.Auth.ValidateInbound(); err != nil {
+		return err
 	}
 	if c.PGDSN == "" {
 		return errors.New("pg_dsn 不能为空")

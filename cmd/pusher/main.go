@@ -25,6 +25,7 @@ import (
 	"github.com/redis/rueidis"
 
 	"github.com/plsenp/linkx/conv"
+	"github.com/plsenp/linkx/internal/caller"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
 	"github.com/plsenp/linkx/pushclient"
@@ -86,7 +87,7 @@ func run(path string) error {
 	}
 
 	// ---- 网关连接池 ----
-	pc := pushclient.New(log)
+	pc := pushclient.New(log, cfg.Auth.DialOptions()...)
 	defer pc.Close()
 
 	fan, err := pusher.NewFanout(conv.NewMemberSource(conv.NewStore(pool), cfg.MemberCache.toConv(), log), reader, pc, pusher.Config{
@@ -199,9 +200,15 @@ type config struct {
 	LogLevel        string             `json:"log_level"`
 
 	MemberCache memberCacheConfig `json:"member_cache"`
+
+	// Auth 是出站身份:pusher 调网关的 GatewayPushService 时用。
+	Auth caller.Settings `json:"auth"`
 }
 
 func (c *config) setDefaults() error {
+	if err := c.Auth.ValidateOutbound(); err != nil {
+		return err
+	}
 	if c.SeqTopic == "" {
 		c.SeqTopic = "kafka-seq"
 	}

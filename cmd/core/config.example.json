@@ -42,5 +42,31 @@
     "persist_timeout": "15s",
     "max_convs": 1048576,
     "queue_batches": 256
+  },
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "CHANGE-ME-pusher"
+    },
+    "callers": {
+      "gateway": {
+        "token": "CHANGE-ME-gateway",
+        "allow": [
+          "/linkx.ingress.v1.IngressService/Send",
+          "/linkx.ingress.v1.IngressService/Revoke",
+          "/linkx.history.v1.HistoryService/List",
+          "/linkx.history.v1.HistoryService/CreateExport",
+          "/linkx.history.v1.HistoryService/GetExport",
+          "/linkx.history.v1.HistoryService/RefreshExport"
+        ]
+      },
+      "admin": {
+        "token": "CHANGE-ME-admin",
+        "admin": true,
+        "allow": [
+          "/linkx.ingress.v1.IngressService/AdminRevoke"
+        ]
+      }
+    }
   }
 }

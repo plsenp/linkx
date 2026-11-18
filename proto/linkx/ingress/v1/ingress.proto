@@ -56,6 +56,35 @@ message RevokeResponse {
   }
 }
 
+// AdminRevokeRequest 由管理后台发起:移除一条被举报或审核漏掉的消息。
+//
+// 它与 RevokeRequest 分开,不是一个 RPC 加个「管理员」开关:
+//   - 没有 uid 字段。发送者是谁由 target_seq 查出来,不是调用方说的。
+//   - operator_uid 是审计字段,不是发送者 —— 名字刻意不叫 uid,免得被
+//     当成「以谁的身份发」。
+//   - 多两个审计字段(reason / case_ref),它们会进消息流,业务方消费
+//     kafka-seq 就能拿到,不需要在 IM 里存工单。
+message AdminRevokeRequest {
+  string conv = 1;
+  int64 target_seq = 2;
+  // operator_uid 是后台的操作人。调用方已由令牌认证为管理端(见 caller 包),
+  // 操作人是谁由后台自己的登录体系保证,IM 只负责把它记进流里。
+  int64 operator_uid = 3;
+  // cmid 是幂等键,由后台生成(通常是它自己的操作 id)。
+  string cmid = 4;
+  // reason 是稳定的短标识,不是给人看的句子。
+  string reason = 5;
+  // case_ref 关联举报单/工单,不透明。
+  string case_ref = 6;
+}
+
+message AdminRevokeResponse {
+  oneof result {
+    SendAck ok = 1;
+    BusiError error = 2;
+  }
+}
+
 // BusiCode 是业务拒绝码。它与传输层的 ErrorCode 分开:前者由 ingress 的
 // 校验步骤判定,后者由网关判定,两者的重试语义不同。
 enum BusiCode {
@@ -69,6 +98,9 @@ enum BusiCode {
   BUSI_CODE_REVOKE_DENIED = 6;
   // 超过撤回时间窗口。
   BUSI_CODE_REVOKE_EXPIRED = 7;
+  // 目标不在热表里(已归档或不存在)。只出现在后台撤回:本人撤回的窗口是
+  // 2 分钟,查不到按「还没落库」重试;后台的窗口是 90 天,查不到就是真没了。
+  BUSI_CODE_REVOKE_NOT_FOUND = 8;
 }
 
 message BusiError {
@@ -105,4 +137,16 @@ service IngressService {
   //     调用方应退避重试,重试安全(cmid 幂等);
   //   - RevokeResponse.error:业务拒绝,调用方不得重试。
   rpc Revoke(RevokeRequest) returns (RevokeResponse);
+
+  // AdminRevoke 由管理后台撤回**别人**的消息:被举报的、审核漏掉的。
+  //
+  // 权限:调用方必须被认证为管理端(caller.Entry.admin),而且这条 RPC 只
+  // 出现在管理端的 allow 列表里。网关的令牌调不动它 —— e2e 有一条断言守着。
+  //
+  // 时间窗口与本人撤回不同:默认 90 天(热表保留期)。这不是产品偏好,
+  // 是架构边界 —— 超过热窗口的消息已经归档,查不到行就无法判定,更无法保证
+  // 「撤回之后冷读不会返回原文」。超过窗口一律拒绝,不假装成功。
+  //
+  // 未接通这条 RPC 的部署(没配 admin 调用方)表现为 PermissionDenied。
+  rpc AdminRevoke(AdminRevokeRequest) returns (AdminRevokeResponse);
 }

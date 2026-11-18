@@ -57,9 +57,9 @@ func New(log *slog.Logger, opts ...grpc.DialOption) *Client {
 	if log == nil {
 		log = slog.Default()
 	}
-	if len(opts) == 0 {
-		opts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	}
+	// 明文在前、调用方的选项在后:后者覆盖前者。不能写成「opts 为空才补」,
+	// 否则传了鉴权拦截器就没有传输凭证了。
+	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
 	return &Client{
 		conns: make(map[string]*entry),
 		log:   log,

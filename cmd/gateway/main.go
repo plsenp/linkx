@@ -22,6 +22,7 @@ import (
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/historyclient"
 	"github.com/plsenp/linkx/ingressclient"
+	"github.com/plsenp/linkx/internal/caller"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
@@ -52,7 +53,7 @@ func run(path string) error {
 	//
 	// IngressService 与 HistoryService 都在 core 上,共用这一条连接 ——
 	// 两条独立的连接只会让 keepalive、重连状态、连接数各维护一份。
-	mc, err := ingressclient.Dial(cfg.CoreAddr)
+	mc, err := ingressclient.Dial(cfg.CoreAddr, cfg.Auth.DialOptions()...)
 	if err != nil {
 		return err
 	}
@@ -101,7 +102,7 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(cfg.Auth.ServerOptions()...)
 	gatewayv1.RegisterGatewayPushServiceServer(gs, srv.PushService())
 	go func() {
 		// GracefulStop / Stop 之后 Serve 返回 ErrServerStopped,那不是故障。
@@ -253,9 +254,19 @@ type config struct {
 	MaxUnauth       int                `json:"max_unauth"`
 	MaxUnauthPerIP  int                `json:"max_unauth_per_ip"`
 	LogLevel        string             `json:"log_level"`
+
+	// Auth 两个方向都要:入站是 pusher 调 GatewayPushService,出站是网关
+	// 自己调 IngressService / HistoryService。
+	Auth caller.Settings `json:"auth"`
 }
 
 func (c *config) setDefaults() error {
+	if err := c.Auth.ValidateInbound(); err != nil {
+		return err
+	}
+	if err := c.Auth.ValidateOutbound(); err != nil {
+		return err
+	}
 	if c.Listen == "" {
 		c.Listen = ":8080"
 	}

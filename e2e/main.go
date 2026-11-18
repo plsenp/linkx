@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/plsenp/linkx/internal/caller"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
@@ -41,6 +42,12 @@ const (
 	// 冷数据下载端点的地址。它是部署配置,不属于协议 —— 服务端只下发
 	// 相对路径,客户端自己拼。
 	coldBaseURL = "http://127.0.0.1:9095"
+
+	// 直接调 ConvService 时用的调用方身份,必须与 core.json / ingress.json
+	// 的 auth.callers.e2e 一致。客户端(长连接)不需要它:那是另一套认证
+	// (token → uid),走网关自己的 Authenticator。
+	callerE2E   = "e2e"
+	callerToken = "tk-e2e"
 )
 
 var failed int
@@ -52,6 +59,7 @@ func main() {
 	arc := flag.Bool("archive", false, "归档与冷读套件(需要 -pg,必须先 reset.sh)")
 	audit := flag.Bool("audit", false, "业务消费组契约(必须先 reset.sh:用 FromStart 读全量)")
 	revoke := flag.Bool("revoke", false, "撤回套件(需要 ingress/core 配了很短的 revoke_window,先 reset.sh)")
+	admin := flag.Bool("admin", false, "后台撤回与管理端权限边界(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
@@ -88,12 +96,20 @@ func main() {
 		}
 		return
 	}
+	if *admin {
+		if !runAdmin() {
+			os.Exit(1)
+		}
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	// ---- 1. 建群(直接打 ConvService,客户端没有这个能力) ----
-	conn, err := grpc.NewClient(coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(coreAddr, append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, caller.DialOptions(callerE2E, callerToken)...)...)
 	if err != nil {
 		fatal("dial core", err)
 	}

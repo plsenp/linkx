@@ -257,6 +257,40 @@ redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)�
 反向验证:把 `RevokeRules` 的归属判定短路(`if false && m.Sender != ...`),
 第 4 条立刻变红;其余断言照常通过 —— 说明它真的在测归属,不是在测别的东西。
 
+## 后台撤回与权限边界（`./bin/e2e -admin`）
+
+验「只有管理后台能撤回别人的消息」这条边界,以及撤回后的语义。
+
+```bash
+./bin/e2e -admin           # 需要 core + gateway(或完整形态 B),先 reset.sh
+```
+
+10 条断言,分两半:
+
+**权限**(少了这半,「能撤」本身没有意义 —— 任何人能撤等于没有人能撤)
+
+- 管理端令牌 → `AdminRevoke` 成功
+- 网关令牌 → 同一条 RPC `PermissionDenied`(白名单)
+- 管理端令牌 → `Send` 也 `PermissionDenied`(白名单是双向的)
+- 不带令牌 → `Unauthenticated`
+
+**语义**
+
+- 被处理方与群内其他人都收到 `kind=revoke`、`mode=MODERATION` 的推送
+- `reason` / `case_ref` 原样进流(审计靠消费 `kafka-seq`,不靠额外的表)
+- 记录的 `sender` 是操作人(9001),原发送者在 `target_sender`
+- 原文仍在流里,多出来的是一条移除记录(与 `-revoke` 同一条不变式)
+- 同 `cmid` 重发命中幂等(后台的重试不该留两条移除记录)
+- 不在热区的目标 → `NOT_FOUND`(业务拒绝,不是超时)
+
+**令牌在配置里**:`core.json` / `ingress.json` 的 `auth.callers`(gateway / admin /
+e2e),`gateway.json` / `pusher.json` 的 `auth.self`。改一处必须同时改另一边,
+否则表现是 `Unauthenticated` —— 那是刻意的:它不会静默降级成「不鉴权」。
+
+反向验证过:把 `core.json` 里 gateway 的 allow 列表加上 `AdminRevoke` 并给
+它 `"admin": true`,第 2 条立刻变红(返回 OK)。说明那条断言真的在测权限,
+不是在测别的什么。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

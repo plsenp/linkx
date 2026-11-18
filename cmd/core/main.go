@@ -413,7 +413,7 @@ func run(path string) error {
 	if fan != nil {
 		s := fan.Stats()
 		log.Info("pusher stats",
-			"messages", s.Messages, "recipients", s.Recipients,
+			"messages", s.Messages, "batches", s.Batches, "recipients", s.Recipients,
 			"delivered", s.Delivered, "failed", s.Failed, "offline", s.Offline,
 			"no_route", s.NoRoute, "push_errors", s.PushErrors,
 			"route_errors", s.RouteErrors, "dead", s.Dead, "invalid", s.Invalid)

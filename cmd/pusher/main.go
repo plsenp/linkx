@@ -144,7 +144,7 @@ func run(path string) error {
 
 	s := fan.Stats()
 	log.Info("pusher stopped",
-		"messages", s.Messages, "recipients", s.Recipients,
+		"messages", s.Messages, "batches", s.Batches, "recipients", s.Recipients,
 		"delivered", s.Delivered, "failed", s.Failed, "offline", s.Offline,
 		"no_route", s.NoRoute, "push_errors", s.PushErrors,
 		"route_errors", s.RouteErrors, "dead", s.Dead, "invalid", s.Invalid)

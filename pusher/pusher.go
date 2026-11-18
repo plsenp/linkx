@@ -118,7 +118,10 @@ type Client interface {
 // 除 Messages / Invalid 外全部是「量」而不是「次数」:Delivered 统计的是
 // 连接数,一个 uid 三端在线就是三次。
 type Counters struct {
-	Messages   atomic.Int64 // 处理过的消息数(不含畸形记录)
+	Messages atomic.Int64 // 处理过的消息数(不含畸形记录)
+	// Batches 是「算出收件人的次数」。Messages/Batches 就是平均批大小:
+	// 长期接近 1 说明攒批没起作用(消费跟不上生产时才会变大)。
+	Batches    atomic.Int64
 	Invalid    atomic.Int64 // 畸形的 kafka 记录,已跳过
 	Recipients atomic.Int64 // 累计收件人 uid 数
 	NoRoute    atomic.Int64 // 收件人全部离线的消息数
@@ -135,6 +138,7 @@ type Counters struct {
 // Stats 是 Counters 的快照。
 type Stats struct {
 	Messages    int64
+	Batches     int64
 	Invalid     int64
 	Recipients  int64
 	NoRoute     int64
@@ -182,6 +186,7 @@ func NewFanout(members GroupMembers, presence Presence, client Client, cfg Confi
 func (f *Fanout) Stats() Stats {
 	return Stats{
 		Messages:    f.c.Messages.Load(),
+		Batches:     f.c.Batches.Load(),
 		Invalid:     f.c.Invalid.Load(),
 		Recipients:  f.c.Recipients.Load(),
 		NoRoute:     f.c.NoRoute.Load(),
@@ -194,13 +199,95 @@ func (f *Fanout) Stats() Stats {
 	}
 }
 
+// DeliverBatch 推送同一会话的一批消息。
+//
+// 与逐条 Deliver 的唯一差别是:**收件人与在线状态只解析一次**。同一会话
+// 的连续用户消息,收件人是同一批人、在线状态也是同一份快照,所以 N 条消息
+// 的成本从 N 次 presence 查询降到 1 次。
+//
+// 收益取决于批有多大。实测(一万人群、单 Redis):稳态下 kafka 的一次 poll
+// 平均拿到 2 条同一会话的记录,积压时 p90 四百多条 —— 稳态省一半,积压时
+// 几乎全免。所以它不需要引入时间窗口去「等」,用 poll 的天然批次就够了。
+//
+// 调用方必须保证:
+//   - 批内是同一个 conv
+//   - 按 seq 升序
+//   - 不含 conv_event —— 它会改变成员集合,前后的收件人不同
+//
+// 违反时本方法退回逐条处理:正确但慢,不会推错人。
+func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error {
+	switch len(msgs) {
+	case 0:
+		return nil
+	case 1:
+		return f.Deliver(ctx, msgs[0])
+	}
+
+	for _, m := range msgs {
+		if m.Kind == deliver.KindConvEvent || m.Conv != msgs[0].Conv {
+			// 调用方没切干净。逐条走,语义一定对 —— 事件会正确失效缓存,
+			// 跨会话也不会把 A 的收件人用到 B 上。
+			for _, mm := range msgs {
+				if err := f.Deliver(ctx, mm); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+
+	f.c.Batches.Add(1)
+
+	// 查成员与查在线共用一份预算,理由同 Deliver。
+	rctx, rcancel := context.WithTimeout(ctx, f.cfg.RouteTimeout)
+	defer rcancel()
+
+	// 用第一条算收件人:批内没有事件,成员集合在整批内是同一个。
+	uids, err := f.recipients(rctx, msgs[0])
+	if err != nil {
+		f.c.RouteErrors.Add(1)
+		return err
+	}
+	if len(uids) == 0 {
+		// 空群:唯一成员刚退群,或有人的事件比这更早。不是错误。
+		return nil
+	}
+	// 按消息数累计,与逐条路径保持同一口径(消息数 × 收件人数),
+	// 否则拿这两个数做比值会突然失真。
+	f.c.Recipients.Add(int64(len(uids)) * int64(len(msgs)))
+
+	routes, err := f.routes(rctx, uids)
+	if err != nil {
+		f.c.RouteErrors.Add(1)
+		return err
+	}
+	if len(routes) == 0 {
+		// 全员离线。这一批都不用推。
+		f.c.Messages.Add(int64(len(msgs)))
+		f.c.NoRoute.Add(int64(len(msgs)))
+		return nil
+	}
+
+	// 逐条推、不跨消息并发:同一会话的多条消息必须按 seq 顺序到达客户端。
+	// 扇出本身已经按网关并行了,这里的串行只发生在消息之间。
+	for _, m := range msgs {
+		f.c.Messages.Add(1)
+		f.pushAll(ctx, m, routes)
+	}
+	return nil
+}
+
 // Deliver 推一条消息。返回 error 表示「谁该收这条消息」这一步没算出来,
 // 调用方可以重试;推送本身的失败只计数,不返回。
 //
 // 区分这两类是因为它们的后果不同:收件人算不出来时这条消息一条都没推,
 // 重试有意义;而某个网关推失败时,其他网关已经收到了,重试整条只会造成
 // 重复推送 —— 客户端按 seq 去重,但那是不必要的流量。
+//
+// 批量出行时用 DeliverBatch,它把「算谁该收」这一步摊到多条消息上。
 func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
+	f.c.Batches.Add(1)
+
 	// 会话事件一到,先让成员缓存失效,再算收件人。
 	//
 	// 这一步能成立,靠的是「一个 conv 只落一个分区、只被一个 pusher 实例

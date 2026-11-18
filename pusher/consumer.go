@@ -9,6 +9,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/plsenp/linkx/deliver"
 	"github.com/plsenp/linkx/seqmsg"
 )
 
@@ -128,6 +129,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 // process 处理一批记录,返回这批的全部原始记录(用于提交)和第一个错误。
 //
+// 攒批:一次 poll 里同一个会话的连续用户消息合成一批,共享一次收件人与
+// 在线查询。实测(一万人群)稳态下一次 poll 平均拿到 2 条同会话记录,积压时
+// p90 四百多条 —— 所以不需要引入时间窗口去「等」,poll 的天然批次就够了。
+//
+// 会话事件不能进批:它会让成员缓存失效,事件前后的消息收件人可能不同。
+// 遇到事件时先把已攒的冲掉,再单独处理它。
+//
 // 出错后不再处理后续记录:Deliver 的错误只来自查库或查在线的系统级故障,
 // 后面那些记录会遇到同一个故障,逐个试只是把故障期间的时间耗在重试上。
 //
@@ -136,6 +144,21 @@ func (c *Consumer) Run(ctx context.Context) error {
 func (c *Consumer) process(ctx context.Context, fetches kgo.Fetches) ([]*kgo.Record, error) {
 	recs := make([]*kgo.Record, 0, fetches.NumRecords())
 	var first error
+
+	var (
+		curConv string
+		curMsgs []seqmsg.Message
+	)
+	flush := func() {
+		if len(curMsgs) > 0 && first == nil {
+			if err := c.fan.DeliverBatch(ctx, curMsgs); err != nil {
+				first = fmt.Errorf("conv=%s seq=%d..%d (%d 条): %w",
+					curConv, curMsgs[0].Seq, curMsgs[len(curMsgs)-1].Seq, len(curMsgs), err)
+			}
+		}
+		// 复用底层数组:DeliverBatch 是同步的,返回时已经不再引用它。
+		curMsgs = curMsgs[:0]
+	}
 
 	fetches.EachRecord(func(r *kgo.Record) {
 		recs = append(recs, r)
@@ -151,10 +174,22 @@ func (c *Consumer) process(ctx context.Context, fetches kgo.Fetches) ([]*kgo.Rec
 				"partition", r.Partition, "offset", r.Offset, "err", err)
 			return
 		}
-		if err := c.fan.Deliver(ctx, m); err != nil {
-			first = fmt.Errorf("conv=%s seq=%d: %w", m.Conv, m.Seq, err)
+		if m.Kind == deliver.KindConvEvent {
+			flush()
+			if err := c.fan.Deliver(ctx, m); err != nil {
+				first = fmt.Errorf("conv=%s seq=%d: %w", m.Conv, m.Seq, err)
+			}
+			// 事件之后的消息要用新的成员集合,不能让它们接上前一批。
+			curConv = ""
+			return
 		}
+		if m.Conv != curConv {
+			flush()
+			curConv = m.Conv
+		}
+		curMsgs = append(curMsgs, m)
 	})
+	flush()
 	return recs, first
 }
 

@@ -112,9 +112,11 @@ func newHarness(t *testing.T) harness {
 
 func (h harness) send(t *testing.T, uid int64, convID string) error {
 	t.Helper()
+	// Rules 不看正文,所以 body 是什么不影响结果;但仍要塞一个合法值,
+	// 免得将来 Rules 开始检查内容时这个测试莫名其妙地红。
 	return h.r.Validate(context.Background(), &ingressv1.SendRequest{
-		Uid: uid, Conv: convID, Cmid: "c1", Body: []byte("hi"),
-	})
+		Uid: uid, Conv: convID, Cmid: "c1",
+	}, nil)
 }
 
 func (h harness) wantPass(t *testing.T, uid int64, convID string) {

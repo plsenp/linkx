@@ -35,7 +35,7 @@ func fixedNow(t time.Time) func() time.Time { return func() time.Time { return t
 
 // valReq 与 service_test.go 的 req() 区分:那个是固定请求,这个是参数化用例。
 func valReq(uid int64, convID string) *ingressv1.SendRequest {
-	return &ingressv1.SendRequest{Uid: uid, Conv: convID, Cmid: "c1", Body: []byte("hi")}
+	return &ingressv1.SendRequest{Uid: uid, Conv: convID, Cmid: "c1", Body: textBody("hi")}
 }
 
 // wantReject 断言 err 是业务拒绝且码正确。业务拒绝必须是 BusiRejection ——
@@ -118,7 +118,7 @@ func TestRulesGroup(t *testing.T) {
 			st := &fakeStatus{view: tc.view, viewErr: tc.viewErr}
 			r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-			err := r.Validate(context.Background(), valReq(1001, "g:42"))
+			err := r.Validate(context.Background(), valReq(1001, "g:42"), nil)
 			if tc.want == 0 {
 				if err != nil {
 					t.Fatalf("unexpected rejection: %v", err)
@@ -155,7 +155,7 @@ func TestRulesPair(t *testing.T) {
 			st := &fakeStatus{viewErr: conv.ErrConvNotFound}
 			r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-			err := r.Validate(context.Background(), valReq(tc.uid, tc.conv))
+			err := r.Validate(context.Background(), valReq(tc.uid, tc.conv), nil)
 			if tc.want == 0 {
 				if err != nil {
 					t.Fatalf("unexpected rejection: %v", err)
@@ -180,7 +180,7 @@ func TestRulesBan(t *testing.T) {
 		}}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-		wantReject(t, r.Validate(context.Background(), valReq(1001, "g:42")),
+		wantReject(t, r.Validate(context.Background(), valReq(1001, "g:42"), nil),
 			ingressv1.BusiCode_BUSI_CODE_BLOCKED)
 		if st.viewCalls != 0 {
 			t.Fatalf("conv was queried for a banned user (%d calls); ban is global and should short-circuit", st.viewCalls)
@@ -191,7 +191,7 @@ func TestRulesBan(t *testing.T) {
 		st := &fakeStatus{banned: true}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-		wantReject(t, r.Validate(context.Background(), valReq(1001, "p:1001:2002")),
+		wantReject(t, r.Validate(context.Background(), valReq(1001, "p:1001:2002"), nil),
 			ingressv1.BusiCode_BUSI_CODE_BLOCKED)
 	})
 }
@@ -207,7 +207,7 @@ func TestRulesStatusFailureIsRetryable(t *testing.T) {
 		st := &fakeStatus{banErr: boom}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-		err := r.Validate(context.Background(), valReq(1001, "g:42"))
+		err := r.Validate(context.Background(), valReq(1001, "g:42"), nil)
 		if err == nil {
 			t.Fatal("want error")
 		}
@@ -224,7 +224,7 @@ func TestRulesStatusFailureIsRetryable(t *testing.T) {
 		st := &fakeStatus{viewErr: boom}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-		err := r.Validate(context.Background(), valReq(1001, "g:42"))
+		err := r.Validate(context.Background(), valReq(1001, "g:42"), nil)
 		var rej *BusiRejection
 		if errors.As(err, &rej) {
 			t.Fatalf("db failure became a business rejection (%v)", rej.Code)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/plsenp/linkx/conv"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
 // Status 是校验需要读的会话状态。*conv.Store 满足它。
@@ -57,7 +58,10 @@ func NewRules(cfg RulesConfig) *Rules {
 //   - 返回其他 error:状态查不出来(数据库抖动),调用方应退避重试。
 //
 // 混在一起的后果是:数据库抖一下,用户的消息被判为「不在群里」。
-func (r *Rules) Validate(ctx context.Context, req *ingressv1.SendRequest) error {
+//
+// content 参数在这里用不上:判定「能不能发」只取决于会话状态,与发了什么
+// 无关。内容合规性由 ContentRules 判,两者分开是为了让依赖与开关各自独立。
+func (r *Rules) Validate(ctx context.Context, req *ingressv1.SendRequest, _ *msgv1.Content) error {
 	uid := req.GetUid()
 	convID := req.GetConv()
 	now := r.now().UnixMilli()

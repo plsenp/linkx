@@ -182,8 +182,9 @@ func runArchive(pgDSN string) bool {
 			msgs[0].Seq, msgs[4].Seq, done.GetFirstSeq(), done.GetLastSeq())
 		return false
 	}
-	if string(msgs[4].Body) != fmt.Sprintf("arc-%d", arcCount) {
-		fail("最后一条 body=%q", msgs[4].Body)
+	// 归档存的是原始 Content 线格式,取文本要解一层。
+	if textOf(msgs[4].Body) != fmt.Sprintf("arc-%d", arcCount) {
+		fail("最后一条 body=%q", textOf(msgs[4].Body))
 		return false
 	}
 	ok("HTTP 下载并解压:5 条,首尾 seq 与任务声明一致")

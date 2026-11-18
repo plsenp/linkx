@@ -14,6 +14,7 @@ import (
 
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
 const (
@@ -198,9 +199,9 @@ func (c *client) auth(token, device string) {
 	c.uid = ok.Uid
 }
 
-func (c *client) sendMsg(conv, cmid string, body []byte) int64 {
+func (c *client) sendMsg(conv, cmid string, text []byte) int64 {
 	seq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
-		Conv: conv, Cmid: cmid, Body: body,
+		Conv: conv, Cmid: cmid, Body: textBody(text),
 	}))
 	f := c.expect(cmdSendAck, seq, 10*time.Second)
 	if f == nil {
@@ -345,9 +346,9 @@ func (c *client) tryExpect(cmd uint16, seq uint32, timeout time.Duration) *gwx.F
 
 // sendMsgE 是 sendMsg 的非致命版:轮询重发场景里,超时是要重试的,
 // 不是要退出的。
-func (c *client) sendMsgE(conv, cmid string, body []byte) (int64, error) {
+func (c *client) sendMsgE(conv, cmid string, text []byte) (int64, error) {
 	rseq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
-		Conv: conv, Cmid: cmid, Body: body,
+		Conv: conv, Cmid: cmid, Body: textBody(text),
 	}))
 	f := c.tryExpect(cmdSendAck, rseq, 6*time.Second)
 	if f == nil {
@@ -541,4 +542,53 @@ func (c *client) expectNoPush(conv string, timeout time.Duration) bool {
 			return true
 		}
 	}
+}
+
+// textBody 把文本包成 Content 的线格式。
+//
+// SendRequest.body 现在是 Content,不是裸文本 —— 服务端要解它才能做内容校验
+// (空文本、长度上限)。客户端做错这一步会收到 BAD_REQUEST,而不是业务拒绝。
+func textBody(text []byte) []byte {
+	b, err := proto.Marshal(&msgv1.Content{
+		Body: &msgv1.Content_Text{Text: &msgv1.Text{Text: string(text)}},
+	})
+	if err != nil {
+		fatal("marshal content", err)
+	}
+	return b
+}
+
+// textOf 从 Content 线格式里取出文本。非文本内容返回空串。
+func textOf(b []byte) string {
+	var c msgv1.Content
+	if err := proto.Unmarshal(b, &c); err != nil {
+		return ""
+	}
+	return c.GetText().GetText()
+}
+
+// sendMsgRaw 发任意 Content,给「不能是文本」的用例用 —— 比如测帧预算截断时
+// 要发 20KB,而文本有 4000 rune 的上限。
+func (c *client) sendMsgRaw(conv, cmid string, content *msgv1.Content) int64 {
+	body, err := proto.Marshal(content)
+	if err != nil {
+		fatal("marshal content", err)
+	}
+	seq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
+		Conv: conv, Cmid: cmid, Body: body,
+	}))
+	f := c.expect(cmdSendAck, seq, 10*time.Second)
+	if f == nil {
+		fatal("sendRaw", fmt.Errorf("no ack"))
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fatal("sendRaw", fmt.Errorf("error frame: %v %s", e.GetCode(), e.GetMsg()))
+	}
+	var ack gatewayv1.SendAck
+	if err := proto.Unmarshal(f.Payload, &ack); err != nil {
+		fatal("decode SendAck", err)
+	}
+	return ack.Seq
 }

@@ -66,6 +66,10 @@ enum ErrorCode {
   ERROR_CODE_MUTED = 101;          // 被禁言
   ERROR_CODE_BLOCKED = 102;        // 被拉黑或全局封禁
   ERROR_CODE_CONV_NOT_FOUND = 103; // 会话不存在或已解散
+  // 内容不合规:空文本/超长/审核不通过。
+  // 与 BAD_REQUEST 分开:那个是「报文本身畸形」(客户端 bug,要升级),
+  // 这个是「内容不能发」(用户改一下就能发)。两者对用户的提示不同。
+  ERROR_CODE_CONTENT_REJECTED = 104;
 }
 
 // AuthRequest 必须是连接上的第一帧。

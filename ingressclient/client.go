@@ -99,7 +99,12 @@ func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {
 		return gatewayv1.ErrorCode_ERROR_CODE_BLOCKED
 	case ingressv1.BusiCode_BUSI_CODE_CONV_NOT_FOUND:
 		return gatewayv1.ErrorCode_ERROR_CODE_CONV_NOT_FOUND
+	case ingressv1.BusiCode_BUSI_CODE_CONTENT_REJECTED:
+		return gatewayv1.ErrorCode_ERROR_CODE_CONTENT_REJECTED
 	default:
+		// 新增 BusiCode 忘了在这里加映射时会落到 BAD_REQUEST,而 BAD_REQUEST
+		// 的语义是「报文畸形,升级客户端」—— 对「内容不合规,改一下再发」
+		// 是错的提示。TestEveryBusiCodeHasMapping 会拦住这种遗漏。
 		return gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST
 	}
 }

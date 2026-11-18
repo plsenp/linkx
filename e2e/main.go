@@ -21,6 +21,7 @@ import (
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
 const (
@@ -150,8 +151,8 @@ func main() {
 			fail("%s 收到 seq=%d, want %d", name, got.GetSeq(), seq)
 			return
 		}
-		if string(got.GetBody()) != "hello from alice" {
-			fail("%s body=%q", name, got.GetBody())
+		if textOf(got.GetBody()) != "hello from alice" {
+			fail("%s body=%q", name, textOf(got.GetBody()))
 			return
 		}
 		if got.GetSender() != "1001" {
@@ -162,7 +163,7 @@ func main() {
 			fail("%s kind=%q, want empty", name, got.GetKind())
 			return
 		}
-		ok("%s 收到推送 seq=%d body=%q", name, got.GetSeq(), got.GetBody())
+		ok("%s 收到推送 seq=%d body=%q", name, got.GetSeq(), textOf(got.GetBody()))
 	}
 	checkPush("alice", ap)
 	checkPush("bob", bp)
@@ -179,8 +180,8 @@ func main() {
 		if m0.GetKind() != "conv_event" {
 			fail("历史第 1 条 kind=%q, want conv_event", m0.GetKind())
 		}
-		if m1.GetSeq() != seq || string(m1.GetBody()) != "hello from alice" {
-			fail("历史第 2 条 = seq %d body %q", m1.GetSeq(), m1.GetBody())
+		if m1.GetSeq() != seq || textOf(m1.GetBody()) != "hello from alice" {
+			fail("历史第 2 条 = seq %d body %q", m1.GetSeq(), textOf(m1.GetBody()))
 		}
 		if m0.GetSeq() >= m1.GetSeq() {
 			fail("历史顺序错:事件 seq=%d 消息 seq=%d", m0.GetSeq(), m1.GetSeq())
@@ -238,7 +239,7 @@ func main() {
 	pairSeq := alice.sendMsg("p:1001:1002", "p1", []byte("dm"))
 	ok("alice 发单聊,ack seq=%d", pairSeq)
 	pairPage := alice.historyUntil("p:1001:1002", 1, 3*time.Second)
-	if len(pairPage.GetMsgs()) != 1 || string(pairPage.GetMsgs()[0].GetBody()) != "dm" {
+	if len(pairPage.GetMsgs()) != 1 || textOf(pairPage.GetMsgs()[0].GetBody()) != "dm" {
 		fail("单聊历史 = %+v", pairPage.GetMsgs())
 	} else {
 		ok("单聊历史可读(1 条)")
@@ -333,12 +334,18 @@ func main() {
 	}
 
 	// ---- 14. 帧预算截断:4 条 20KB 的消息装不进一帧 ----
+	//
+	// 用 Custom 而不是 Text:文本有 4000 rune 的上限(长文该走 File 或 Card),
+	// 而这条断言测的是帧预算,不是内容规则。Custom 不受文本规则约束。
 	big := make([]byte, 20<<10)
 	for i := range big {
 		big[i] = byte('a' + i%26)
 	}
+	bigContent := &msgv1.Content{Body: &msgv1.Content_Custom{Custom: &msgv1.Custom{
+		Type: "test.big", Payload: big,
+	}}}
 	for i := 0; i < 4; i++ {
-		alice.sendMsg(convID, fmt.Sprintf("big-%d", i), big)
+		alice.sendMsgRaw(convID, fmt.Sprintf("big-%d", i), bigContent)
 	}
 	// 同理,四条约 80KB 要等它们全部落库再断言截断 —— 否则截断的假象
 	// 可能只是「还没写完」。

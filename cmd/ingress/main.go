@@ -104,13 +104,21 @@ func run(path string) error {
 	// 是第 5 节「每份状态只有一个写入方」的落地方式。
 	convStore := conv.NewStore(pool)
 
-	var validator ingress.Validator
+	// 内容校验始终开着:它不查库、不看会话状态,只判「正文本身合不合规」,
+	// 没有「联调时想关掉」的理由。而空消息一旦入库,下游每一处都得处理它。
+	//
+	// 成员与封禁校验跟着 validation 开关走 —— 那个开关的语义是「信任调用方」,
+	// 只在本地联调时用。
+	validator := ingress.Validator(ingress.Chain{&ingress.ContentRules{}})
 	if cfg.validationOn() {
-		validator = ingress.NewRules(ingress.RulesConfig{Status: convStore})
+		validator = ingress.Chain{
+			ingress.NewRules(ingress.RulesConfig{Status: convStore}),
+			&ingress.ContentRules{},
+		}
 	} else {
 		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
 		// 只在本地联调时关,不留成生产的默认值。
-		log.Warn("业务校验已关闭:所有消息跳过成员与封禁检查")
+		log.Warn("成员校验已关闭:所有消息跳过成员与封禁检查(内容校验仍生效)")
 	}
 
 	// ---- gRPC:对网关与业务后端的入口面 ----

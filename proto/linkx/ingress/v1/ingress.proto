@@ -39,6 +39,7 @@ enum BusiCode {
   BUSI_CODE_MUTED = 2;          // 被禁言
   BUSI_CODE_BLOCKED = 3;        // 被拉黑或全局封禁
   BUSI_CODE_CONV_NOT_FOUND = 4; // 会话不存在或已解散
+  BUSI_CODE_CONTENT_REJECTED = 5; // 内容不合规:空/超长/审核不通过
 }
 
 message BusiError {

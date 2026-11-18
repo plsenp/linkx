@@ -149,6 +149,10 @@ const (
 	ErrorCode_ERROR_CODE_MUTED          ErrorCode = 101 // 被禁言
 	ErrorCode_ERROR_CODE_BLOCKED        ErrorCode = 102 // 被拉黑或全局封禁
 	ErrorCode_ERROR_CODE_CONV_NOT_FOUND ErrorCode = 103 // 会话不存在或已解散
+	// 内容不合规:空文本/超长/审核不通过。
+	// 与 BAD_REQUEST 分开:那个是「报文本身畸形」(客户端 bug,要升级),
+	// 这个是「内容不能发」(用户改一下就能发)。两者对用户的提示不同。
+	ErrorCode_ERROR_CODE_CONTENT_REJECTED ErrorCode = 104
 )
 
 // Enum value maps for ErrorCode.
@@ -168,6 +172,7 @@ var (
 		101: "ERROR_CODE_MUTED",
 		102: "ERROR_CODE_BLOCKED",
 		103: "ERROR_CODE_CONV_NOT_FOUND",
+		104: "ERROR_CODE_CONTENT_REJECTED",
 	}
 	ErrorCode_value = map[string]int32{
 		"ERROR_CODE_UNSPECIFIED":       0,
@@ -184,6 +189,7 @@ var (
 		"ERROR_CODE_MUTED":             101,
 		"ERROR_CODE_BLOCKED":           102,
 		"ERROR_CODE_CONV_NOT_FOUND":    103,
+		"ERROR_CODE_CONTENT_REJECTED":  104,
 	}
 )
 
@@ -1076,7 +1082,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x19CMD_HISTORY_EXPORT_CREATE\x10\f\x12$\n" +
 	" CMD_HISTORY_EXPORT_CREATE_RESULT\x10\r\x12\x1a\n" +
 	"\x16CMD_HISTORY_EXPORT_GET\x10\x0e\x12!\n" +
-	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f*\x80\x03\n" +
+	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f*\xa1\x03\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -1091,7 +1097,8 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x17ERROR_CODE_NOT_IN_GROUP\x10d\x12\x14\n" +
 	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
 	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +
-	"\x19ERROR_CODE_CONV_NOT_FOUND\x10gB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x19ERROR_CODE_CONV_NOT_FOUND\x10g\x12\x1f\n" +
+	"\x1bERROR_CODE_CONTENT_REJECTED\x10hB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once

@@ -35,11 +35,12 @@ const (
 type BusiCode int32
 
 const (
-	BusiCode_BUSI_CODE_UNSPECIFIED    BusiCode = 0
-	BusiCode_BUSI_CODE_NOT_IN_GROUP   BusiCode = 1 // 发送者不在会话里
-	BusiCode_BUSI_CODE_MUTED          BusiCode = 2 // 被禁言
-	BusiCode_BUSI_CODE_BLOCKED        BusiCode = 3 // 被拉黑或全局封禁
-	BusiCode_BUSI_CODE_CONV_NOT_FOUND BusiCode = 4 // 会话不存在或已解散
+	BusiCode_BUSI_CODE_UNSPECIFIED      BusiCode = 0
+	BusiCode_BUSI_CODE_NOT_IN_GROUP     BusiCode = 1 // 发送者不在会话里
+	BusiCode_BUSI_CODE_MUTED            BusiCode = 2 // 被禁言
+	BusiCode_BUSI_CODE_BLOCKED          BusiCode = 3 // 被拉黑或全局封禁
+	BusiCode_BUSI_CODE_CONV_NOT_FOUND   BusiCode = 4 // 会话不存在或已解散
+	BusiCode_BUSI_CODE_CONTENT_REJECTED BusiCode = 5 // 内容不合规:空/超长/审核不通过
 )
 
 // Enum value maps for BusiCode.
@@ -50,13 +51,15 @@ var (
 		2: "BUSI_CODE_MUTED",
 		3: "BUSI_CODE_BLOCKED",
 		4: "BUSI_CODE_CONV_NOT_FOUND",
+		5: "BUSI_CODE_CONTENT_REJECTED",
 	}
 	BusiCode_value = map[string]int32{
-		"BUSI_CODE_UNSPECIFIED":    0,
-		"BUSI_CODE_NOT_IN_GROUP":   1,
-		"BUSI_CODE_MUTED":          2,
-		"BUSI_CODE_BLOCKED":        3,
-		"BUSI_CODE_CONV_NOT_FOUND": 4,
+		"BUSI_CODE_UNSPECIFIED":      0,
+		"BUSI_CODE_NOT_IN_GROUP":     1,
+		"BUSI_CODE_MUTED":            2,
+		"BUSI_CODE_BLOCKED":          3,
+		"BUSI_CODE_CONV_NOT_FOUND":   4,
+		"BUSI_CODE_CONTENT_REJECTED": 5,
 	}
 )
 
@@ -378,13 +381,14 @@ const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\fSendResponse\x12+\n" +
 	"\x02ok\x18\x01 \x01(\v2\x19.linkx.ingress.v1.SendAckH\x00R\x02ok\x123\n" +
 	"\x05error\x18\x02 \x01(\v2\x1b.linkx.ingress.v1.BusiErrorH\x00R\x05errorB\b\n" +
-	"\x06result*\x8b\x01\n" +
+	"\x06result*\xab\x01\n" +
 	"\bBusiCode\x12\x19\n" +
 	"\x15BUSI_CODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16BUSI_CODE_NOT_IN_GROUP\x10\x01\x12\x13\n" +
 	"\x0fBUSI_CODE_MUTED\x10\x02\x12\x15\n" +
 	"\x11BUSI_CODE_BLOCKED\x10\x03\x12\x1c\n" +
-	"\x18BUSI_CODE_CONV_NOT_FOUND\x10\x042W\n" +
+	"\x18BUSI_CODE_CONV_NOT_FOUND\x10\x04\x12\x1e\n" +
+	"\x1aBUSI_CODE_CONTENT_REJECTED\x10\x052W\n" +
 	"\x0eIngressService\x12E\n" +
 	"\x04Send\x12\x1d.linkx.ingress.v1.SendRequest\x1a\x1e.linkx.ingress.v1.SendResponseB:Z8github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1b\x06proto3"
 

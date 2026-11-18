@@ -1,0 +1,154 @@
+syntax = "proto3";
+
+// 消息正文的形状。
+//
+// 它属于协议,不属于业务:客户端要渲染它、服务端要审核它、归档要能解码它。
+// 三方都必须理解同一份定义,所以它不能是「谁也不管的不透明字节」。
+//
+// 演化规则:
+//   - oneof 只能追加。已有字段的编号与类型不可改。
+//   - 客户端必须忽略不认识的 oneof 分支:渲染成「当前版本不支持」,
+//     而不是崩溃或显示空白。
+//   - 服务端遇到不认识的类型一律拒发(见 ingress 的解码策略):
+//     放行等于「用一个新类型就能绕过审核」。
+package linkx.msg.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/msg/v1;msgv1";
+
+// Content 是一条消息的正文。oneof 互斥:一条消息只有一个内容类型。
+message Content {
+  oneof body {
+    Text     text     = 1;
+    Image    image    = 2;
+    File     file     = 3;
+    Audio    audio    = 4;
+    Video    video    = 5;
+    Location location = 6;
+    Card     card     = 7;
+    // Call 是一条通话「记录」,不是通话本身。通话信令不进消息流:
+    // 一次通话会产生几百个 ICE candidate,每个都占一个 seq 毫无意义,
+    // 而且它们 30 秒后就失效,归档存 5 年是纯浪费。
+    Call call = 8;
+    // Custom 是业务自定义类型。骨架不解析它,因此**不对它做内容审核**。
+    // 用它的业务方自己承担审核责任 —— 这是显式契约,不是「忘了做」。
+    // 编号留大:9-98 是基础类型的扩展位。
+    Custom custom = 99;
+  }
+}
+
+// Text 是纯文本。审核的主要对象。
+message Text {
+  string text = 1;
+  // mention 是被 @ 的 uid。服务端用它判定强提醒(即使免打扰也要推),
+  // 客户端用它高亮。empty 表示没有 @ 任何人。
+  repeated int64 mention = 2;
+}
+
+// Image 是图片。
+//
+// url 由上传服务签发,IM 只当字符串存 —— 不校验可达性、不代理下载。
+// 这样换存储后端(对象存储/自建 CDN)不影响消息流。
+message Image {
+  string url       = 1;
+  string thumb_url = 2;
+  int32  width     = 3;
+  int32  height    = 4;
+  int64  size      = 5; // 字节数,用于客户端的下载策略
+}
+
+// File 是任意文件。
+message File {
+  string url  = 1;
+  string name = 2;
+  // mime 供客户端选择「能不能直接预览」。服务端不据此拦截 ——
+  // 拦文件类型属于准入规则(Validator),不属于内容定义。
+  string mime = 3;
+  int64  size = 4;
+}
+
+// Audio 是语音消息。
+message Audio {
+  string url         = 1;
+  int32  duration_ms = 2;
+  int64  size        = 3;
+  // transcript 是语音转文字的结果。有值时服务端拿它做审核与搜索 ——
+  // 没有它,语音是审核的盲区(不可能对音频做敏感词匹配)。
+  // 由客户端或转写服务填,可为空。
+  string transcript = 4;
+}
+
+// Video 是视频消息。
+message Video {
+  string url         = 1;
+  string thumb_url   = 2;
+  int32  duration_ms = 3;
+  int32  width       = 4;
+  int32  height      = 5;
+  int64  size        = 6;
+}
+
+// Location 是位置。name 与 address 是审核对象(用户可以填任意文本)。
+message Location {
+  double lat     = 1;
+  double lng     = 2;
+  string name    = 3;
+  string address = 4;
+}
+
+// Card 是结构化卡片。
+//
+// 它是基础类型的最后一个,因为它是「服务端能理解」与「足够通用」的平衡点:
+// 业务不必为每种卡片加一个类型,而 title/desc 仍然可审核。
+// 需要任意结构的场景走 Custom。
+message Card {
+  string title     = 1;
+  string desc      = 2;
+  string url       = 3;
+  string thumb_url = 4;
+  repeated CardAction actions = 5;
+}
+
+message CardAction {
+  string text = 1;
+  string url  = 2;
+}
+
+enum CallMedia {
+  CALL_MEDIA_UNSPECIFIED = 0;
+  CALL_MEDIA_AUDIO       = 1;
+  CALL_MEDIA_VIDEO       = 2;
+}
+
+enum CallResult {
+  CALL_RESULT_UNSPECIFIED = 0;
+  CALL_RESULT_COMPLETED   = 1; // 接通并结束
+  CALL_RESULT_MISSED      = 2; // 未接
+  CALL_RESULT_REJECTED    = 3; // 对方拒接
+  CALL_RESULT_CANCELED    = 4; // 主叫取消
+  CALL_RESULT_FAILED      = 5; // 建立失败(网络/信令)
+}
+
+// Call 是一条通话记录,由通话服务在通话结束后写入 —— 不是客户端发的。
+//
+// 用户在通话,没人在打字。所以这条记录的产生方没有「用户身份」可用,
+// 只能由服务端以可信身份写入。让客户端在挂断后自己发不行:两端都会发
+// (重复 seq)、崩溃就丢、时长可以伪造。
+message Call {
+  CallMedia  media       = 1;
+  CallResult result      = 2;
+  // duration_ms 是通话时长,未接通为 0。
+  int64      duration_ms = 3;
+  // call_id 关联信令侧与通话详单(CDR)。IM 不存详单:时长分布、接通率、
+  // 计费属于通话系统,存两份会在 CDR 补录之后打架。
+  string call_id = 4;
+  // participants 只在群通话时有值。群通话只写一条记录,不要每人一条 ——
+  // N 条记录 = N 个 seq,而它们表达的是同一件事。
+  repeated int64 participants = 5;
+}
+
+// Custom 是业务自定义内容。骨架不解析 payload。
+message Custom {
+  // type 是业务类型标识,如 "vote" / "redpacket"。用于客户端路由渲染器。
+  string type    = 1;
+  bytes  payload = 2;
+}

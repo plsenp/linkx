@@ -10,11 +10,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/plsenp/linkx/deliver"
 	"github.com/plsenp/linkx/ingress"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
 type fakeDeliverer struct {
@@ -56,7 +58,7 @@ func start(t *testing.T, d *fakeDeliverer, v ingress.Validator) *Client {
 }
 
 func outbound() deliver.Outbound {
-	return deliver.Outbound{Conv: "c1", Sender: "1001", Device: "android", Cmid: "m1", Body: []byte("hi")}
+	return deliver.Outbound{Conv: "c1", Sender: "1001", Device: "android", Cmid: "m1", Body: textBody("hi")}
 }
 
 func TestSendOK(t *testing.T) {
@@ -77,7 +79,7 @@ func TestSendOK(t *testing.T) {
 // rejectingValidator 让服务端返回业务拒绝,验证 oneof 的往返。
 type rejectingValidator struct{ code ingressv1.BusiCode }
 
-func (r rejectingValidator) Validate(context.Context, *ingressv1.SendRequest) error {
+func (r rejectingValidator) Validate(context.Context, *ingressv1.SendRequest, *msgv1.Content) error {
 	return &ingress.BusiRejection{Code: r.code, Msg: "rejected"}
 }
 
@@ -131,5 +133,36 @@ func TestInvalidSender(t *testing.T) {
 	m.Sender = "not-a-number"
 	if _, err := c.Send(context.Background(), m); err == nil {
 		t.Fatal("non-numeric sender must be rejected before the RPC")
+	}
+}
+
+// textBody 把文本包成线格式的 Content —— ingress 现在会解 body,
+// 传裸字节会被判为 BAD_REQUEST。
+func textBody(s string) []byte {
+	b, err := proto.Marshal(&msgv1.Content{
+		Body: &msgv1.Content_Text{Text: &msgv1.Text{Text: s}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// 每个 BusiCode 都必须有网关侧的映射。
+//
+// 漏一个的后果不是报错,是静默落到 BAD_REQUEST —— 而 BAD_REQUEST 的语义是
+// 「报文畸形,升级客户端」。用户明明只是发得太长,却收到「你的客户端有问题」。
+//
+// 遍历生成代码的枚举名表,新增码漏映射时这条会红。
+func TestEveryBusiCodeHasMapping(t *testing.T) {
+	for v, name := range ingressv1.BusiCode_name {
+		code := ingressv1.BusiCode(v)
+		if code == ingressv1.BusiCode_BUSI_CODE_UNSPECIFIED {
+			continue // 0 不会出现在真实响应里
+		}
+		got := busiToGatewayCode(code)
+		if got == gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST {
+			t.Errorf("%s 没有映射,落到了 BAD_REQUEST 兜底", name)
+		}
 	}
 }

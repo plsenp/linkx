@@ -51,6 +51,12 @@ const (
 	CmdReadQueryResult = uint16(gatewayv1.Cmd_CMD_READ_QUERY_RESULT) // S→C ReadQueryResult
 	CmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)           // C→S 空
 	CmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)    // S→C DialogsResult
+
+	// 会话管理是一对命令:oneof 里的操作(create/add/remove/dissolve),
+	// 结果只有「受理/失败」。状态变化由 conv_event 推送到达,Result 不带业务
+	// 数据。失败不断连接(与 CMD_READ 同款):这些操作不占 seq。
+	CmdConvOp       = uint16(gatewayv1.Cmd_CMD_CONV_OP)        // C→S ConvOpRequest
+	CmdConvOpResult = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT) // S→C ConvOpResult
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。
@@ -75,6 +81,13 @@ const (
 	// CodeRevokeExpired 表示超过撤回时间窗口。与 Denied 分开是为了让客户端
 	// 能说清「超过 2 分钟不能撤回」而不是笼统的「不能撤回」。
 	CodeRevokeExpired = gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED
+	// CodePrecondition 表示「权限够,但会话当前状态不允许」:群已解散、
+	// 群主不能退群、目标本来就不在群里。与 FORBIDDEN 分开 —— UI 提示不同。
+	CodePrecondition = gatewayv1.ErrorCode_ERROR_CODE_PRECONDITION
+	// CodeAlreadyExists 表示资源已存在。目前只有建群:客户端生成的 conv_id
+	// 在「超时重试」时会撞上自己刚建的那个。SDK 把「自己刚发起的 conv_id
+	// 撞上它」理解为成功。
+	CodeAlreadyExists = gatewayv1.ErrorCode_ERROR_CODE_ALREADY_EXISTS
 )
 
 // maxProtocolVersion 是服务端能安全解释的协议版本上限。

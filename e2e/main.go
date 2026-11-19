@@ -418,6 +418,13 @@ func main() {
 			n, total>>10, r.GetMsgs()[n-1].GetSeq())
 	}
 
+	// ---- 会话管理协议:建群/加人/退群/解散(独立函数,自己拨连接) ----
+	//
+	// 放在吊销用例**之前**:convops 还要用 carol 的 token,而吊销用例
+	// revoke 的正是 tk-carol。顺序反过来,carol 会在 convops 中途认证失败,
+	// 且失败原因(authmock 还记着上一轮的 revoke)与被测代码毫无关系。
+	runConvOps()
+
 	// ---- 认证走独立认证服务:吊销语义 ----
 	//
 	// 网关自己的静态 token 表做不到这件事(token 存在配置里,改了要重启),

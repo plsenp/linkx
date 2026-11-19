@@ -61,8 +61,11 @@
           "/linkx.history.v1.HistoryService/GetExport",
           "/linkx.history.v1.HistoryService/RefreshExport",
           "/linkx.read.v1.ReadService/MarkRead",
+          "/linkx.conv.v1.ConvService/*",
           "/linkx.read.v1.ReadService/GetReads",
-          "/linkx.read.v1.ReadService/ListDialogs"
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.read.v1.ReadService/ListDialogs",
+          "/linkx.conv.v1.ConvService/*"
         ]
       },
       "admin": {

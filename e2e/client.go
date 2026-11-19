@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
@@ -41,6 +42,9 @@ const (
 	cmdReadQueryResult = uint16(gatewayv1.Cmd_CMD_READ_QUERY_RESULT)
 	cmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)
 	cmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)
+
+	cmdConvOp       = uint16(gatewayv1.Cmd_CMD_CONV_OP)
+	cmdConvOpResult = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。
@@ -720,6 +724,72 @@ func (c *client) getExportErr(taskID string, refresh bool) gatewayv1.ErrorCode {
 	f := c.expect(cmdError, seq, 10*time.Second)
 	if f == nil || f.Cmd != cmdError {
 		fail("查导出任务期望错误帧,拿到 %v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}
+
+// ---- 会话管理协议(CMD_CONV_OP) ----
+
+// convOp 发一个会话管理操作,断言它被受理(Result)。
+//
+// op 参数直接用生成代码的 oneof 接口:四个操作各是一个小消息,
+// 在调用点构造比在这里拆字段干净。
+func (c *client) convOp(req *gatewayv1.ConvOpRequest) {
+	seq := c.send(cmdConvOp, mustMarshal(req))
+	f := c.expect(cmdConvOpResult, seq, 5*time.Second)
+	if f == nil {
+		fatal("convOp", fmt.Errorf("no result"))
+	}
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fatal("convOp", fmt.Errorf("error frame: %v %s", e.GetCode(), e.GetMsg()))
+	}
+}
+
+// convOpErr 发一个操作并期望被拒,返回错误码。与 convOp 分开的理由同
+// auth/authErr:成功与失败的断言目标不同,混在一起会让「空 Result」和
+// 「错误帧」看起来一样。
+func (c *client) convOpErr(req *gatewayv1.ConvOpRequest) gatewayv1.ErrorCode {
+	seq := c.send(cmdConvOp, mustMarshal(req))
+	f := c.expect(cmdError, seq, 5*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("convOp 期望错误帧,拿到 cmd=%v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}
+
+// expectConvEvent 等一条 conv_event 推送并解出内容。
+//
+// 只按 kind 匹配(事件没有业务关联键);调用方断言 type/actor/target。
+func (c *client) expectConvEvent(conv string, d time.Duration) *convv1.ConvEvent {
+	p := c.expectPushKind(conv, "conv_event", d)
+	var ce convv1.ConvEvent
+	if err := proto.Unmarshal(p.GetBody(), &ce); err != nil {
+		fail("解 ConvEvent: %v", err)
+		return &convv1.ConvEvent{}
+	}
+	return &ce
+}
+
+// sendMsgErr 发消息并期望被拒,返回业务错误码。
+func (c *client) sendMsgErr(conv, cmid string, text []byte) gatewayv1.ErrorCode {
+	seq := c.send(cmdSend, mustMarshal(&gatewayv1.SendRequest{
+		Conv: conv, Cmid: cmid, Body: textBody(text),
+	}))
+	f := c.expect(cmdError, seq, 10*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("发消息期望错误帧,拿到 cmd=%v", f)
 		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
 	}
 	var e gatewayv1.Error

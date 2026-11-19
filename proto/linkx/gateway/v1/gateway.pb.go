@@ -72,6 +72,13 @@ const (
 	Cmd_CMD_READ_QUERY_RESULT Cmd = 21 // S→C ReadQueryResult
 	Cmd_CMD_DIALOGS           Cmd = 22 // C→S 空 payload
 	Cmd_CMD_DIALOGS_RESULT    Cmd = 23 // S→C DialogsResult
+	// 群管理。一个命令而不是每操作一对:Cmd 是 uint8(上限 255),是最稀缺的
+	// 协议资源;而这些操作的响应形状统一(成功/失败),状态变化全部通过已有的
+	// conv_event 推送到达,Result 不需要携带业务数据。oneof 的每个分支是独立
+	// message,服务端按 case 分发 —— 与 CMD_REVOKE 当初拒绝的「带特殊 body 的
+	// Send」不同,那里是同一字段 Content/Revoke 二义,这里是显式分支。
+	Cmd_CMD_CONV_OP        Cmd = 24 // C→S ConvOpRequest
+	Cmd_CMD_CONV_OP_RESULT Cmd = 25 // S→C ConvOpResult
 )
 
 // Enum value maps for Cmd.
@@ -101,6 +108,8 @@ var (
 		21: "CMD_READ_QUERY_RESULT",
 		22: "CMD_DIALOGS",
 		23: "CMD_DIALOGS_RESULT",
+		24: "CMD_CONV_OP",
+		25: "CMD_CONV_OP_RESULT",
 	}
 	Cmd_value = map[string]int32{
 		"CMD_UNSPECIFIED":                  0,
@@ -127,6 +136,8 @@ var (
 		"CMD_READ_QUERY_RESULT":            21,
 		"CMD_DIALOGS":                      22,
 		"CMD_DIALOGS_RESULT":               23,
+		"CMD_CONV_OP":                      24,
+		"CMD_CONV_OP_RESULT":               25,
 	}
 )
 
@@ -191,6 +202,16 @@ const (
 	// 超过撤回时间窗口。客户端据此提示「超过 2 分钟不能撤回」,
 	// 而不是笼统的「不能撤回」。
 	ErrorCode_ERROR_CODE_REVOKE_EXPIRED ErrorCode = 106
+	// 操作本身合法,但会话当前状态不允许:群已解散、群主不能退群、
+	// 目标本来就不在群里。与 FORBIDDEN(8) 分开:那个是「你没有权限」,
+	// 这个是「权限够了,但状态不对」。两者的 UI 提示不同 ——
+	// 前者说「你没有权限」,后者说「群已经解散了」。
+	ErrorCode_ERROR_CODE_PRECONDITION ErrorCode = 107
+	// 资源已存在。目前只有建群会返回:conv_id 由客户端生成,重试一次
+	// 超时的建群会撞上自己刚建的那个。客户端应当把「自己刚发起的 conv_id
+	// 撞上 ALREADY_EXISTS」理解为成功,而不是报错 —— 但前提是 conv_id
+	// 是本端生成的;拿到别人会话的 id 只说明客户端 bug。
+	ErrorCode_ERROR_CODE_ALREADY_EXISTS ErrorCode = 108
 )
 
 // Enum value maps for ErrorCode.
@@ -213,6 +234,8 @@ var (
 		104: "ERROR_CODE_CONTENT_REJECTED",
 		105: "ERROR_CODE_REVOKE_DENIED",
 		106: "ERROR_CODE_REVOKE_EXPIRED",
+		107: "ERROR_CODE_PRECONDITION",
+		108: "ERROR_CODE_ALREADY_EXISTS",
 	}
 	ErrorCode_value = map[string]int32{
 		"ERROR_CODE_UNSPECIFIED":       0,
@@ -232,6 +255,8 @@ var (
 		"ERROR_CODE_CONTENT_REJECTED":  104,
 		"ERROR_CODE_REVOKE_DENIED":     105,
 		"ERROR_CODE_REVOKE_EXPIRED":    106,
+		"ERROR_CODE_PRECONDITION":      107,
+		"ERROR_CODE_ALREADY_EXISTS":    108,
 	}
 )
 
@@ -1441,6 +1466,383 @@ func (x *DialogsResult) GetDialogs() []*v11.Dialog {
 	return nil
 }
 
+// ---- 会话管理 ----
+//
+// 四个操作覆盖会话的生命周期:建(create)、加人(add)、退群/踢人(remove)、
+// 解散(dissolve)。mute / set_role / transfer 的 oneof 编号(5-7)已留,
+// 与 ConvService 对齐后追加 —— 协议先定形状,实现跟上时不再动编号。
+//
+// BanUser / UnbanUser 不在这里:那是**全局**封禁(请求里没有 conv_id),
+// 是运营操作,入口在后台,不给客户端。给客户端一个「封禁任何人」的能力,
+// 等于把审核外包给每一条客户端连接。
+//
+// actor 一律由网关从连接上取,客户端没有自报字段 —— 与 Send / History 同一
+// 条纪律:身份来自认证,不来自报文。ConvService 的 actor_uid 从此有两个
+// 来源:gRPC 直连(内部调用方,e2e/后台)与网关(客户端,网关填)。
+type ConvOpRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Op:
+	//
+	//	*ConvOpRequest_Create
+	//	*ConvOpRequest_Add
+	//	*ConvOpRequest_Remove
+	//	*ConvOpRequest_Dissolve
+	Op            isConvOpRequest_Op `protobuf_oneof:"op"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpRequest) Reset() {
+	*x = ConvOpRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpRequest) ProtoMessage() {}
+
+func (x *ConvOpRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpRequest.ProtoReflect.Descriptor instead.
+func (*ConvOpRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *ConvOpRequest) GetOp() isConvOpRequest_Op {
+	if x != nil {
+		return x.Op
+	}
+	return nil
+}
+
+func (x *ConvOpRequest) GetCreate() *ConvOpCreate {
+	if x != nil {
+		if x, ok := x.Op.(*ConvOpRequest_Create); ok {
+			return x.Create
+		}
+	}
+	return nil
+}
+
+func (x *ConvOpRequest) GetAdd() *ConvOpAdd {
+	if x != nil {
+		if x, ok := x.Op.(*ConvOpRequest_Add); ok {
+			return x.Add
+		}
+	}
+	return nil
+}
+
+func (x *ConvOpRequest) GetRemove() *ConvOpRemove {
+	if x != nil {
+		if x, ok := x.Op.(*ConvOpRequest_Remove); ok {
+			return x.Remove
+		}
+	}
+	return nil
+}
+
+func (x *ConvOpRequest) GetDissolve() *ConvOpDissolve {
+	if x != nil {
+		if x, ok := x.Op.(*ConvOpRequest_Dissolve); ok {
+			return x.Dissolve
+		}
+	}
+	return nil
+}
+
+type isConvOpRequest_Op interface {
+	isConvOpRequest_Op()
+}
+
+type ConvOpRequest_Create struct {
+	Create *ConvOpCreate `protobuf:"bytes,1,opt,name=create,proto3,oneof"`
+}
+
+type ConvOpRequest_Add struct {
+	Add *ConvOpAdd `protobuf:"bytes,2,opt,name=add,proto3,oneof"`
+}
+
+type ConvOpRequest_Remove struct {
+	Remove *ConvOpRemove `protobuf:"bytes,3,opt,name=remove,proto3,oneof"`
+}
+
+type ConvOpRequest_Dissolve struct {
+	Dissolve *ConvOpDissolve `protobuf:"bytes,4,opt,name=dissolve,proto3,oneof"`
+}
+
+func (*ConvOpRequest_Create) isConvOpRequest_Op() {}
+
+func (*ConvOpRequest_Add) isConvOpRequest_Op() {}
+
+func (*ConvOpRequest_Remove) isConvOpRequest_Op() {}
+
+func (*ConvOpRequest_Dissolve) isConvOpRequest_Op() {}
+
+// ConvOpCreate 建群。操作者是群主。
+//
+// conv_id 由客户端生成(uuid):「建群超时后重试」会撞上自己刚建的那个,
+// 网关回 ALREADY_EXISTS —— 客户端把它理解为成功。群 id 不能用 "p:" 前缀,
+// 那会被投递路径当成单聊(服务端会拒,BAD_REQUEST)。
+type ConvOpCreate struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpCreate) Reset() {
+	*x = ConvOpCreate{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpCreate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpCreate) ProtoMessage() {}
+
+func (x *ConvOpCreate) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpCreate.ProtoReflect.Descriptor instead.
+func (*ConvOpCreate) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *ConvOpCreate) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+// ConvOpAdd 加一个人。要求操作者是管理员或群主。
+//
+// 目标已在群里时服务端幂等返回(不重复投事件),所以加人重试安全。
+type ConvOpAdd struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Uid           int64                  `protobuf:"varint,2,opt,name=uid,proto3" json:"uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpAdd) Reset() {
+	*x = ConvOpAdd{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpAdd) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpAdd) ProtoMessage() {}
+
+func (x *ConvOpAdd) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpAdd.ProtoReflect.Descriptor instead.
+func (*ConvOpAdd) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ConvOpAdd) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ConvOpAdd) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+// ConvOpRemove 踢人或退群:uid == 操作者自己即退群,否则是踢人。
+//
+// 一个字段两种语义是有意的 —— 退群和被踢写同一行、走同一套权限判断的
+// 一半,拆成两个操作会让它们在协议层分叉(见 ConvService.RemoveMember
+// 的注释)。客户端 SDK 应该提供两个方法(L(conv)/LeaveConv),都映射到它。
+//
+// 限制:群主不能退群(先转让或解散);踢人要求操作者角色严格高于目标。
+type ConvOpRemove struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Uid           int64                  `protobuf:"varint,2,opt,name=uid,proto3" json:"uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpRemove) Reset() {
+	*x = ConvOpRemove{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpRemove) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpRemove) ProtoMessage() {}
+
+func (x *ConvOpRemove) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpRemove.ProtoReflect.Descriptor instead.
+func (*ConvOpRemove) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ConvOpRemove) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ConvOpRemove) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+// ConvOpDissolve 解散群。只有群主能做,不可逆。
+type ConvOpDissolve struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpDissolve) Reset() {
+	*x = ConvOpDissolve{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpDissolve) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpDissolve) ProtoMessage() {}
+
+func (x *ConvOpDissolve) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpDissolve.ProtoReflect.Descriptor instead.
+func (*ConvOpDissolve) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ConvOpDissolve) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+// ConvOpResult 是操作被受理的确认。不携带业务数据:加人/踢人/解散的状态
+// 变化通过 conv_event 推送到达所有人(包括操作者自己),建群没有事件
+// (群刚建时只有 owner,别人是后加的)。
+//
+// 失败时网关回 Error 帧而不是 Result:与 CMD_READ 相同,这条连接上的
+// 请求-响应靠帧头 Seq 关联。
+type ConvOpResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvOpResult) Reset() {
+	*x = ConvOpResult{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvOpResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvOpResult) ProtoMessage() {}
+
+func (x *ConvOpResult) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvOpResult.ProtoReflect.Descriptor instead.
+func (*ConvOpResult) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{25}
+}
+
 var File_linkx_gateway_v1_gateway_proto protoreflect.FileDescriptor
 
 const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
@@ -1515,7 +1917,24 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x0fReadQueryResult\x12.\n" +
 	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"@\n" +
 	"\rDialogsResult\x12/\n" +
-	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs*\xe9\x03\n" +
+	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs\"\xfa\x01\n" +
+	"\rConvOpRequest\x128\n" +
+	"\x06create\x18\x01 \x01(\v2\x1e.linkx.gateway.v1.ConvOpCreateH\x00R\x06create\x12/\n" +
+	"\x03add\x18\x02 \x01(\v2\x1b.linkx.gateway.v1.ConvOpAddH\x00R\x03add\x128\n" +
+	"\x06remove\x18\x03 \x01(\v2\x1e.linkx.gateway.v1.ConvOpRemoveH\x00R\x06remove\x12>\n" +
+	"\bdissolve\x18\x04 \x01(\v2 .linkx.gateway.v1.ConvOpDissolveH\x00R\bdissolveB\x04\n" +
+	"\x02op\"\"\n" +
+	"\fConvOpCreate\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\"1\n" +
+	"\tConvOpAdd\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03uid\x18\x02 \x01(\x03R\x03uid\"4\n" +
+	"\fConvOpRemove\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03uid\x18\x02 \x01(\x03R\x03uid\"$\n" +
+	"\x0eConvOpDissolve\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\"\x0e\n" +
+	"\fConvOpResult*\x92\x04\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bCMD_AUTH\x10\x01\x12\x0f\n" +
@@ -1542,7 +1961,9 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x0eCMD_READ_QUERY\x10\x14\x12\x19\n" +
 	"\x15CMD_READ_QUERY_RESULT\x10\x15\x12\x0f\n" +
 	"\vCMD_DIALOGS\x10\x16\x12\x16\n" +
-	"\x12CMD_DIALOGS_RESULT\x10\x17*\xde\x03\n" +
+	"\x12CMD_DIALOGS_RESULT\x10\x17\x12\x0f\n" +
+	"\vCMD_CONV_OP\x10\x18\x12\x16\n" +
+	"\x12CMD_CONV_OP_RESULT\x10\x19*\x9a\x04\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -1560,7 +1981,9 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x19ERROR_CODE_CONV_NOT_FOUND\x10g\x12\x1f\n" +
 	"\x1bERROR_CODE_CONTENT_REJECTED\x10h\x12\x1c\n" +
 	"\x18ERROR_CODE_REVOKE_DENIED\x10i\x12\x1d\n" +
-	"\x19ERROR_CODE_REVOKE_EXPIRED\x10jB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
+	"\x19ERROR_CODE_REVOKE_EXPIRED\x10j\x12\x1b\n" +
+	"\x17ERROR_CODE_PRECONDITION\x10k\x12\x1d\n" +
+	"\x19ERROR_CODE_ALREADY_EXISTS\x10lB:Z8github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1b\x06proto3"
 
 var (
 	file_linkx_gateway_v1_gateway_proto_rawDescOnce sync.Once
@@ -1575,7 +1998,7 @@ func file_linkx_gateway_v1_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_gateway_v1_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(Cmd)(0),                    // 0: linkx.gateway.v1.Cmd
 	(ErrorCode)(0),              // 1: linkx.gateway.v1.ErrorCode
@@ -1599,28 +2022,38 @@ var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(*ReadQuery)(nil),           // 19: linkx.gateway.v1.ReadQuery
 	(*ReadQueryResult)(nil),     // 20: linkx.gateway.v1.ReadQueryResult
 	(*DialogsResult)(nil),       // 21: linkx.gateway.v1.DialogsResult
-	(v1.Direction)(0),           // 22: linkx.history.v1.Direction
-	(*v1.Message)(nil),          // 23: linkx.history.v1.Message
-	(v1.OlderState)(0),          // 24: linkx.history.v1.OlderState
-	(*v1.ExportTask)(nil),       // 25: linkx.history.v1.ExportTask
-	(*v11.ReadState)(nil),       // 26: linkx.read.v1.ReadState
-	(*v11.Dialog)(nil),          // 27: linkx.read.v1.Dialog
+	(*ConvOpRequest)(nil),       // 22: linkx.gateway.v1.ConvOpRequest
+	(*ConvOpCreate)(nil),        // 23: linkx.gateway.v1.ConvOpCreate
+	(*ConvOpAdd)(nil),           // 24: linkx.gateway.v1.ConvOpAdd
+	(*ConvOpRemove)(nil),        // 25: linkx.gateway.v1.ConvOpRemove
+	(*ConvOpDissolve)(nil),      // 26: linkx.gateway.v1.ConvOpDissolve
+	(*ConvOpResult)(nil),        // 27: linkx.gateway.v1.ConvOpResult
+	(v1.Direction)(0),           // 28: linkx.history.v1.Direction
+	(*v1.Message)(nil),          // 29: linkx.history.v1.Message
+	(v1.OlderState)(0),          // 30: linkx.history.v1.OlderState
+	(*v1.ExportTask)(nil),       // 31: linkx.history.v1.ExportTask
+	(*v11.ReadState)(nil),       // 32: linkx.read.v1.ReadState
+	(*v11.Dialog)(nil),          // 33: linkx.read.v1.Dialog
 }
 var file_linkx_gateway_v1_gateway_proto_depIdxs = []int32{
 	1,  // 0: linkx.gateway.v1.Error.code:type_name -> linkx.gateway.v1.ErrorCode
-	22, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
-	23, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
-	24, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
-	22, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
-	25, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
-	25, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
-	26, // 7: linkx.gateway.v1.ReadQueryResult.reads:type_name -> linkx.read.v1.ReadState
-	27, // 8: linkx.gateway.v1.DialogsResult.dialogs:type_name -> linkx.read.v1.Dialog
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	28, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
+	29, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
+	30, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
+	28, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
+	31, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
+	31, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
+	32, // 7: linkx.gateway.v1.ReadQueryResult.reads:type_name -> linkx.read.v1.ReadState
+	33, // 8: linkx.gateway.v1.DialogsResult.dialogs:type_name -> linkx.read.v1.Dialog
+	23, // 9: linkx.gateway.v1.ConvOpRequest.create:type_name -> linkx.gateway.v1.ConvOpCreate
+	24, // 10: linkx.gateway.v1.ConvOpRequest.add:type_name -> linkx.gateway.v1.ConvOpAdd
+	25, // 11: linkx.gateway.v1.ConvOpRequest.remove:type_name -> linkx.gateway.v1.ConvOpRemove
+	26, // 12: linkx.gateway.v1.ConvOpRequest.dissolve:type_name -> linkx.gateway.v1.ConvOpDissolve
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_linkx_gateway_v1_gateway_proto_init() }
@@ -1628,13 +2061,19 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 	if File_linkx_gateway_v1_gateway_proto != nil {
 		return
 	}
+	file_linkx_gateway_v1_gateway_proto_msgTypes[20].OneofWrappers = []any{
+		(*ConvOpRequest_Create)(nil),
+		(*ConvOpRequest_Add)(nil),
+		(*ConvOpRequest_Remove)(nil),
+		(*ConvOpRequest_Dissolve)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_gateway_v1_gateway_proto_rawDesc), len(file_linkx_gateway_v1_gateway_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   20,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

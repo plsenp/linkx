@@ -61,6 +61,13 @@ enum Cmd {
   CMD_READ_QUERY_RESULT = 21;  // S→C ReadQueryResult
   CMD_DIALOGS = 22;            // C→S 空 payload
   CMD_DIALOGS_RESULT = 23;     // S→C DialogsResult
+  // 群管理。一个命令而不是每操作一对:Cmd 是 uint8(上限 255),是最稀缺的
+  // 协议资源;而这些操作的响应形状统一(成功/失败),状态变化全部通过已有的
+  // conv_event 推送到达,Result 不需要携带业务数据。oneof 的每个分支是独立
+  // message,服务端按 case 分发 —— 与 CMD_REVOKE 当初拒绝的「带特殊 body 的
+  // Send」不同,那里是同一字段 Content/Revoke 二义,这里是显式分支。
+  CMD_CONV_OP = 24;        // C→S ConvOpRequest
+  CMD_CONV_OP_RESULT = 25; // S→C ConvOpResult
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -96,6 +103,17 @@ enum ErrorCode {
   // 超过撤回时间窗口。客户端据此提示「超过 2 分钟不能撤回」,
   // 而不是笼统的「不能撤回」。
   ERROR_CODE_REVOKE_EXPIRED = 106;
+
+  // 操作本身合法,但会话当前状态不允许:群已解散、群主不能退群、
+  // 目标本来就不在群里。与 FORBIDDEN(8) 分开:那个是「你没有权限」,
+  // 这个是「权限够了,但状态不对」。两者的 UI 提示不同 ——
+  // 前者说「你没有权限」,后者说「群已经解散了」。
+  ERROR_CODE_PRECONDITION = 107;
+  // 资源已存在。目前只有建群会返回:conv_id 由客户端生成,重试一次
+  // 超时的建群会撞上自己刚建的那个。客户端应当把「自己刚发起的 conv_id
+  // 撞上 ALREADY_EXISTS」理解为成功,而不是报错 —— 但前提是 conv_id
+  // 是本端生成的;拿到别人会话的 id 只说明客户端 bug。
+  ERROR_CODE_ALREADY_EXISTS = 108;
 }
 
 // AuthRequest 必须是连接上的第一帧。
@@ -278,3 +296,67 @@ message DialogsResult {
   // 单聊"的记录(单聊没有加入动作)。详见 linkx.read.v1 的包注释。
   repeated linkx.read.v1.Dialog dialogs = 1;
 }
+
+// ---- 会话管理 ----
+//
+// 四个操作覆盖会话的生命周期:建(create)、加人(add)、退群/踢人(remove)、
+// 解散(dissolve)。mute / set_role / transfer 的 oneof 编号(5-7)已留,
+// 与 ConvService 对齐后追加 —— 协议先定形状,实现跟上时不再动编号。
+//
+// BanUser / UnbanUser 不在这里:那是**全局**封禁(请求里没有 conv_id),
+// 是运营操作,入口在后台,不给客户端。给客户端一个「封禁任何人」的能力,
+// 等于把审核外包给每一条客户端连接。
+//
+// actor 一律由网关从连接上取,客户端没有自报字段 —— 与 Send / History 同一
+// 条纪律:身份来自认证,不来自报文。ConvService 的 actor_uid 从此有两个
+// 来源:gRPC 直连(内部调用方,e2e/后台)与网关(客户端,网关填)。
+message ConvOpRequest {
+  oneof op {
+    ConvOpCreate create = 1;
+    ConvOpAdd add = 2;
+    ConvOpRemove remove = 3;
+    ConvOpDissolve dissolve = 4;
+  }
+}
+
+// ConvOpCreate 建群。操作者是群主。
+//
+// conv_id 由客户端生成(uuid):「建群超时后重试」会撞上自己刚建的那个,
+// 网关回 ALREADY_EXISTS —— 客户端把它理解为成功。群 id 不能用 "p:" 前缀,
+// 那会被投递路径当成单聊(服务端会拒,BAD_REQUEST)。
+message ConvOpCreate {
+  string conv = 1;
+}
+
+// ConvOpAdd 加一个人。要求操作者是管理员或群主。
+//
+// 目标已在群里时服务端幂等返回(不重复投事件),所以加人重试安全。
+message ConvOpAdd {
+  string conv = 1;
+  int64 uid = 2;
+}
+
+// ConvOpRemove 踢人或退群:uid == 操作者自己即退群,否则是踢人。
+//
+// 一个字段两种语义是有意的 —— 退群和被踢写同一行、走同一套权限判断的
+// 一半,拆成两个操作会让它们在协议层分叉(见 ConvService.RemoveMember
+// 的注释)。客户端 SDK 应该提供两个方法(L(conv)/LeaveConv),都映射到它。
+//
+// 限制:群主不能退群(先转让或解散);踢人要求操作者角色严格高于目标。
+message ConvOpRemove {
+  string conv = 1;
+  int64 uid = 2;
+}
+
+// ConvOpDissolve 解散群。只有群主能做,不可逆。
+message ConvOpDissolve {
+  string conv = 1;
+}
+
+// ConvOpResult 是操作被受理的确认。不携带业务数据:加人/踢人/解散的状态
+// 变化通过 conv_event 推送到达所有人(包括操作者自己),建群没有事件
+// (群刚建时只有 owner,别人是后加的)。
+//
+// 失败时网关回 Error 帧而不是 Result:与 CMD_READ 相同,这条连接上的
+// 请求-响应靠帧头 Seq 关联。
+message ConvOpResult {}

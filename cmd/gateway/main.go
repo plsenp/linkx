@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/authclient"
+	"github.com/plsenp/linkx/convclient"
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/historyclient"
 	"github.com/plsenp/linkx/ingressclient"
@@ -63,6 +64,7 @@ func run(path string) error {
 	defer mc.Close()
 	hc := historyclient.NewFromConn(mc.Conn())
 	rc := readclient.NewFromConn(mc.Conn())
+	cc := convclient.NewFromConn(mc.Conn())
 
 	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
 	rootCtx, cancel := context.WithCancel(context.Background())
@@ -96,13 +98,17 @@ func run(path string) error {
 		Sender: mc,
 		// 撤回与发送是同一条下游连接:两者都要 IngressService,分两条
 		// 只会多维护一份重连状态。
-		Revoker:             mc,
-		Presence:            pres,
-		History:             hc,
-		Exports:             hc,
-		Reads:               rc,
+		Revoker:  mc,
+		Presence: pres,
+		History:  hc,
+		Exports:  hc,
+		Reads:    rc,
+		// 会话管理与消息服务在同一个 core 进程(ConvService 注册在同一个
+		// gRPC server),复用这条连接;convclient 是纯包装,不建新连接。
+		Convs:               cc,
 		SendTimeout:         cfg.SendTimeout.Std(),
 		HistoryTimeout:      cfg.HistoryTimeout.Std(),
+		ConvTimeout:         cfg.ConvTimeout.Std(),
 		AuthTimeout:         cfg.AuthTimeout.Std(),
 		MaxUnauth:           cfg.MaxUnauth,
 		MaxUnauthPerIP:      cfg.MaxUnauthPerIP,
@@ -293,8 +299,10 @@ type config struct {
 	// PresenceRefresh 是续期间隔,默认 TTL/3。
 	PresenceRefresh appconfig.Duration `json:"presence_refresh"`
 
-	SendTimeout     appconfig.Duration `json:"send_timeout"`
-	HistoryTimeout  appconfig.Duration `json:"history_timeout"`
+	SendTimeout    appconfig.Duration `json:"send_timeout"`
+	HistoryTimeout appconfig.Duration `json:"history_timeout"`
+	// ConvTimeout 是单次会话管理操作(建群/加人/退群/解散)的上限,默认 5s。
+	ConvTimeout     appconfig.Duration `json:"conv_timeout"`
 	AuthTimeout     appconfig.Duration `json:"auth_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	MaxUnauth       int                `json:"max_unauth"`
@@ -345,6 +353,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.HistoryTimeout <= 0 {
 		c.HistoryTimeout = appconfig.Duration(5 * time.Second)
+	}
+	if c.ConvTimeout <= 0 {
+		c.ConvTimeout = appconfig.Duration(5 * time.Second)
 	}
 	if c.AuthTimeout <= 0 {
 		c.AuthTimeout = appconfig.Duration(10 * time.Second)

@@ -60,6 +60,8 @@
 | 21 | `CMD_READ_QUERY_RESULT` | S→C | `ReadQueryResult{reads}` |
 | 22 | `CMD_DIALOGS` | C→S | 空(uid 来自连接,payload 被忽略) |
 | 23 | `CMD_DIALOGS_RESULT` | S→C | `DialogsResult{dialogs}`,只有群会话 |
+| 24 | `CMD_CONV_OP` | C→S | `ConvOpRequest{oneof op}`:create / add / remove / dissolve |
+| 25 | `CMD_CONV_OP_RESULT` | S→C | `ConvOpResult{}`,空 —— 状态变化全部由 conv_event 推送到达 |
 
 `CMD_REVOKE` 不是「带特殊 body 的 `CMD_SEND`」:撤回的正文由服务端构造
 (`target_sender` 要查库),客户端只给 `target_seq`。
@@ -69,6 +71,24 @@
 
 `CMD_REVOKE_ACK.seq` 是这条撤回记录的 seq,不是 `target_seq` —— 撤回也占一个
 位置,客户端按它去重与排序。
+
+`CMD_CONV_OP` 是一个命令而不是每操作一对:`Cmd` 是 uint8(上限 255),是最稀缺
+的协议资源;而四个操作的响应形状统一(成功/失败),状态变化全部通过已有的
+`conv_event` 推送到达。它与 `CMD_REVOKE` 当初拒绝的「带特殊 body 的 Send」
+不矛盾 —— 那里是同一字段 Content/Revoke 二义且分支依据是客户端可控字段,
+这里 oneof 的每个分支是独立 message,服务端按 case 分发。三条要点:
+
+- **actor 由网关从连接填**,客户端没有自报字段。ConvService 的 actor_uid
+  从此有两个来源:gRPC 直连(内部调用方/后台/e2e)与网关(客户端,网关填)。
+- **失败不断连接**(与 CMD_READ 同款):不占 seq,不影响确认顺序。
+- **操作被受理(Result)与状态变化(推送)是两条通道**:建群没有事件
+  (刚建时只有 owner),加人/踢人/解散全员(含操作者)各收一条 conv_event。
+  客户端等 ack 用帧头 Seq 关联,等变化看推送。
+
+**网关的下游白名单必须放行 ConvService**:`internal/caller` 是默认拒绝,
+网关 caller 的 allow 列表里没有 `/linkx.conv.v1.ConvService/*` 时,
+所有群管理命令都会被 core 以 FORBIDDEN 拒掉 —— 表现是「网关在跑、
+客户端报无权限」,与业务权限错误无法区分。见 `cmd/*/config.example.json`。
 
 `CMD_PONG` / `CMD_ERROR` / `CMD_KICK` 走高优先级写队列,不被业务消息积压拖住
 (见 `gwx.WithPriority`)。
@@ -97,12 +117,18 @@
 | 104 | `CONTENT_REJECTED` | 内容不合规(空/超长) | 改内容再发 |
 | 105 | `REVOKE_DENIED` | 这条不能撤回:不是你的 / 不是用户消息 / 目标不存在 | 不重试 |
 | 106 | `REVOKE_EXPIRED` | 超过撤回时间窗口 | 不重试,提示「超过 N 分钟」 |
+| 107 | `PRECONDITION` | 权限够,但会话当前状态不允许(已解散/群主退群/目标不在群) | 不重试,提示 msg 里的原因 |
+| 108 | `ALREADY_EXISTS` | 资源已存在(建群撞上自己刚建的 conv_id) | 视为重试成功 |
 
 `TIMEOUT` 是唯一需要"盲目重发"的:网关无法确定那条记录是否已经被分配 seq,
 重发安全,不重发才可能丢消息。
 
 `REVOKE_DENIED` 与 `REVOKE_EXPIRED` 分开:前者是「这条不属于你或不能撤」,
 后者是「撤晚了」。对用户是两句不同的话,压成一个码就只能说「撤回失败」。
+
+`PRECONDITION` 与 `FORBIDDEN` 分开的理由相同:一个是「你没有权限」,
+一个是「权限够了,但群已经解散了」。两者的 UI 提示不同,压成一个码
+客户端就只能笼统地说「操作失败」。
 
 ## 协议版本
 

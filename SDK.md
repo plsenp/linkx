@@ -581,6 +581,13 @@ func (c *Client) History(ctx context.Context, conv string, dir Direction, seq in
 func (c *Client) MarkRead(ctx context.Context, conv string, seq int64) (lastSeq int64, err error)
 func (c *Client) Reads(ctx context.Context, conv string, uids []int64) ([]*readv1.ReadState, error)
 func (c *Client) Dialogs(ctx context.Context) ([]*readv1.Dialog, error)
+// 会话管理(CMD_CONV_OP)。actor 由网关从连接填,客户端没有自报字段。
+// 状态变化通过 OnRecord 里的 conv_event 到达 —— 方法只保证「操作被受理」。
+func (c *Client) CreateConv(ctx context.Context, convID string) error
+func (c *Client) AddMember(ctx context.Context, conv string, uid int64) error
+func (c *Client) RemoveMember(ctx context.Context, conv string, uid int64) error
+func (c *Client) LeaveConv(ctx context.Context, conv string) error   // 语义糖,= RemoveMember(conv, self)
+func (c *Client) DissolveConv(ctx context.Context, conv string) error
 func (c *Client) Export(ctx context.Context, req ExportRequest) (*ExportTask, error)
 func (c *Client) Close() error
 
@@ -833,13 +840,13 @@ func (c *Client) DissolveConv(ctx context.Context, conv string) error
 |---|---|---|---|---|
 | 1 | ~~**网关 TLS**~~ | ✅ 已实现：`std.WithTLS` 强制整条监听链路，明文连接在握手阶段被关 | — | 完成 |
 | 2 | ~~**token 签发/续期/吊销**~~ | ✅ 边界已定：linkx 不签发不吊销，`authclient` 调独立认证服务（`proto/linkx/auth/v1`），SDK 的 `TokenProvider` 就是调认证服务 | — | 完成 |
-| 3 | **建群/加人的客户端协议** | 只有 `ConvService` gRPC | 客户端建不了群，只能发消息 | **P0** |
+| 3 | ~~**建群/加人的客户端协议**~~ | ✅ 已实现：`CMD_CONV_OP`（oneof：create/add/remove/dissolve），actor 由网关填，mute/role/transfer 的 oneof 编号已预留 | — | 完成 |
 | 4 | **媒体上传** | `Content` 里只有 `url` 字段 | 只能发纯文字 | **P0** |
 | 5 | **离线推送（APNs/FCM）** | 只有在线推送 | App 被杀后收不到任何东西 | P1 |
 | 6 | **已读回执的推送** | `MarkRead` 只写库，不通知对方 | 单聊看不到「对方已读」，只能轮询 | P1 |
 | 7 | **消息检索 / 成员查询** | 无 RPC | 后台只能直连 PG | P1 |
 
-第 3–4 条是「SDK 写完了也只能在开发环境跑」的原因。**建议的顺序是 3 → 4**。
+第 4 条是「SDK 写完了也只能在开发环境跑」的最后一条功能底线。
 
 注意第 4 条的一个设计约束：媒体上传**不走长连接**（帧上限 64KB），所以 SDK 里
 会有一个 HTTP 客户端。它的鉴权应该和长连接共用同一个 token 体系 —— 否则客户端要

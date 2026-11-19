@@ -114,11 +114,17 @@ type HandlerConfig struct {
 	Exports Exports
 	// Reads 为 nil 时三个已读命令返回 CodeInternal。缺了它网关照常收发,
 	// 只是客户端的红点不会消、会话列表拉不到。
-	Reads       Reads
+	Reads Reads
+	// Convs 为 nil 时群管理命令返回 CodeInternal。缺了它网关照常收发,
+	// 只是客户端建不了群 —— 与 Reads 同一档:功能缺口,不是可用性缺口。
+	Convs       Convs
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	// HistoryTimeout 是单次历史查询的上限,默认 5s。
 	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。
 	HistoryTimeout time.Duration
+	// ConvTimeout 是单次会话管理操作的上限,默认 5s。建群 + 事件投递是
+	// 两段 PG 写,与历史查询同一档。
+	ConvTimeout time.Duration
 	// MaxPayload 是单帧 payload 上限,历史应答要按它截断。
 	// 默认 64KB,与 codec 的默认值一致。
 	MaxPayload int
@@ -140,8 +146,10 @@ type Handler struct {
 	history  History
 	exports  Exports
 	reads    Reads
+	convs    Convs
 	timeout  time.Duration
 	histTmo  time.Duration
+	convTmo  time.Duration
 	maxFrame int
 	log      *slog.Logger
 
@@ -156,6 +164,9 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 	}
 	if cfg.HistoryTimeout <= 0 {
 		cfg.HistoryTimeout = 5 * time.Second
+	}
+	if cfg.ConvTimeout <= 0 {
+		cfg.ConvTimeout = 5 * time.Second
 	}
 	if cfg.MaxPayload <= 0 {
 		cfg.MaxPayload = defaultMaxPayload
@@ -172,8 +183,10 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		history:  cfg.History,
 		exports:  cfg.Exports,
 		reads:    cfg.Reads,
+		convs:    cfg.Convs,
 		timeout:  cfg.SendTimeout,
 		histTmo:  cfg.HistoryTimeout,
+		convTmo:  cfg.ConvTimeout,
 		maxFrame: cfg.MaxPayload,
 		log:      cfg.Logger,
 	}
@@ -252,6 +265,8 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 		return h.handleReadQuery(c, f)
 	case CmdDialogs:
 		return h.handleDialogs(c, f)
+	case CmdConvOp:
+		return h.handleConvOp(c, f)
 	case CmdPing:
 		h.reply(c, f.Seq, CmdPong, nil)
 		return nil
@@ -576,6 +591,13 @@ func (h *Handler) replyGRPCError(c gwx.Conn, seq uint32, err error, msg string, 
 		code = CodeBadRequest
 	case codes.Unauthenticated:
 		code = CodeUnauthed
+	// 状态冲突与资源已存在是「用户能理解并会重试的拒绝」,不是故障。
+	// 落到 INTERNAL 会提示客户端「退避后重试」,而重试一个「群主不能退群」
+	// 永远不会成功 —— 必须与真正的下游故障分开。
+	case codes.FailedPrecondition:
+		code = CodePrecondition
+	case codes.AlreadyExists:
+		code = CodeAlreadyExists
 	case codes.Unimplemented:
 		h.log.Warn("downstream unimplemented", append([]any{"msg", msg, "err", err}, kv...)...)
 	default:

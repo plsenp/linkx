@@ -283,16 +283,19 @@ func (h *Handler) handleUnauthed(c gwx.Conn, f *gwx.Frame) error {
 			fmt.Sprintf("protocol version %d not supported (max %d)", v, maxProtocolVersion))
 		return nil
 	}
-	uid, err := h.auth.Authenticate(h.ctx, req.Token)
+	// device 在认证之前归一化:认证服务要看到最终值(它会拿它做「同一 token
+	// 是否在多端使用」的判断),而 Bind 用的也是同一个字符串。两处各算一遍
+	// 默认值迟早会分叉。
+	if req.Device == "" {
+		req.Device = "unknown"
+	}
+	uid, err := h.auth.Authenticate(h.ctx, req.Token, req.Device)
 	if err != nil {
 		// 不断连:允许客户端换 token 重试,也避免把"密码错误"变成断线风暴。
 		// reaper 的 AuthTimeout 负责兜住一直不认证的连接。
 		h.log.Info("auth rejected", "sid", sidOf(c), "remote", c.RemoteAddr())
 		h.replyError(c, f.Seq, CodeAuthFailed, "invalid token")
 		return nil
-	}
-	if req.Device == "" {
-		req.Device = "unknown"
 	}
 	if err := c.Bind(uid, req.Device); err != nil {
 		// Bind 失败时会话已被踢(拒绝原因在 Kick reason 里),不能再 Send。

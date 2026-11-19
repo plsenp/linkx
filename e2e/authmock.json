@@ -1,0 +1,10 @@
+{
+  "listen": ":9100",
+  "admin_listen": ":9101",
+  "ttl": "3600s",
+  "tokens": {
+    "tk-alice": 1001,
+    "tk-bob": 1002,
+    "tk-carol": 1003
+  }
+}

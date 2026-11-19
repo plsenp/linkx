@@ -1,7 +1,7 @@
 # 端到端验证
 
 两个部署形态 × 五个中间件(PG / Redis / NATS / Kafka / SeaweedFS),同一个
-断言套件(`bin/e2e`,18 条)。它验的是单元测试覆盖不到的那层:**协议在两端
+断言套件(`bin/e2e`,21 条)。它验的是单元测试覆盖不到的那层:**协议在两端
 解释是否一致、异步链路的时序、配置装配**。
 
 - **形态 A**:core(内嵌 store 消费者与 pusher)+ gateway,两个进程。
@@ -31,6 +31,7 @@ go build -o bin/ingress   ../cmd/ingress
 go build -o bin/sequencer ../cmd/sequencer
 go build -o bin/store     ../cmd/store
 go build -o bin/pusher    ../cmd/pusher
+go build -o bin/authmock  ../cmd/authmock
 go build -o bin/e2e       .
 # 归档器:标准套件不需要它,跑归档专项时才起。
 go build -o bin/archiver  ../cmd/archiver
@@ -38,18 +39,20 @@ go build -o bin/archiver  ../cmd/archiver
 # 3. 建表 + 建 topic(64 分区,LogAppendTime),顺带生成网关的 TLS 证书
 ./reset.sh --keep
 
-# 4a. 形态 A:两个进程,各开一个终端
+# 4a. 形态 A:两个进程 + 认证服务,各开一个终端
+./bin/authmock -config authmock.json   # 认证服务的参考实现:网关的 auth_service 指向它
 ./bin/core    -config core.json     # 内嵌 store 消费者与 pusher
 ./bin/gateway -config gateway.json
 
 # 4b. 形态 B:五个进程。core 不起;gateway 的 core_addr 指向 ingress(:9090)
+# authmock 沿用 4a 起的那个,不用重复。
 ./bin/ingress   -config ingress.json    # Send / 历史 / 会话管理,网关的下游
 ./bin/sequencer -config sequencer.json  # raw → kafka-seq
 ./bin/store     -config store.json      # 落库
 ./bin/pusher    -config pusher.json     # 推送
 ./bin/gateway   -config gateway.json
 
-# 5. 跑(两种形态都是这 18 条)
+# 5. 跑(两种形态都是这 21 条)
 ./bin/e2e
 ```
 
@@ -78,6 +81,8 @@ PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则�
 | core gRPC(形态 A) | 9090 |
 | ingress gRPC(形态 B) | 9090 |
 | gateway 长连接 | 8080 |
+| authmock gRPC | 9100 |
+| authmock 管理 | 9101 |
 | gateway 推送 gRPC | 9091 |
 
 形态 A 的 core 与形态 B 的 ingress 都监听 9090:gateway 的 `core_addr` 不用改,
@@ -93,7 +98,7 @@ PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则�
 ./bin/archiver -config archiver.json -mode=gc           # 只跑 GC
 ```
 
-标准套件的 18 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
+标准套件的 21 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
 
 ```sql
 -- 注意 100*86400*1000 在 PG 里是 integer 运算,会溢出报

@@ -497,10 +497,10 @@ func TestStatsCounts(t *testing.T) {
 
 func TestStaticTokensRejectsEmpty(t *testing.T) {
 	var s StaticTokens = map[string]int64{"": 9}
-	if _, err := s.Authenticate(context.Background(), ""); !errors.Is(err, ErrAuthFailed) {
+	if _, err := s.Authenticate(context.Background(), "", "d1"); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("empty token must be rejected, got %v", err)
 	}
-	if uid, err := s.Authenticate(context.Background(), "nope"); !errors.Is(err, ErrAuthFailed) || uid != 0 {
+	if uid, err := s.Authenticate(context.Background(), "nope", "d1"); !errors.Is(err, ErrAuthFailed) || uid != 0 {
 		t.Fatalf("unknown token = (%d, %v)", uid, err)
 	}
 }

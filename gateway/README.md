@@ -178,8 +178,29 @@ TLS 连接的写合并（`tls.Conn` 不支持 writev，逐块写会变成每帧�
 
 ## 认证
 
-`Authenticator` 只把 token 换成 uid,不返回 device。uid 绝不能由客户端自报,
+`Authenticator` 把 token(和 device)换成 uid。uid 绝不能由客户端自报,
 否则任何人都能冒充。
+
+**linkx 不签发、不续期、不吊销 token** —— 那三件事归独立的认证服务。客户端
+先从认证服务取 token,再带 token 连网关;网关调它换 uid,契约在
+`proto/linkx/auth/v1/auth.proto`,实现在 `authclient`。三个在热路径上的机制:
+
+| 机制 | 解决什么 |
+|---|---|
+| 缓存(LRU,默认 60s) | 重连风暴里同一个 token 反复来;**它同时是吊销的生效延迟上限** |
+| 单飞 | 同一毫秒内同一个 token 的并发认证只打一次上游 |
+| 并发上限(默认 256) | 无效 token 的随机刷会全部穿透缓存,没有它就是把认证服务交出去 |
+
+吊销延迟的账要算清楚:正常情况下缓存过期(≤60s)后回源,拿到
+`UNAUTHENTICATED` 会**立刻删缓存并拒绝**;认证服务不可用时有 stale 窗口
+(默认 = CacheTTL),已认证过的用户仍可重连 —— 这买的是「认证服务滚动发布
+30 秒,用户不该全部掉线」,代价是最坏吊销延迟 = cache_ttl + stale_ttl。
+两条路只在「上游没给出答案」时分歧:检查过并拒绝(确定性)不兜底,
+没给出答案(可用性)才兜底。
+
+`StaticTokens` 只用于开发联调:token 明文在配置文件里、不能吊销、没有过期。
+`auth_service.addr` 与 `tokens` 互斥,同时配或都不配都是启动错误 ——
+两个都配会让「这次认证走的哪条路」变成一个靠猜的问题。
 
 认证成功后调 `c.Bind(uid, device)`,由 gwx 负责:
 
@@ -187,8 +208,6 @@ TLS 连接的写合并（`tls.Conn` 不支持 writev，逐块写会变成每帧�
 - 登记到 Registry,后续 pusher 按 uid 找连接;
 - 触发 `OnAuthed` 链;
 - reaper 的 `AuthTimeout` 兜住一直不认证的连接。
-
-`StaticTokens` 只用于开发联调:token 明文在配置文件里、不能吊销、没有过期。
 
 ## 超时语义
 

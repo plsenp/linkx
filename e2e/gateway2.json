@@ -3,15 +3,16 @@
   "grpc_listen": ":9092",
   "gateway_addr": "127.0.0.1:9092",
   "core_addr": "127.0.0.1:9090",
+  "auth_service": {
+    "addr": "127.0.0.1:9100",
+    "token": "tk-gateway",
+    "cache_ttl": "2s",
+    "stale_ttl": "2s"
+  },
   "tls": {
     "cert_file": "./tls/cert.pem",
     "key_file": "./tls/key.pem",
     "min_version": "1.2"
-  },
-  "tokens": {
-    "tk-alice": 1001,
-    "tk-bob": 1002,
-    "tk-carol": 1003
   },
   "redis": {
     "addr": "127.0.0.1:56379",

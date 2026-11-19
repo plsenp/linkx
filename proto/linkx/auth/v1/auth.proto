@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+// 认证服务的调用契约。
+//
+// linkx 不签发、不续期、不吊销 token —— 那三件事都属于认证服务。网关只做
+// 一件事:把客户端带来的 token 换成 uid。所以这里只有一个方法。
+//
+// 为什么接口由 linkx 定义,而不是认证服务定义:
+// 调用方是网关,而这条路径在**每一次客户端连接**上都会走一次。契约的形状
+// 应该由调用方按自己的热路径需求定 —— 这里多一个字段,就是每次建连多一次
+// 序列化,而不是某个后台任务多一毫秒。
+//
+// 如果认证服务不方便实现 gRPC,在它前面放一个 adapter 比让网关多背一条
+// HTTP 客户端好:网关连下游的每一条连接都要单独维护超时、重连、keepalive。
+package linkx.auth.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/auth/v1;authv1";
+
+// AuthService 由认证服务实现,网关调用。
+//
+// 错误约定(用 gRPC status,不另定义业务码):
+//
+//	UNAUTHENTICATED    token 无效 / 过期 / 已吊销 → 网关回 AUTH_FAILED
+//	PERMISSION_DENIED  账号被封禁                → 网关同样回 AUTH_FAILED
+//	UNAVAILABLE       认证服务暂时不可用          → 网关用未过期缓存兜底,
+//	DEADLINE_EXCEEDED 超时                       缓存也没有才拒绝
+//
+// 前两种对客户端必须表现成同一个错误:AUTH_FAILED。区分「不存在」与「被封」
+// 等于给出一个枚举 oracle —— 攻击者据此能判断哪些 token 曾经有效。
+// 这一条与 internal/caller 的处理是同一个理由。
+//
+// 幂等性:Verify 必须可以安全重试。网关在客户端重连风暴时会用单飞把同一个
+// token 的并发请求压成一次,但网络重试仍可能让它到达两次。
+service AuthService {
+  rpc Verify(VerifyRequest) returns (VerifyResponse);
+}
+
+message VerifyRequest {
+  // token 是客户端在 AuthRequest 里带来的值,原样透传,网关不做任何解析。
+  //
+  // 网关不缓存 token 原文,缓存 key 是它的 SHA-256。
+  string token = 1;
+
+  // device 是客户端声明的设备标识,形如 "ios:550e8400-..."。
+  //
+  // **客户端可控,不能作为授权依据。** 它的原始语义是「同端互踢」的判定,
+  // 网关把它带下来只是给认证服务一个提示(比如"同一 token 出现在多个
+  // device 上"的告警)。拿它做「这个 token 只能在这台设备用」的硬校验,
+  // 等于把授权决定交给一个客户端随便填的字符串 —— 除非认证服务在签发时
+  // 就把 device 绑进了 token,那时它校验的是自己签过的东西,不是这个字段。
+  string device = 2;
+}
+
+message VerifyResponse {
+  // uid 是 token 对应的用户。0 或负数一律视为无效,网关会拒绝。
+  int64 uid = 1;
+
+  // expires_at 是 token 的过期时间(Unix 秒),网关用它决定缓存多久:
+  //
+  //	cache_ttl = min(expires_at - now, 配置的上限)
+  //
+  // 0 表示不提供 —— 网关按配置的上限缓存。返回一个已经过去的时间等同于
+  // 「不要缓存」,这在 token 即将过期时是正确行为。
+  //
+  // 它只影响缓存,不影响授权:过了这个时间点,网关会重新来问一次,
+  // 而不是直接拒绝。判定权始终在认证服务。
+  int64 expires_at = 2;
+}

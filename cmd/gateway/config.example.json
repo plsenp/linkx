@@ -3,6 +3,15 @@
   "grpc_listen": ":9091",
   "gateway_addr": "10.0.0.5:9091",
   "core_addr": "127.0.0.1:9090",
+  "auth_service": {
+    "addr": "",
+    "token": "CHANGE-ME-gateway",
+    "timeout": "500ms",
+    "cache_ttl": "60s",
+    "stale_ttl": "60s",
+    "cache_size": 100000,
+    "max_inflight": 256
+  },
   "tls": {
     "cert_file": "",
     "key_file": "",

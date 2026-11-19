@@ -418,6 +418,36 @@ func main() {
 			n, total>>10, r.GetMsgs()[n-1].GetSeq())
 	}
 
+	// ---- 认证走独立认证服务:吊销语义 ----
+	//
+	// 网关自己的静态 token 表做不到这件事(token 存在配置里,改了要重启),
+	// 所以这条用例是「网关真的在调认证服务」的正面验证,不只是配置切换。
+	//
+	// 网关的 cache_ttl 是 2s(见 gateway.json 的注释):吊销必须先等缓存
+	// 过期,否则「回源拿到 UNAUTHENTICATED」这步根本不会发生,用例验的
+	// 就不是吊销而是缓存。
+	revokeToken(tkCarol)
+	time.Sleep(3 * time.Second)
+	{
+		cc, err := dial(gatewayAddr)
+		if err != nil {
+			fatal("connect carol(吊销后)", err)
+		}
+		defer cc.Close()
+		if code := cc.authErr(tkCarol, "web"); code != gatewayv1.ErrorCode_ERROR_CODE_AUTH_FAILED {
+			fail("吊销后的 token 错误码 = %v, want AUTH_FAILED", code)
+		}
+		ok("吊销后的 token 被拒(AUTH_FAILED)")
+		// alice 不受影响:吊销是 per-token 的,且 alice 的缓存独立于 carol。
+		aa, err := dial(gatewayAddr)
+		if err != nil {
+			fatal("connect alice(吊销后)", err)
+		}
+		defer aa.Close()
+		aa.auth(tkAlice, "web")
+		ok("吊销只影响被吊销的 token,其他用户照常认证")
+	}
+
 	fmt.Println()
 	if failed > 0 {
 		fmt.Printf("✗ %d 项失败\n", failed)

@@ -205,6 +205,15 @@ func (c *client) auth(token, device string) {
 	if f == nil {
 		fatal("auth", fmt.Errorf("no AuthOK"))
 	}
+	// 错误帧也是这次请求的应答。不判的话,Error{code=2} 会被解成
+	// AuthOK{uid=2} —— 一个不存在的用户,而后续所有断言都在这个错误
+	// 身份上继续跑。StaticTokens 时代认证从不失败,这个坑一直没露头;
+	// 认证切到独立服务之后,「token 被拒」成了正常路径,它第一次炸了出来。
+	if f.Cmd == cmdError {
+		var e gatewayv1.Error
+		_ = proto.Unmarshal(f.Payload, &e)
+		fatal("auth", fmt.Errorf("error frame: %v %s", e.GetCode(), e.GetMsg()))
+	}
 	var ok gatewayv1.AuthOK
 	if err := proto.Unmarshal(f.Payload, &ok); err != nil {
 		fatal("decode AuthOK", err)
@@ -213,6 +222,26 @@ func (c *client) auth(token, device string) {
 		fatal("auth", fmt.Errorf("AuthOK 没带 uid"))
 	}
 	c.uid = ok.Uid
+}
+
+// authErr 认证并期望被拒,返回错误码。
+//
+// 与 auth 分开而不是加 wantErr 参数:成功路径要拿 uid 存到 c.uid,失败路径
+// 没有这个动作 —— 混在一个函数里会让调用方以为"失败也设置了 uid"。
+func (c *client) authErr(token, device string) gatewayv1.ErrorCode {
+	seq := c.send(cmdAuth, mustMarshal(&gatewayv1.AuthRequest{
+		Token: token, Device: device, Proto: 1,
+	}))
+	f := c.expect(cmdError, seq, 3*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("认证期望错误帧,拿到 cmd=%v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
 }
 
 func (c *client) sendMsg(conv, cmid string, text []byte) int64 {

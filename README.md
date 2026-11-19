@@ -57,9 +57,11 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 | `pushclient/` | 把 `GatewayPushService` 包成 `pusher.Client`(按地址池化连接) | 可用 |
 | `seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
 | `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
+| `authclient/` | 把认证服务的 Verify 包成 `gateway.Authenticator`(缓存/单飞/限流) | 可用 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
+| `cmd/authmock/` | 认证服务的参考实现(仅 e2e 与本地联调) | 可用 |
 | `cmd/core/` | 形态 A:ingress + conv + sequencer + history + store + pusher | 可用 |
 | `cmd/ingress/` | 形态 B:IngressService + ConvService + HistoryService + relay(对网关的入口面) | 可用 |
 | `cmd/sequencer/` | 形态 B:定序(raw → kafka-seq) | 可用 |

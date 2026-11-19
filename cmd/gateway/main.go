@@ -20,6 +20,7 @@ import (
 	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/authclient"
 	"github.com/plsenp/linkx/gateway"
 	"github.com/plsenp/linkx/historyclient"
 	"github.com/plsenp/linkx/ingressclient"
@@ -67,8 +68,15 @@ func run(path string) error {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 证书先加载:配错是部署时能立刻发现的错,没必要先花时间建 gRPC 连接
-	// 和 Redis 探针,再在一个更远的报错里把它盖住。
+	// 认证先装配:配错(两个都配/都不配/证书文件缺失)是部署时能立刻发现的
+	// 错,没必要先花时间建 gRPC 连接和 Redis 探针,再在一个更远的报错里
+	// 把它盖住。
+	auth, closeAuth, err := setupAuth(&cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeAuth()
+
 	tlsCfg, err := cfg.loadTLS()
 	if err != nil {
 		return err
@@ -84,7 +92,7 @@ func run(path string) error {
 
 	srv, err := gateway.New(rootCtx, gateway.Config{
 		Listen: cfg.Listen,
-		Auth:   gateway.StaticTokens(cfg.Tokens),
+		Auth:   auth,
 		Sender: mc,
 		// 撤回与发送是同一条下游连接:两者都要 IngressService,分两条
 		// 只会多维护一份重连状态。
@@ -244,8 +252,30 @@ type config struct {
 	// pusher 拿到什么就拨什么,填了通配地址就全打回自己。
 	GatewayAddr string `json:"gateway_addr"`
 	// CoreAddr 是消息服务的 gRPC 地址。形态 A 指向 core 进程,形态 B 指向 ingress 服务。
-	CoreAddr string           `json:"core_addr"`
-	Tokens   map[string]int64 `json:"tokens"`
+	CoreAddr string `json:"core_addr"`
+	// Tokens 是开发联调用的静态 token 表。生产用 AuthService,两者互斥:
+	// 同时配会让「这次认证到底走的哪条路」变成一个靠猜的问题。
+	Tokens map[string]int64 `json:"tokens"`
+
+	// AuthService 是独立认证服务。linkx 不签发、不续期、不吊销 token ——
+	// 客户端先从认证服务取 token,再带 token 连网关,网关调它换 uid。
+	AuthService struct {
+		Addr string `json:"addr"`
+		// Token 是网关对认证服务出示的调用方凭据(内网可选)。
+		Token string `json:"token"`
+		// Timeout 是单次 Verify 的上限,默认 500ms。
+		Timeout appconfig.Duration `json:"timeout"`
+		// CacheTTL 是缓存的新鲜期,默认 60s。**它同时是吊销的生效延迟上限**。
+		CacheTTL appconfig.Duration `json:"cache_ttl"`
+		// StaleTTL 是认证服务不可用时,过期缓存仍可兜底的时长,默认等于 CacheTTL。
+		// 只在回源失败时生效;最坏吊销延迟 = cache_ttl + stale_ttl。
+		StaleTTL appconfig.Duration `json:"stale_ttl"`
+		// CacheSize 是 LRU 容量,默认 10 万。
+		CacheSize int `json:"cache_size"`
+		// MaxInflight 是同时压在上游的请求上限,默认 256。无效 token 的
+		// 随机刷会全部穿透缓存,没有这个上限就是把认证服务交出去。
+		MaxInflight int `json:"max_inflight"`
+	} `json:"auth_service"`
 
 	// Redis 为空时不启用在线状态:网关仍然收发,只是推送方找不到它的连接。
 	Redis struct {
@@ -328,11 +358,43 @@ func (c *config) setDefaults() error {
 	if c.CoreAddr == "" {
 		return errors.New("core_addr 不能为空")
 	}
-	if len(c.Tokens) == 0 {
-		// 空 token 表意味着没人能认证成功,起服务没有意义。
-		return errors.New("tokens 不能为空")
+	// 认证只有两条路:调独立认证服务(生产),或用静态表(开发)。
+	// 两个都配会让「这次认证走的哪条路」靠猜;两个都不配则没人能连上来。
+	switch {
+	case c.AuthService.Addr != "" && len(c.Tokens) > 0:
+		return errors.New("auth_service.addr 与 tokens 不能同时配置")
+	case c.AuthService.Addr == "" && len(c.Tokens) == 0:
+		return errors.New("必须配置 auth_service.addr(生产)或 tokens(开发联调)")
 	}
 	return nil
+}
+
+// setupAuth 按配置建立认证能力。返回的 cleanup 在关停时调用。
+func setupAuth(cfg *config, log *slog.Logger) (gateway.Authenticator, func(), error) {
+	if cfg.AuthService.Addr == "" {
+		log.Warn("使用静态 token 表:无法吊销、没有过期,只允许用于开发联调")
+		return gateway.StaticTokens(cfg.Tokens), func() {}, nil
+	}
+
+	c, err := authclient.Dial(cfg.AuthService.Addr, authclient.Config{
+		Timeout:     cfg.AuthService.Timeout.Std(),
+		CacheTTL:    cfg.AuthService.CacheTTL.Std(),
+		StaleTTL:    cfg.AuthService.StaleTTL.Std(),
+		CacheSize:   cfg.AuthService.CacheSize,
+		MaxInflight: cfg.AuthService.MaxInflight,
+		Logger:      log,
+	}, cfg.Auth.DialOptions()...)
+	if err != nil {
+		return nil, nil, err
+	}
+	log.Info("认证走独立认证服务", "addr", cfg.AuthService.Addr,
+		"cache_ttl", cfg.AuthService.CacheTTL.Std(), "stale_ttl", cfg.AuthService.StaleTTL.Std())
+	return c, func() {
+		s := c.Stats()
+		log.Info("认证统计", "hit", s.Hit, "miss", s.Miss, "stale", s.Stale,
+			"upstream_err", s.Upstream, "rejected", s.Rejected)
+		_ = c.Close()
+	}, nil
 }
 
 // loadTLS 把配置里的证书路径变成 tls.Config。返回 nil 表示不启用 TLS。

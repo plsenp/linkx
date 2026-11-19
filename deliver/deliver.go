@@ -23,6 +23,14 @@ const (
 	// 存储里,改不动;而不改又必然让冷读返回原文。客户端负责把它合并到
 	// target_seq 上。见 BUSINESS.md 第 5 节。
 	KindRevoke = "revoke"
+	// KindReadReceipt 标记一条已读回执推送。它的 body 是
+	// linkx.read.v1.ReadReceipt,由 pusher 从 NATS 事件构造。
+	//
+	// 已读回执与 conv_event/revoke 的本质区别:它**不占 seq**。后两者是
+	// 会话流里的追加记录,客户端按 (conv, seq) 去重排序;回执是动作通知,
+	// 丢了由 GetReads 拉取兜底,塞进消息流反而会让 seq 被高频的上报打爆。
+	// 所以它的 Seq 恒为 0,客户端按 kind 分支,不看序号。
+	KindReadReceipt = "read"
 )
 
 // Outbound 是一条待定序的上行消息。

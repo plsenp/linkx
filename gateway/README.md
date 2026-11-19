@@ -65,9 +65,13 @@
 
 `CMD_REVOKE` 不是「带特殊 body 的 `CMD_SEND`」:撤回的正文由服务端构造
 (`target_sender` 要查库),客户端只给 `target_seq`。
-`CMD_READ` 那三条不是消息:已读位置不占 seq、不进历史、不进归档,所以它没有
-自己的 `Push`。失败时网关**不断连接**(与 `CMD_SEND` 相反)—— 已读是尽力而为的
-状态上报,失败了客户端下次打开会话再报一次就补回来了。
+`CMD_READ` 那三条不是消息:已读位置不占 seq、不进历史、不进归档。失败时
+网关**不断连接**(与 `CMD_SEND` 相反)—— 已读是尽力而为的状态上报,失败了
+客户端下次打开会话再报一次就补回来了。
+
+但「读到了」这个**动作**会以回执推送(`kind="read"`,见上表)通知单聊对方:
+MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,丢了由
+`CMD_READ_QUERY` 拉取兜底。群聊不推:回执没有任何消费者,全员广播纯属浪费。
 
 `CMD_REVOKE_ACK.seq` 是这条撤回记录的 seq,不是 `target_seq` —— 撤回也占一个
 位置,客户端按它去重与排序。
@@ -94,6 +98,17 @@
 (见 `gwx.WithPriority`)。
 
 **客户端必须忽略不认识的 Cmd。** 否则服务端每加一个命令都要强制升级客户端。
+
+### `CMD_PUSH` 的 kind
+
+`Push.kind` 区分推送的类别,客户端按它分支:
+
+| kind | body | Seq | 说明 |
+|---|---|---|---|
+| `""` | `msgv1.Content` | 消息 seq | 用户消息,占会话流的一个位置 |
+| `conv_event` | `convv1.ConvEvent` | 事件 seq | 建群/加人/退群/解散,**占 seq**(它就是会话流里的追加记录) |
+| `revoke` | `msgv1.Revoke` | 撤回记录 seq | 撤回也是追加记录,占 seq |
+| `read` | `readv1.ReadReceipt` | **恒 0** | 已读回执,**不占 seq** —— 高频上报会把消息流打爆,丢了由 GetReads 拉取兜底,所以它走 NATS fire-and-forget,客户端按 kind 分支、忽略序号 |
 
 ## 错误码
 

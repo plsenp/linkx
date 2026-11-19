@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/redis/rueidis"
 
 	"github.com/plsenp/linkx/conv"
@@ -102,6 +103,28 @@ func run(path string) error {
 		return err
 	}
 
+	// ---- NATS:已读回执事件 ----
+	//
+	// 回执与消息走两条入路(kafka-seq / NATS)、一条出路(fanout)。
+	// NATS 连接不可用时起进程直接失败:回执是尽力而为,但「连不上还假装
+	// 在推」会让缺口无声存在。
+	nc, err := nats.Connect(cfg.NATSURL,
+		nats.Name("linkx-pusher"),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+	)
+	if err != nil {
+		return fmt.Errorf("nats: %w", err)
+	}
+	defer nc.Close()
+	hub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
+		Conn: nc, Fan: fan, Subject: cfg.ReceiptSubject, Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = hub.Close() }()
+
 	cons, err := pusher.NewConsumer(pusher.ConsumerConfig{
 		Brokers: cfg.KafkaBrokers,
 		Topic:   cfg.SeqTopic,
@@ -119,7 +142,8 @@ func run(path string) error {
 
 	log.Info("pusher started",
 		"topic", cfg.SeqTopic, "group", cfg.ConsumerGroup,
-		"lookup_batch", cfg.LookupBatch, "lookup_concurrency", cfg.LookupConcurrency)
+		"lookup_batch", cfg.LookupBatch, "lookup_concurrency", cfg.LookupConcurrency,
+		"receipt_subject", cfg.ReceiptSubject)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -176,6 +200,12 @@ type config struct {
 	SeqTopic      string   `json:"seq_topic"`
 	ConsumerGroup string   `json:"consumer_group"`
 	PGDSN         string   `json:"pg_dsn"`
+	// NATSURL 是已读回执事件的总线地址。必填:回执是尽力而为,但
+	// 「连不上还假装在推」会让缺口无声存在 —— 起进程就失败比静默退化好。
+	NATSURL string `json:"nats_url"`
+	// ReceiptSubject 默认 linkx.read.receipt,与 read 服务发布的 subject
+	// 一致;两侧只在装配时对一次,改动要同步。
+	ReceiptSubject string `json:"receipt_subject"`
 
 	Redis struct {
 		Addr      string `json:"addr"`
@@ -206,6 +236,9 @@ type config struct {
 }
 
 func (c *config) setDefaults() error {
+	if c.NATSURL == "" {
+		return errors.New("nats_url 不能为空:已读回执事件经 NATS 发布,pusher 是订阅方")
+	}
 	if err := c.Auth.ValidateOutbound(); err != nil {
 		return err
 	}

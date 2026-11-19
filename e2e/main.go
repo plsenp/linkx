@@ -23,6 +23,7 @@ import (
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
+	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 )
 
 const (
@@ -292,6 +293,43 @@ func main() {
 		fail("单聊历史 = %+v", pairPage.GetMsgs())
 	} else {
 		ok("单聊历史可读(1 条)")
+	}
+
+	// ---- 9b. 已读回执:MarkRead → 对方收到 kind="read" 推送 ----
+	//
+	// 回执不占 seq(NATS fire-and-forget,见 deliver.KindReadReceipt),
+	// 丢了由 GetReads 兜底 —— 所以这里只断言「双向都到达」,不断言时效
+	// 与不丢。body 是 readv1.ReadReceipt:谁读到、读到哪,由 conv_id
+	// 解析出收件人,事件不携带。
+	alice.markRead("p:1001:1002", pairSeq)
+	rp := bob.expectPushWhere("p:1001:1002",
+		func(p *gatewayv1.Push) bool { return p.GetKind() == "read" }, 5*time.Second)
+	if rp == nil {
+		fail("bob 没收到 alice 的已读回执")
+	} else {
+		var rr readv1.ReadReceipt
+		if err := proto.Unmarshal(rp.GetBody(), &rr); err != nil {
+			fail("解 ReadReceipt: %v", err)
+		} else if rr.GetUid() != uidAlice || rr.GetSeq() != pairSeq {
+			fail("回执内容 = %+v, want uid=%d seq=%d", &rr, uidAlice, pairSeq)
+		} else {
+			ok("bob 收到已读回执:alice 读到 seq=%d", rr.GetSeq())
+		}
+	}
+	bob.markRead("p:1001:1002", pairSeq)
+	rp2 := alice.expectPushWhere("p:1001:1002",
+		func(p *gatewayv1.Push) bool { return p.GetKind() == "read" }, 5*time.Second)
+	if rp2 == nil {
+		fail("alice 没收到 bob 的已读回执")
+	} else {
+		var rr readv1.ReadReceipt
+		if err := proto.Unmarshal(rp2.GetBody(), &rr); err != nil {
+			fail("解 ReadReceipt: %v", err)
+		} else if rr.GetUid() != uidBob {
+			fail("回执 uid = %d, want %d", rr.GetUid(), uidBob)
+		} else {
+			ok("alice 收到已读回执:bob 读到 seq=%d", rr.GetSeq())
+		}
 	}
 
 	// ---- 10. 幂等:同一 cmid 重发拿回原 seq ----

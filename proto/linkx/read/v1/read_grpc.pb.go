@@ -46,7 +46,8 @@ type ReadServiceClient interface {
 	// 下次打开会话再报一次。为它设计一套 oneof 只会让调用方多写一个
 	// 分支,而那个分支的处置动作与"网络失败了"完全一样。
 	MarkRead(ctx context.Context, in *MarkReadRequest, opts ...grpc.CallOption) (*MarkReadResponse, error)
-	// GetReads 查已读位置。单聊显示"对方已读"用它(拉取式,不推送)。
+	// GetReads 查已读位置。单聊显示"对方已读"用它兜底:实时回执由
+	// MarkRead 触发推送(fire-and-forget,可能丢),这里拉一次拿全量。
 	GetReads(ctx context.Context, in *GetReadsRequest, opts ...grpc.CallOption) (*GetReadsResponse, error)
 	// ListDialogs 返回我的群会话与未读数。
 	ListDialogs(ctx context.Context, in *ListDialogsRequest, opts ...grpc.CallOption) (*ListDialogsResponse, error)
@@ -102,7 +103,8 @@ type ReadServiceServer interface {
 	// 下次打开会话再报一次。为它设计一套 oneof 只会让调用方多写一个
 	// 分支,而那个分支的处置动作与"网络失败了"完全一样。
 	MarkRead(context.Context, *MarkReadRequest) (*MarkReadResponse, error)
-	// GetReads 查已读位置。单聊显示"对方已读"用它(拉取式,不推送)。
+	// GetReads 查已读位置。单聊显示"对方已读"用它兜底:实时回执由
+	// MarkRead 触发推送(fire-and-forget,可能丢),这里拉一次拿全量。
 	GetReads(context.Context, *GetReadsRequest) (*GetReadsResponse, error)
 	// ListDialogs 返回我的群会话与未读数。
 	ListDialogs(context.Context, *ListDialogsRequest) (*ListDialogsResponse, error)

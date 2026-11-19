@@ -282,10 +282,15 @@ func run(path string) error {
 
 	// 已读位置。它和 history 在同一个进程上,但走自己的表与自己的服务:
 	// 已读每天改几十次,历史只增不改,两者的存储与生命周期完全不同。
+	//
+	// MarkRead 落库后经 NATS 发一条回执事件(单聊),由 pusher 推给对方;
+	// hub 在本进程起 —— 形态 A 的 fanout 也在这里,回执的推送路径与消息
+	// 的完全一致。
 	readSvc, err := read.New(read.Config{
-		Store:  read.NewStore(pool),
-		Access: convStore,
-		Logger: log,
+		Store:    read.NewStore(pool),
+		Access:   convStore,
+		Receipts: read.NewNATSPublisher(nc, "", log),
+		Logger:   log,
 	})
 	if err != nil {
 		return err
@@ -385,6 +390,16 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
+		// 已读回执的订阅也在这里:回执的推送路径与消息完全一致
+		// (同一份 fanout、同一份 presence、同一批网关连接)。
+		receiptHub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
+			Conn: nc, Fan: fan, Logger: log,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = receiptHub.Close() }()
+
 		pcons, err := pusher.NewConsumer(pusher.ConsumerConfig{
 			Brokers: cfg.KafkaBrokers,
 			Topic:   cfg.SeqTopic,

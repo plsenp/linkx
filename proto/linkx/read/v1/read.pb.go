@@ -511,6 +511,88 @@ func (x *ListDialogsResponse) GetDialogs() []*Dialog {
 	return nil
 }
 
+// ReadReceipt 是一条已读回执:**推送**给单聊对方的实时通知。
+//
+// 它不是消息:不占 seq、不进历史、不进归档,与 MarkRead 写的那行表是
+// 两个东西 —— 表是状态(问"读到哪了"),回执是动作的通知("他刚读到
+// N 了")。状态可以通过拉取随时补齐,通知丢了不补:下一次 MarkRead
+// 的位置只会更大,旧通知没有重放的价值。所以它的通道是 fire-and-forget
+// 的 NATS,不是会话消息流。
+//
+// 只推单聊:群聊不显示"谁读到哪"(见 GetReadsRequest 的注释),把每个
+// 成员的每次已读都推给全体成员是纯粹的流量浪费。
+type ReadReceipt struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// uid 是**读到的人**,不是收通知的人。收通知的人由推送层从 conv_id
+	// 解析出来(p:<a>:<b> 的另一方),事件本身不携带 —— 少一个字段就
+	// 少一处两方不一致的可能。
+	Uid int64 `protobuf:"varint,2,opt,name=uid,proto3" json:"uid,omitempty"`
+	Seq int64 `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	// ts 是服务端发出回执的时刻(Unix 毫秒),供客户端显示"已读于 xx"。
+	Ts            int64 `protobuf:"varint,4,opt,name=ts,proto3" json:"ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadReceipt) Reset() {
+	*x = ReadReceipt{}
+	mi := &file_linkx_read_v1_read_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadReceipt) ProtoMessage() {}
+
+func (x *ReadReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_read_v1_read_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadReceipt.ProtoReflect.Descriptor instead.
+func (*ReadReceipt) Descriptor() ([]byte, []int) {
+	return file_linkx_read_v1_read_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ReadReceipt) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ReadReceipt) GetUid() int64 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+func (x *ReadReceipt) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *ReadReceipt) GetTs() int64 {
+	if x != nil {
+		return x.Ts
+	}
+	return 0
+}
+
 var File_linkx_read_v1_read_proto protoreflect.FileDescriptor
 
 const file_linkx_read_v1_read_proto_rawDesc = "" +
@@ -542,7 +624,12 @@ const file_linkx_read_v1_read_proto_rawDesc = "" +
 	"\x12ListDialogsRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\"F\n" +
 	"\x13ListDialogsResponse\x12/\n" +
-	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs2\xfd\x01\n" +
+	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs\"U\n" +
+	"\vReadReceipt\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03uid\x18\x02 \x01(\x03R\x03uid\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x0e\n" +
+	"\x02ts\x18\x04 \x01(\x03R\x02ts2\xfd\x01\n" +
 	"\vReadService\x12K\n" +
 	"\bMarkRead\x12\x1e.linkx.read.v1.MarkReadRequest\x1a\x1f.linkx.read.v1.MarkReadResponse\x12K\n" +
 	"\bGetReads\x12\x1e.linkx.read.v1.GetReadsRequest\x1a\x1f.linkx.read.v1.GetReadsResponse\x12T\n" +
@@ -560,7 +647,7 @@ func file_linkx_read_v1_read_proto_rawDescGZIP() []byte {
 	return file_linkx_read_v1_read_proto_rawDescData
 }
 
-var file_linkx_read_v1_read_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_linkx_read_v1_read_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_linkx_read_v1_read_proto_goTypes = []any{
 	(*ReadState)(nil),           // 0: linkx.read.v1.ReadState
 	(*MarkReadRequest)(nil),     // 1: linkx.read.v1.MarkReadRequest
@@ -570,6 +657,7 @@ var file_linkx_read_v1_read_proto_goTypes = []any{
 	(*Dialog)(nil),              // 5: linkx.read.v1.Dialog
 	(*ListDialogsRequest)(nil),  // 6: linkx.read.v1.ListDialogsRequest
 	(*ListDialogsResponse)(nil), // 7: linkx.read.v1.ListDialogsResponse
+	(*ReadReceipt)(nil),         // 8: linkx.read.v1.ReadReceipt
 }
 var file_linkx_read_v1_read_proto_depIdxs = []int32{
 	0, // 0: linkx.read.v1.MarkReadResponse.state:type_name -> linkx.read.v1.ReadState
@@ -599,7 +687,7 @@ func file_linkx_read_v1_read_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_read_v1_read_proto_rawDesc), len(file_linkx_read_v1_read_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

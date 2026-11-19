@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/archive"
@@ -222,10 +223,24 @@ func run(path string) error {
 
 	// 已读位置。它和 history 在同一个进程上,但走自己的表与自己的服务:
 	// 已读每天改几十次,历史只增不改,两者的存储与生命周期完全不同。
+	//
+	// MarkRead 落库后经 NATS 发一条回执事件(单聊),由 pusher 进程推给
+	// 对方。回执的发布连接与 raw 回复的连接分开:前者是业务事件流,
+	// 后者是请求应答通道,生命周期与重连策略没有理由绑在一起。
+	rcNc, err := nats.Connect(cfg.NATSURL,
+		nats.Name("linkx-ingress-receipts"),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+	)
+	if err != nil {
+		return fmt.Errorf("nats(receipts): %w", err)
+	}
+	defer rcNc.Close()
 	readSvc, err := read.New(read.Config{
-		Store:  read.NewStore(pool),
-		Access: convStore,
-		Logger: log,
+		Store:    read.NewStore(pool),
+		Access:   convStore,
+		Receipts: read.NewNATSPublisher(rcNc, "", log),
+		Logger:   log,
 	})
 	if err != nil {
 		return err

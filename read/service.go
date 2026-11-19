@@ -34,14 +34,20 @@ type Config struct {
 	Store  Reader
 	Access Access
 	Logger *slog.Logger
+
+	// Receipts 为空时已读回执不推送,行为退化为纯拉取(GetReads)。
+	// 形态 A/B 都应该配:回执是 MarkRead 的事后通知,不配只是客户端
+	// 的"对方已读"显示变钝,不影响任何状态正确性。
+	Receipts ReceiptPub
 }
 
 type Service struct {
 	readv1.UnimplementedReadServiceServer
 
-	st     Reader
-	access Access
-	log    *slog.Logger
+	st       Reader
+	access   Access
+	log      *slog.Logger
+	receipts ReceiptPub
 }
 
 func New(cfg Config) (*Service, error) {
@@ -54,7 +60,7 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Service{st: cfg.Store, access: cfg.Access, log: cfg.Logger}, nil
+	return &Service{st: cfg.Store, access: cfg.Access, log: cfg.Logger, receipts: cfg.Receipts}, nil
 }
 
 // MarkRead 上报已读位置。
@@ -78,6 +84,7 @@ func (s *Service) MarkRead(ctx context.Context, req *readv1.MarkReadRequest) (*r
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "mark read: %v", err)
 	}
+	s.publishReceipt(req.GetConv(), st)
 	return &readv1.MarkReadResponse{State: &readv1.ReadState{
 		Conv: st.Conv, Uid: st.UID, LastSeq: st.LastSeq, UpdatedTs: st.UpdatedTS,
 	}}, nil

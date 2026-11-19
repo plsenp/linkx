@@ -104,6 +104,27 @@ message ListDialogsResponse {
   repeated Dialog dialogs = 1;
 }
 
+// ReadReceipt 是一条已读回执:**推送**给单聊对方的实时通知。
+//
+// 它不是消息:不占 seq、不进历史、不进归档,与 MarkRead 写的那行表是
+// 两个东西 —— 表是状态(问"读到哪了"),回执是动作的通知("他刚读到
+// N 了")。状态可以通过拉取随时补齐,通知丢了不补:下一次 MarkRead
+// 的位置只会更大,旧通知没有重放的价值。所以它的通道是 fire-and-forget
+// 的 NATS,不是会话消息流。
+//
+// 只推单聊:群聊不显示"谁读到哪"(见 GetReadsRequest 的注释),把每个
+// 成员的每次已读都推给全体成员是纯粹的流量浪费。
+message ReadReceipt {
+  string conv = 1;
+  // uid 是**读到的人**,不是收通知的人。收通知的人由推送层从 conv_id
+  // 解析出来(p:<a>:<b> 的另一方),事件本身不携带 —— 少一个字段就
+  // 少一处两方不一致的可能。
+  int64 uid = 2;
+  int64 seq = 3;
+  // ts 是服务端发出回执的时刻(Unix 毫秒),供客户端显示"已读于 xx"。
+  int64 ts = 4;
+}
+
 service ReadService {
   // MarkRead 上报已读位置。幂等,只前进不后退。
   //
@@ -114,7 +135,8 @@ service ReadService {
   // 分支,而那个分支的处置动作与"网络失败了"完全一样。
   rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
 
-  // GetReads 查已读位置。单聊显示"对方已读"用它(拉取式,不推送)。
+  // GetReads 查已读位置。单聊显示"对方已读"用它兜底:实时回执由
+  // MarkRead 触发推送(fire-and-forget,可能丢),这里拉一次拿全量。
   rpc GetReads(GetReadsRequest) returns (GetReadsResponse);
 
   // ListDialogs 返回我的群会话与未读数。

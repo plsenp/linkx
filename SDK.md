@@ -843,7 +843,7 @@ func (c *Client) DissolveConv(ctx context.Context, conv string) error
 | 3 | ~~**建群/加人的客户端协议**~~ | ✅ 已实现：`CMD_CONV_OP`（oneof：create/add/remove/dissolve），actor 由网关填，mute/role/transfer 的 oneof 编号已预留 | — | 完成 |
 | 4 | ~~**媒体上传**~~ | ✅ 已实现：独立 `cmd/media` 进程（HTTP），`PUT /v1/media/{kind}` 签发相对路径 url，`GET` 服务端代理下载。类型由服务端按 magic bytes 判定；下载不校验会话成员（转发契约，e2e 有用例固定） | — | 完成 |
 | 5 | **离线推送（APNs/FCM）** | 只有在线推送 | App 被杀后收不到任何东西 | P1 |
-| 6 | **已读回执的推送** | `MarkRead` 只写库，不通知对方 | 单聊看不到「对方已读」，只能轮询 | P1 |
+| 6 | ~~**已读回执的推送**~~ | ✅ 已实现：MarkRead 落库后经 NATS 发回执事件，pusher 推给单聊对方（`kind="read"`，**不占 seq**）；群聊不推（显式决策）；丢失由 GetReads 拉取兜底 | — | 完成 |
 | 7 | **消息检索 / 成员查询** | 无 RPC | 后台只能直连 PG | P1 |
 
 四个 P0 已全部落地。SDK 的媒体 API 对应关系：`MediaUpload(kind, r)` 调

@@ -1,5 +1,7 @@
 {
   "grpc_listen": ":9090",
+  "admin_listen": "127.0.0.1:9290",
+  "admin_token": "e2e-admin-secret",
   "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
   "nats_url": "nats://127.0.0.1:54222",
   "kafka_brokers": [

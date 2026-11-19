@@ -30,6 +30,7 @@ import (
 	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/admin"
 	"github.com/plsenp/linkx/archive"
 	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/history"
@@ -298,6 +299,19 @@ func run(path string) error {
 	readv1.RegisterReadServiceServer(gs, readSvc)
 	go func() { errCh <- gs.Serve(lis) }()
 
+	// ---- 管理查询:独立端口,显式配置才启动 ----
+	var adminGS *grpc.Server
+	if cfg.AdminListen != "" {
+		adminLis, err := net.Listen("tcp", cfg.AdminListen)
+		if err != nil {
+			return fmt.Errorf("listen admin %s: %w", cfg.AdminListen, err)
+		}
+		adminGS = admin.NewServer(pool, cfg.AdminToken, log)
+		go func() { errCh <- adminGS.Serve(adminLis) }()
+		log.Info("admin service listening", "addr", cfg.AdminListen,
+			"token", map[bool]string{true: "set", false: "EMPTY (all requests refused)"}[cfg.AdminToken != ""])
+	}
+
 	// ---- 冷数据下载 ----
 	//
 	// 独立端口而不是挂在 gRPC 上:导出对象是几 MB 的 gzip,长连接的帧
@@ -442,7 +456,13 @@ func run(path string) error {
 	defer scancel()
 
 	stopped := make(chan struct{})
-	go func() { gs.GracefulStop(); close(stopped) }()
+	go func() {
+		gs.GracefulStop()
+		if adminGS != nil {
+			adminGS.GracefulStop()
+		}
+		close(stopped)
+	}()
 	select {
 	case <-stopped:
 	case <-shutdownCtx.Done():
@@ -484,6 +504,14 @@ func run(path string) error {
 
 type config struct {
 	GRPCListen string `json:"grpc_listen"`
+	// AdminListen 是管理查询服务的监听地址(AdminService,给管理后台
+	// 用,避免直连 PG)。空 = 不启动。独立端口是有意的网络边界:
+	// 部署上应只绑内网/本机,与可能暴露公网的用户 RPC 分开。
+	AdminListen string `json:"admin_listen"`
+	// AdminToken 是管理查询的静态密钥(gRPC metadata x-admin-token)。
+	// 管理员不是用户体系的一员,不走 authclient;留空时 admin server
+	// 即使启动也拒绝所有请求(fail-closed)。
+	AdminToken string `json:"admin_token"`
 	PGDSN      string `json:"pg_dsn"`
 	NATSURL    string `json:"nats_url"`
 	LogLevel   string `json:"log_level"`

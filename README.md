@@ -60,6 +60,7 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 | `authclient/` | 把认证服务的 Verify 包成 `gateway.Authenticator`(缓存/单飞/限流) | 可用 |
 | `convclient/` | 把 `ConvService` 包成 `gateway.Convs`(与 readclient 同构) | 可用 |
 | `media/` | 媒体上传/下载 HTTP 服务(独立进程,`cmd/media`) | 可用 |
+| `admin/` | 管理查询 AdminService(只读,独立端口,让后台不直连 PG) | 可用 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
 | `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |

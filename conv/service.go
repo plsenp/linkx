@@ -201,7 +201,7 @@ func (s *Service) RemoveMember(ctx context.Context, req *convv1.RemoveMemberRequ
 
 	self := actor == uid
 	if self {
-		// 群主退群会让群失去所有者,而「转让群主」还没实现。
+		// 群主退群会让群失去所有者,群主想退群只能先转让或解散。
 		// 与其留下一个无法管理的群,不如在这里挡住。
 		if av.Role == RoleOwner {
 			return nil, status.Error(codes.FailedPrecondition,

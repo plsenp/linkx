@@ -41,6 +41,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+	"github.com/plsenp/linkx/admin"
 	"google.golang.org/grpc"
 
 	"github.com/plsenp/linkx/archive"
@@ -249,6 +250,19 @@ func run(path string) error {
 
 	errCh := make(chan error, 3)
 	go func() { errCh <- gs.Serve(lis) }()
+
+	// ---- 管理查询:独立端口,显式配置才启动 ----
+	var adminGS *grpc.Server
+	if cfg.AdminListen != "" {
+		adminLis, err := net.Listen("tcp", cfg.AdminListen)
+		if err != nil {
+			return fmt.Errorf("listen admin %s: %w", cfg.AdminListen, err)
+		}
+		adminGS = admin.NewServer(pool, cfg.AdminToken, log)
+		go func() { errCh <- adminGS.Serve(adminLis) }()
+		log.Info("admin service listening", "addr", cfg.AdminListen,
+			"token", map[bool]string{true: "set", false: "EMPTY (all requests refused)"}[cfg.AdminToken != ""])
+	}
 	go func() { errCh <- relay.Run(rootCtx) }()
 
 	// 冷数据下载。端口与 gRPC 分开:导出对象是几 MB 的 gzip,长连接
@@ -298,7 +312,13 @@ func run(path string) error {
 	defer scancel()
 
 	stopped := make(chan struct{})
-	go func() { gs.GracefulStop(); close(stopped) }()
+	go func() {
+		gs.GracefulStop()
+		if adminGS != nil {
+			adminGS.GracefulStop()
+		}
+		close(stopped)
+	}()
 	select {
 	case <-stopped:
 	case <-shutdownCtx.Done():
@@ -329,9 +349,13 @@ func run(path string) error {
 
 type config struct {
 	GRPCListen string `json:"grpc_listen"`
-	PGDSN      string `json:"pg_dsn"`
-	NATSURL    string `json:"nats_url"`
-	LogLevel   string `json:"log_level"`
+	// 与 core 的 admin_listen/admin_token 同义,见那边注释。
+	// 形态 B 的管理查询落在 ingress —— conv/history 都在这里。
+	AdminListen string `json:"admin_listen"`
+	AdminToken  string `json:"admin_token"`
+	PGDSN       string `json:"pg_dsn"`
+	NATSURL     string `json:"nats_url"`
+	LogLevel    string `json:"log_level"`
 
 	KafkaBrokers []string `json:"kafka_brokers"`
 	RawTopic     string   `json:"raw_topic"`

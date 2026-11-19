@@ -505,6 +505,12 @@ func main() {
 		ok("吊销只影响被吊销的 token,其他用户照常认证")
 	}
 
+	// ---- 管理查询:后台不直连 PG ----
+	//
+	// 必须在套件最末尾:它是只读的,查的是前面所有用例累积的
+	// 会话与消息,放早了断言的「已知事实」还不存在。
+	runAdminQuery()
+
 	fmt.Println()
 	if failed > 0 {
 		fmt.Printf("✗ %d 项失败\n", failed)

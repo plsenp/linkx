@@ -86,6 +86,7 @@ PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则�
 | authmock gRPC | 9100 |
 | authmock 管理 | 9101 |
 | media HTTP | 8200 |
+| admin gRPC(core/ingress) | 9290 |
 | gateway 推送 gRPC | 9091 |
 
 形态 A 的 core 与形态 B 的 ingress 都监听 9090:gateway 的 `core_addr` 不用改,

@@ -73,16 +73,13 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 // Run 阻塞到 ctx 取消。返回 nil 表示正常退出。
 //
 // 提交时机是「这一批处理完」。收件人解析失败(查库/查在线)会让整批不提交、
-// 退避重试;超过 RetryBudget 才放弃并提交,避免把分区卡死到超过
-// max.poll.interval 被踢出消费组 —— 那时候消息仍在 conv_msg 里,客户端
+// **在内存里退避重试同一批**;超过 RetryBudget 才放弃并提交,避免把分区卡死到
+// 超过 max.poll.interval 被踢出消费组 —— 那时候消息仍在 conv_msg 里,客户端
 // 重连还能拉到,而卡死的分区会拖住后面所有人。
+//
+// 重试不能靠「不提交 + 重新 poll」:franz-go 的消费位置在 poll 返回时就已推进,
+// 旧批次在当前进程内不会再出现,而后续批次的提交会越过失败批的恢复点。
 func (c *Consumer) Run(ctx context.Context) error {
-	var (
-		elapsed time.Duration // 这批已经花掉的退避时间
-		backoff time.Duration
-		budget  = c.fan.cfg.RetryBudget
-	)
-
 	for {
 		fetches := c.cl.PollFetches(ctx)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
@@ -93,41 +90,77 @@ func (c *Consumer) Run(ctx context.Context) error {
 			c.log.Warn("fetch error", "topic", e.Topic, "partition", e.Partition, "err", e.Err)
 		}
 
-		recs, err := c.process(ctx, fetches)
-		if err == nil {
-			if len(recs) > 0 {
-				c.commit(ctx, recs)
-			}
-			elapsed, backoff = 0, 0
+		recs, msgs := c.decode(fetches)
+		if len(recs) == 0 {
 			continue
 		}
+		if !c.deliverWithBudget(ctx, msgs) {
+			// 进程关停:没处理完的批不提交,下次启动从检查点重读。
+			return nil
+		}
+		c.commit(ctx, recs)
+	}
+}
 
-		// 失败:不提交,退避后重拉同一段。
+// decode 把一批记录拆成两份:要提交的原始记录,和要推送的合法消息。
+//
+// 畸形记录只进原始记录:它必须被提交掉,否则分区永远卡在同一条上。
+// 解析只在进入重试循环前做一次 —— 重试期间不会重复计 Invalid。
+func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []seqmsg.Message) {
+	recs := make([]*kgo.Record, 0, fetches.NumRecords())
+	msgs := make([]seqmsg.Message, 0, fetches.NumRecords())
+	fetches.EachRecord(func(r *kgo.Record) {
+		recs = append(recs, r)
+		m, err := seqmsg.Parse(r)
+		if err != nil {
+			c.fan.c.Invalid.Add(1)
+			c.log.Warn("skipping malformed record",
+				"partition", r.Partition, "offset", r.Offset, "err", err)
+			return
+		}
+		msgs = append(msgs, m)
+	})
+	return recs, msgs
+}
+
+// deliverWithBudget 退避重试同一批,直到成功、超过 RetryBudget 或 ctx 取消。
+//
+// 返回 false 只在进程关停时:此时整批不提交。超过预算返回 true(放弃并提交):
+// 这批消息仍在 conv_msg 里,客户端重连能拉到,不提交只会让整个分区停在这里。
+//
+// Deliver 返回 error 意味着「谁该收」没算出来、一条都没推,所以重试整批不会
+// 造成重复推送;网关推送失败不返回 error,不在重试范围内。
+func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message) bool {
+	budget := c.fan.cfg.RetryBudget
+	var elapsed, backoff time.Duration
+	for {
+		err := c.processMessages(ctx, msgs)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
 		backoff = nextBackoff(backoff)
 		if elapsed+backoff > budget {
 			c.log.Error("giving up on a batch after retry budget",
-				"records", len(recs), "budget", budget, "err", err)
-			c.fan.c.Dead.Add(int64(len(recs)))
-			// 提交掉这批。它们已经是 conv_msg 的一部分(store 独立消费),
-			// 客户端重连能拉到;不提交只会让整个分区停在这里。
-			if len(recs) > 0 {
-				c.commit(ctx, recs)
-			}
-			elapsed, backoff = 0, 0
-			continue
+				"msgs", len(msgs), "budget", budget, "err", err)
+			// 只计合法消息:畸形记录是「跳过」,不是「放弃」。
+			c.fan.c.Dead.Add(int64(len(msgs)))
+			return true
 		}
 		elapsed += backoff
-		c.log.Warn("deliver failed, retrying",
-			"records", len(recs), "in", backoff, "elapsed", elapsed, "err", err)
+		c.log.Warn("deliver failed, retrying same batch",
+			"msgs", len(msgs), "in", backoff, "elapsed", elapsed, "err", err)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return nil
+			return false
 		}
 	}
 }
 
-// process 处理一批记录,返回这批的全部原始记录(用于提交)和第一个错误。
+// processMessages 处理一批已解析的消息,返回第一个错误。
 //
 // 攒批:一次 poll 里同一个会话的连续用户消息合成一批,共享一次收件人与
 // 在线查询。实测(一万人群)稳态下一次 poll 平均拿到 2 条同会话记录,积压时
@@ -138,11 +171,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 //
 // 出错后不再处理后续记录:Deliver 的错误只来自查库或查在线的系统级故障,
 // 后面那些记录会遇到同一个故障,逐个试只是把故障期间的时间耗在重试上。
-//
-// 返回的记录始终是完整的这一批 —— 放弃重试时要靠它把 offset 推过去,
-// 只返回「处理过的」会让失败的记录永远停在那里。
-func (c *Consumer) process(ctx context.Context, fetches kgo.Fetches) ([]*kgo.Record, error) {
-	recs := make([]*kgo.Record, 0, fetches.NumRecords())
+// 整批留给 deliverWithBudget 重试。
+func (c *Consumer) processMessages(ctx context.Context, msgs []seqmsg.Message) error {
 	var first error
 
 	var (
@@ -160,19 +190,9 @@ func (c *Consumer) process(ctx context.Context, fetches kgo.Fetches) ([]*kgo.Rec
 		curMsgs = curMsgs[:0]
 	}
 
-	fetches.EachRecord(func(r *kgo.Record) {
-		recs = append(recs, r)
+	for _, m := range msgs {
 		if first != nil {
-			return
-		}
-		m, err := seqmsg.Parse(r)
-		if err != nil {
-			// 畸形记录必须提交掉。留着不提交的话,每次重拉都会看到同一条,
-			// 分区就永远卡在这里。
-			c.fan.c.Invalid.Add(1)
-			c.log.Warn("skipping malformed record",
-				"partition", r.Partition, "offset", r.Offset, "err", err)
-			return
+			break
 		}
 		if m.Kind == deliver.KindConvEvent {
 			flush()
@@ -181,16 +201,16 @@ func (c *Consumer) process(ctx context.Context, fetches kgo.Fetches) ([]*kgo.Rec
 			}
 			// 事件之后的消息要用新的成员集合,不能让它们接上前一批。
 			curConv = ""
-			return
+			continue
 		}
 		if m.Conv != curConv {
 			flush()
 			curConv = m.Conv
 		}
 		curMsgs = append(curMsgs, m)
-	})
+	}
 	flush()
-	return recs, first
+	return first
 }
 
 func (c *Consumer) commit(ctx context.Context, recs []*kgo.Record) {

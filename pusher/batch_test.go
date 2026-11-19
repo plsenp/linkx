@@ -68,16 +68,16 @@ func TestProcessBatchesSameConv(t *testing.T) {
 	cli := &fakeClient{}
 	c := &Consumer{fan: newFanout(t, mem, pres, cli, testConfig()), log: testLogger()}
 
-	recs, err := c.process(context.Background(), fetches(
+	recs, msgs := c.decode(fetches(
 		record("g:1", 1, ""),
 		record("g:1", 2, ""),
 		record("g:1", 3, ""),
 	))
-	if err != nil {
-		t.Fatalf("process: %v", err)
-	}
 	if len(recs) != 3 {
 		t.Fatalf("返回 %d 条记录, want 3(整批都要返回用于提交)", len(recs))
+	}
+	if err := c.processMessages(context.Background(), msgs); err != nil {
+		t.Fatalf("process: %v", err)
 	}
 	if n := mem.callCount(); n != 1 {
 		t.Fatalf("成员查询 %d 次, want 1", n)
@@ -99,12 +99,13 @@ func TestProcessSplitsOnConvEvent(t *testing.T) {
 	cli := &fakeClient{}
 	c := &Consumer{fan: newFanout(t, mem, pres, cli, testConfig()), log: testLogger()}
 
-	if _, err := c.process(context.Background(), fetches(
+	_, msgs := c.decode(fetches(
 		record("g:1", 1, ""),
 		record("g:1", 2, ""),
 		record("g:1", 3, deliver.KindConvEvent),
 		record("g:1", 4, ""),
-	)); err != nil {
+	))
+	if err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 
@@ -129,11 +130,12 @@ func TestProcessSplitsOnConvChange(t *testing.T) {
 	cli := &fakeClient{}
 	c := &Consumer{fan: newFanout(t, mem, pres, cli, testConfig()), log: testLogger()}
 
-	if _, err := c.process(context.Background(), fetches(
+	_, msgs := c.decode(fetches(
 		record("g:1", 1, ""),
 		record("g:2", 1, ""),
 		record("g:1", 2, ""),
-	)); err != nil {
+	))
+	if err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if n := mem.callCount(); n != 3 {

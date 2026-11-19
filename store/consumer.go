@@ -85,11 +85,21 @@ func (c *Consumer) Stats() Stats {
 
 // Run 阻塞到 ctx 取消。
 //
-// 提交 offset 的时机是「写入成功之后」。写入失败时整批不提交,下一轮
-// 重新拉同一段 —— 重复的部分靠主键 (conv_id, seq) 去重,代价只是多写一次。
+// 提交 offset 的时机是「写入成功之后」。写入失败时整批不提交,**在内存里
+// 退避重试同一批**,直到成功或进程关停 —— 重复的部分靠主键 (conv_id, seq)
+// 去重,代价只是多写一次。
 //
-// 反过来做(先提交再写)会让失败的那批永久丢失,而 Kafka 的 offset 一旦
+// 不能靠「不提交 + 重新 poll」重试:franz-go 的消费位置在 poll 返回时就已
+// 推进,不提交只影响重启后的恢复点,旧批次在当前进程内不会再出现。而下一批
+// 写成功后的 CommitRecords 按 offset+1 提交,会把失败批的恢复点也一并越过
+// —— 那才是真的永久丢失。
+//
+// 反过来做(先提交再写)同样会让失败的那批永久丢失,而 Kafka 的 offset 一旦
 // 提交就回不去了。
+//
+// store 没有放弃预算:它消费的是数据,分区堵住是正确选择。PG 持续故障超过
+// max.poll.interval(默认 5m)会被踢出消费组,offset 没提交,rebalance 后
+// 从检查点重读同一段,正确性不变。
 func (c *Consumer) Run(ctx context.Context) error {
 	for {
 		fetches := c.cl.PollFetches(ctx)
@@ -105,12 +115,10 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 		recs, msgs := c.decode(fetches)
 		if len(msgs) > 0 {
-			n, err := c.st.Insert(ctx, msgs)
+			n, err := insertWithRetry(ctx, c.st.Insert, msgs, c.log)
 			if err != nil {
-				// 不提交。下一轮重新拉到这条,重复部分靠主键吃掉。
-				c.log.Error("insert failed, will re-consume",
-					"msgs", len(msgs), "dup_hint", c.duplicates.Load(), "err", err)
-				continue
+				// 进程关停:没写完的批不提交,下次启动从检查点重读。
+				return nil
 			}
 			c.stored.Add(int64(n))
 			if dup := int64(len(msgs) - n); dup > 0 {
@@ -121,9 +129,41 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 		if err := c.cl.CommitRecords(ctx, recs...); err != nil {
-			// 提交失败不会丢数据:下一轮重复消费,写入时命中去重。
+			// 提交失败不会丢数据:重启后重复消费,写入时命中去重。
 			// 但它会让 Duplicates 涨上去,是「提交一直失败」的信号。
-			c.log.Warn("commit failed, will re-consume", "records", len(recs), "err", err)
+			c.log.Warn("commit failed, will re-consume on restart", "records", len(recs), "err", err)
+		}
+	}
+}
+
+// insertWithRetry 退避重试同一批,直到写入成功或 ctx 取消。
+//
+// insert 抽成参数是为了脱离 PG 单测这条循环:重试必须作用于内存里的同一批,
+// 这条性质值得一个会失败的测试守着。
+//
+// Insert 是幂等的(主键 ON CONFLICT DO NOTHING),且部分分片可能已写入,
+// 重试整批安全。只有 ctx 取消才返回 error;调用方此时不该提交 offset。
+func insertWithRetry(ctx context.Context, insert func(context.Context, []Message) (int, error), msgs []Message, log *slog.Logger) (int, error) {
+	var backoff time.Duration
+	for {
+		n, err := insert(ctx, msgs)
+		if err == nil {
+			return n, nil
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if backoff == 0 {
+			backoff = 100 * time.Millisecond
+		} else {
+			backoff = min(backoff*2, 5*time.Second)
+		}
+		log.Error("insert failed, retrying same batch",
+			"msgs", len(msgs), "in", backoff, "err", err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		}
 	}
 }

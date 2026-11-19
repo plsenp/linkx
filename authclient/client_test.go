@@ -228,6 +228,43 @@ func TestAuthenticateRejectionDoesNotUseStale(t *testing.T) {
 	}
 }
 
+// uid=0 与 status 拒绝是同一件事:proto 契约写明「0 或负数一律视为无效」,
+// 错误约定里「无效」归 UNAUTHENTICATED —— 拒绝,不用 stale 兜底。否则一个
+// 用「成功响应 + uid=0」表达吊销的上游,会在 stale 窗口内继续放行旧身份。
+func TestAuthenticateZeroUIDDoesNotUseStale(t *testing.T) {
+	zero := false
+	var mu sync.Mutex
+	f := &fakeAuth{fn: func(context.Context, *authv1.VerifyRequest) (*authv1.VerifyResponse, error) {
+		mu.Lock()
+		z := zero
+		mu.Unlock()
+		if z {
+			return &authv1.VerifyResponse{Uid: 0}, nil // 成功响应,但无效
+		}
+		return &authv1.VerifyResponse{Uid: 7}, nil
+	}}
+	c := start(t, f, Config{
+		CacheTTL: 40 * time.Millisecond,
+		StaleTTL: time.Second,
+	})
+
+	if _, err := c.Authenticate(context.Background(), "tk-1", "d"); err != nil {
+		t.Fatalf("首次认证: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond) // 越过新鲜期,进入 stale 窗口
+
+	mu.Lock()
+	zero = true
+	mu.Unlock()
+
+	if _, err := c.Authenticate(context.Background(), "tk-1", "d"); !errors.Is(err, gateway.ErrAuthFailed) {
+		t.Fatalf("uid=0 是明确拒绝,必须生效,得到 %v", err)
+	}
+	if s := c.Stats(); s.Stale != 0 {
+		t.Fatalf("uid=0 不能走 stale 兜底,stats = %+v", s)
+	}
+}
+
 // expires_at 早于 CacheTTL 时,以 expires_at 为准。这是认证服务表达
 // 「这个 token 马上就要过期,别缓存太久」的唯一手段。
 func TestAuthenticateHonorsShortExpiry(t *testing.T) {

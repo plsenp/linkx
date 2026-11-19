@@ -249,10 +249,15 @@ func (c *Client) verify(ctx context.Context, token, device string, key [32]byte)
 		return 0, fmt.Errorf("authclient: verify: %w", err)
 	}
 	if resp.GetUid() <= 0 {
-		// 上游没报错但给了 0:按无效处理,不缓存。
-		// 缓存一个 uid=0 的项会让后续同 token 的请求「命中」然后被拒绝,
-		// 看起来一样,但它占着 LRU 位置且永远不会被上游纠正。
-		return 0, gateway.ErrAuthFailed
+		// 上游没报错但给了 0:它是检查过的,答案是「无效」。proto 契约
+		// (auth.proto 的错误约定)把「token 无效」归入 UNAUTHENTICATED ——
+		// 拒绝,不能用 stale 兜底。这里本地构造同一个 status,让 isRejection
+		// 统一判定,而不是在 Authenticate 里特判错误类型:拒绝的语义只在
+		// 一个地方存在。
+		//
+		// 也不缓存:缓存一个 uid=0 的项会让后续同 token 的请求「命中」然后
+		// 被拒绝,看起来一样,但它占着 LRU 位置且永远不会被上游纠正。
+		return 0, status.Error(codes.Unauthenticated, "verify returned no uid")
 	}
 	c.put(key, resp.GetUid(), resp.GetExpiresAt())
 	return resp.GetUid(), nil

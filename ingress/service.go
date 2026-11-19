@@ -22,6 +22,29 @@ type Deliverer interface {
 	Send(ctx context.Context, m deliver.Outbound) (deliver.Result, error)
 }
 
+// Envelope 是校验需要的发送上下文。
+//
+// 它不绑定具体的 RPC 请求类型:Send 与 SendAsService 走同一套校验,
+// 而两者的请求消息字段不同。让 Validator 依赖 SendRequest,另一条路径
+// 就只能「造一个假的 SendRequest」来调它 —— 那会随着 SendRequest 长出新
+// 字段而慢慢失真(新字段该校验时没人填,而编译器不会提醒)。
+type Envelope struct {
+	UID    int64
+	Conv   string
+	Device string
+	Cmid   string
+}
+
+// 两个请求类型各自有构造方法,而不是让 Validator 吃 SendRequest:
+// 见 Envelope 的注释。
+func envelopeOfSend(r *ingressv1.SendRequest) Envelope {
+	return Envelope{UID: r.GetUid(), Conv: r.GetConv(), Device: r.GetDevice(), Cmid: r.GetCmid()}
+}
+
+func envelopeOfService(r *ingressv1.SendAsServiceRequest) Envelope {
+	return Envelope{UID: r.GetAsUid(), Conv: r.GetConv(), Device: r.GetDevice(), Cmid: r.GetCmid()}
+}
+
 // Validator 是投递前的业务校验。
 //
 // 校验必须发生在写 raw 之前:一旦分配了 seq 再拒绝,会话流里会留下空洞,
@@ -34,7 +57,7 @@ type Deliverer interface {
 // 返回 *BusiRejection 表示确定拒收(客户端不该重试);返回其他 error 表示
 // 校验组件本身故障(按可重试处理)。
 type Validator interface {
-	Validate(ctx context.Context, req *ingressv1.SendRequest, content *msgv1.Content) error
+	Validate(ctx context.Context, env Envelope, content *msgv1.Content) error
 }
 
 // BusiRejection 是校验给出的业务拒绝。
@@ -114,53 +137,26 @@ func (s *Service) Send(ctx context.Context, req *ingressv1.SendRequest) (*ingres
 		return nil, status.Error(codes.InvalidArgument, "uid, conv and cmid are required")
 	}
 
-	// 第一步:解正文。必须在任何校验之前 —— 校验的对象就是它。
+	// 解码 → 校验 → 投递。与 SendAsService 共用,见 deliverContent。
 	//
-	// 解不出来是客户端 bug(BAD_REQUEST),不是业务拒绝:用户能做的只有升级
-	// 客户端,而"改一下内容再发"是另一回事。两类错误的提示与重试语义不同。
-	var content msgv1.Content
-	if err := proto.Unmarshal(req.GetBody(), &content); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "body is not a valid Content: %v", err)
-	}
-	if content.GetBody() == nil {
-		// 空 body 解出来是合法的空 Content(proto3 语义),但没有任何内容类型。
-		// 放过去的话,下游会存一条谁也渲染不了的消息。
-		return nil, status.Error(codes.InvalidArgument, "body has no content type")
-	}
-
-	// 第二步:业务校验。必须早于任何写操作。
-	if s.v != nil {
-		if err := s.v.Validate(ctx, req, &content); err != nil {
-			var rej *BusiRejection
-			if errors.As(err, &rej) {
-				// 确定拒收:正常返回,不是 gRPC error。
-				return &ingressv1.SendResponse{
-					Result: &ingressv1.SendResponse_Error{Error: &ingressv1.BusiError{
-						Code: rej.Code,
-						Msg:  rej.Msg,
-					}},
-				}, nil
-			}
-			// 校验组件自身故障(查会话库超时等):这条还没写 raw,
-			// 让调用方退避重试是安全的。
-			return nil, status.Errorf(codes.Unavailable, "validate: %v", err)
-		}
-	}
-
-	// 第三步:投递。从这里开始才可能分配 seq。
-	//
-	// 注意传的是原始 req.Body,不是重新编码的 content。重新 marshal 有两个
-	// 代价:① 未知字段会丢(旧版服务端遇到新版客户端的字段就会吃掉它);
+	// 注意传的是原始 req.Body,不是重新编码的 content:重新 marshal 有两个
+	// 代价 —— ① 未知字段会丢(旧版服务端遇到新版客户端的字段就会吃掉它);
 	// ② 字节变化会让"同一条消息"在链路上有两种表示,排查时对不上。
 	// 解码只服务于校验,不改写报文。
-	ack, err := s.deliver(ctx, deliver.Outbound{
-		Conv:   req.GetConv(),
-		Sender: strconv.FormatInt(req.GetUid(), 10),
-		Device: req.GetDevice(),
-		Cmid:   req.GetCmid(),
-		Body:   req.GetBody(),
-	})
+	ack, err := s.deliverContent(ctx, envelopeOfSend(req), req.GetBody())
 	if err != nil {
+		var rej *BusiRejection
+		if errors.As(err, &rej) {
+			// 确定拒收:正常返回,不是 gRPC error。
+			return &ingressv1.SendResponse{
+				Result: &ingressv1.SendResponse_Error{Error: &ingressv1.BusiError{
+					Code: rej.Code,
+					Msg:  rej.Msg,
+				}},
+			}, nil
+		}
+		// 校验组件自身故障或投递失败:这条还没写 raw(或不确定),
+		// 让调用方退避重试是安全的。
 		return nil, err
 	}
 	return &ingressv1.SendResponse{Result: &ingressv1.SendResponse_Ok{Ok: ack}}, nil

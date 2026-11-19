@@ -153,3 +153,60 @@ func TestDialOptionsAttachesMetadata(t *testing.T) {
 		t.Fatalf("opts = %d, want 2(unary + stream)", len(opts))
 	}
 }
+
+// 身份要带出 uid 与 content:它们是 SendAsService 判「能代表谁、能说什么」
+// 的唯一依据,漏传的表现是「配了也不生效」。
+func TestIdentityCarriesUIDAndContent(t *testing.T) {
+	cfg := Config{"bot": {Token: "tk", UID: 10086, Content: []string{"text"}, Allow: []string{mSend}}}
+	id, err := run(cfg, ctxWith("bot", "tk"), mSend)
+	if err != nil {
+		t.Fatalf("unexpected: %v", err)
+	}
+	if id.UID != 10086 {
+		t.Fatalf("uid = %d, want 10086", id.UID)
+	}
+	if !id.AllowsContent("text") || id.AllowsContent("call") {
+		t.Fatalf("content whitelist not carried: %v", id.Content)
+	}
+}
+
+// 空列表一律拒绝。「没配」等于「不能写」,不是「全都能写」——
+// 后者会让每个新增的调用方默认获得替人发言的能力。
+func TestAllowsContentEmptyDenies(t *testing.T) {
+	if (Identity{}).AllowsContent("text") {
+		t.Fatal("empty whitelist must deny")
+	}
+	if (Identity{}).AllowsContent("*") {
+		t.Fatal("empty whitelist must deny the wildcard too")
+	}
+}
+
+// 危险组合:没绑 uid 却允许任意内容 = 持有这把令牌就能冒充任何人。
+// 它的配置看起来很正常(allow + content 都有),所以必须在启动时拦住 ——
+// review 时没有人会注意到少了一行 uid。
+func TestValidateInboundRejectsUnboundWildcard(t *testing.T) {
+	s := Settings{Callers: Config{
+		"svc": {Token: "tk", Allow: []string{"*"}, Content: []string{"*"}},
+	}}
+	if err := s.ValidateInbound(); err == nil {
+		t.Fatal("unbound caller with wildcard content must be rejected at startup")
+	}
+}
+
+// 反过来,这两个组合都是合法的,不能误伤:
+//   - 绑了 uid + 任意内容(bot)
+//   - 没绑 uid + 收窄内容(通话服务只能写 call)
+func TestValidateInboundAcceptsBoundOrNarrow(t *testing.T) {
+	cases := map[string]Entry{
+		"bot":  {Token: "tk", Allow: []string{"*"}, UID: 10086, Content: []string{"*"}},
+		"call": {Token: "tk", Allow: []string{"*"}, Content: []string{"call"}},
+		// 完全不开 SendAsService 的调用方(网关):content 留空。
+		"gateway": {Token: "tk", Allow: []string{mSend}},
+	}
+	for name, e := range cases {
+		s := Settings{Callers: Config{name: e}}
+		if err := s.ValidateInbound(); err != nil {
+			t.Errorf("%s: unexpected error: %v", name, err)
+		}
+	}
+}

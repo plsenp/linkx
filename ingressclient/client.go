@@ -153,6 +153,36 @@ func (c *Client) AdminRevoke(ctx context.Context, m deliver.AdminRevoke) (delive
 	}
 }
 
+// SendAsService 以服务身份写入一条消息。调用方必须持有对应的服务令牌
+// (见 internal/caller):as_uid 能不能用、内容类型能不能写,都由那侧的
+// 配置决定,这里的参数只是「请求声称的身份」。
+//
+// 三类结果的映射与 Send 相同。
+func (c *Client) SendAsService(ctx context.Context, m deliver.ServiceSend) (deliver.Result, error) {
+	resp, err := c.svc.SendAsService(ctx, &ingressv1.SendAsServiceRequest{
+		AsUid:  m.AsUID,
+		Device: m.Device,
+		Conv:   m.Conv,
+		Cmid:   m.Cmid,
+		Body:   m.Body,
+	})
+	if err != nil {
+		return deliver.Result{}, err
+	}
+
+	switch r := resp.GetResult().(type) {
+	case *ingressv1.SendAsServiceResponse_Ok:
+		return deliver.Result{Seq: r.Ok.GetSeq(), Dup: r.Ok.GetDup()}, nil
+	case *ingressv1.SendAsServiceResponse_Error:
+		return deliver.Result{Busi: &deliver.BusiError{
+			Code: int32(busiToGatewayCode(r.Error.GetCode())),
+			Msg:  r.Error.GetMsg(),
+		}}, nil
+	default:
+		return deliver.Result{}, fmt.Errorf("ingressclient: empty SendAsServiceResponse")
+	}
+}
+
 // busiToGatewayCode 把 ingress 的业务码翻译成网关协议的错误码。
 // 映射放在 client 而不是 gateway 包:gateway 不应该知道 IngressService 的枚举。
 func busiToGatewayCode(c ingressv1.BusiCode) gatewayv1.ErrorCode {

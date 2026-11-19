@@ -61,9 +61,9 @@ func NewRules(cfg RulesConfig) *Rules {
 //
 // content 参数在这里用不上:判定「能不能发」只取决于会话状态,与发了什么
 // 无关。内容合规性由 ContentRules 判,两者分开是为了让依赖与开关各自独立。
-func (r *Rules) Validate(ctx context.Context, req *ingressv1.SendRequest, _ *msgv1.Content) error {
-	uid := req.GetUid()
-	convID := req.GetConv()
+func (r *Rules) Validate(ctx context.Context, env Envelope, _ *msgv1.Content) error {
+	uid := env.UID
+	convID := env.Conv
 	now := r.now().UnixMilli()
 
 	// 1. 全局封禁。与具体会话无关。

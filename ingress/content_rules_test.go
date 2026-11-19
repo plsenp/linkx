@@ -18,7 +18,7 @@ func textContent(s string) *msgv1.Content {
 func TestContentRulesRejectsEmptyText(t *testing.T) {
 	r := &ContentRules{}
 	for _, s := range []string{"", "   ", "\n\t\n"} {
-		err := r.Validate(context.Background(), nil, textContent(s))
+		err := r.Validate(context.Background(), Envelope{}, textContent(s))
 		rej, ok := err.(*BusiRejection)
 		if !ok {
 			t.Fatalf("%q: err = %v, want BusiRejection", s, err)
@@ -36,13 +36,13 @@ func TestContentRulesRejectsEmptyText(t *testing.T) {
 func TestContentRulesCountsRunesNotBytes(t *testing.T) {
 	r := &ContentRules{MaxTextRunes: 3}
 
-	if err := r.Validate(context.Background(), nil, textContent("你好")); err != nil {
+	if err := r.Validate(context.Background(), Envelope{}, textContent("你好")); err != nil {
 		t.Fatalf("2 个中文字符应当通过: %v", err)
 	}
-	if err := r.Validate(context.Background(), nil, textContent("你好世")); err != nil {
+	if err := r.Validate(context.Background(), Envelope{}, textContent("你好世")); err != nil {
 		t.Fatalf("3 个中文字符应当通过: %v", err)
 	}
-	err := r.Validate(context.Background(), nil, textContent("你好世界"))
+	err := r.Validate(context.Background(), Envelope{}, textContent("你好世界"))
 	rej, ok := err.(*BusiRejection)
 	if !ok {
 		t.Fatalf("4 个中文字符应当被拒, err = %v", err)
@@ -66,7 +66,7 @@ func TestContentRulesSkipsNonText(t *testing.T) {
 		{Body: &msgv1.Content_Call{Call: &msgv1.Call{CallId: "c"}}},
 	}
 	for _, c := range others {
-		if err := r.Validate(context.Background(), nil, c); err != nil {
+		if err := r.Validate(context.Background(), Envelope{}, c); err != nil {
 			t.Fatalf("%T 不该被文本规则拒: %v", c.GetBody(), err)
 		}
 	}

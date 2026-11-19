@@ -2,7 +2,9 @@
   "grpc_listen": ":9090",
   "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
   "nats_url": "nats://127.0.0.1:4222",
-  "kafka_brokers": ["127.0.0.1:9092"],
+  "kafka_brokers": [
+    "127.0.0.1:9092"
+  ],
   "raw_topic": "raw",
   "send_timeout": "5s",
   "outbox_interval": "1s",
@@ -30,6 +32,25 @@
         "admin": true,
         "allow": [
           "/linkx.ingress.v1.IngressService/AdminRevoke"
+        ]
+      },
+      "bot": {
+        "token": "CHANGE-ME-bot",
+        "uid": 10086,
+        "content": [
+          "*"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
+      },
+      "call": {
+        "token": "CHANGE-ME-call",
+        "content": [
+          "call"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
         ]
       }
     }

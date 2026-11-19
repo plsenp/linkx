@@ -43,7 +43,7 @@ func (r *ContentRules) maxText() int {
 // 只检查文本。图片/文件/位置目前没有可判定的服务端规则(大小与格式属于上传
 // 服务,IM 只存 URL);Custom 是业务自定义内容,骨架不解,也就不判 —— 这是
 // BUSINESS.md 4.1 里写明的契约。
-func (r *ContentRules) Validate(_ context.Context, _ *ingressv1.SendRequest, content *msgv1.Content) error {
+func (r *ContentRules) Validate(_ context.Context, _ Envelope, content *msgv1.Content) error {
 	t, ok := content.GetBody().(*msgv1.Content_Text)
 	if !ok {
 		return nil

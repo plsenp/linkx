@@ -10,7 +10,7 @@
 
 | kind | body | 谁写 | 客户端做什么 |
 |---|---|---|---|
-| `""` | `linkx.msg.v1.Content` | 客户端经 `CMD_SEND` | 按 `Content` 的分支渲染 |
+| `""` | `linkx.msg.v1.Content` | 客户端经 `CMD_SEND`,或服务端经 `SendAsService` | 按 `Content` 的分支渲染 |
 | `conv_event` | `linkx.conv.v1.ConvEvent` | relay(outbox),进程内 | 更新会话状态(成员、群名、禁言) |
 | `revoke` | `linkx.msg.v1.Revoke` | ingress 的 `Revoke`(本人)或 `AdminRevoke`(后台) | 把 `target_seq` 那条标记为已撤回 |
 
@@ -23,6 +23,12 @@
 
 判据见下面第 1 条的补充:多一个 kind 要多一套渲染与合并分支;多一个 enum
 值只多一个 case,合并逻辑完全复用。
+
+**bot 与通话记录都不加 kind。** 它们是 `kind=""` + 不同的 `Content` 分支
+(`text` / `call`)。客户端区分「这是机器人发的」靠 `Content.text` 里的字段或
+`conv_member` 的资料,区分「这是通话记录」靠 `Content.call` —— 与「这是图片」
+用同一个渲染入口。给它们各加一个 kind 会让 `history.Message.body` 失去统一的
+语义:同一个字段要按 kind 解成三种不同的 protobuf。
 
 ## 加一个 kind 时必须回答的四个问题
 

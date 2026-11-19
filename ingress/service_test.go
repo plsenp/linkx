@@ -32,7 +32,7 @@ type fakeValidator struct {
 	err   error
 }
 
-func (f *fakeValidator) Validate(_ context.Context, _ *ingressv1.SendRequest, _ *msgv1.Content) error {
+func (f *fakeValidator) Validate(_ context.Context, _ Envelope, _ *msgv1.Content) error {
 	f.calls++
 	return f.err
 }
@@ -212,7 +212,7 @@ type recordingValidator struct {
 	got *msgv1.Content
 }
 
-func (v *recordingValidator) Validate(_ context.Context, _ *ingressv1.SendRequest, c *msgv1.Content) error {
+func (v *recordingValidator) Validate(_ context.Context, _ Envelope, c *msgv1.Content) error {
 	v.got = c
 	return nil
 }

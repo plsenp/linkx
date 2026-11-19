@@ -34,8 +34,10 @@ func (f *fakeStatus) Banned(context.Context, int64, int64) (bool, error) {
 func fixedNow(t time.Time) func() time.Time { return func() time.Time { return t } }
 
 // valReq 与 service_test.go 的 req() 区分:那个是固定请求,这个是参数化用例。
-func valReq(uid int64, convID string) *ingressv1.SendRequest {
-	return &ingressv1.SendRequest{Uid: uid, Conv: convID, Cmid: "c1", Body: textBody("hi")}
+//
+// 返回 Envelope 而不是 SendRequest:校验器看到的就是这个,不依赖 RPC 类型。
+func valReq(uid int64, convID string) Envelope {
+	return Envelope{UID: uid, Conv: convID, Cmid: "c1"}
 }
 
 // wantReject 断言 err 是业务拒绝且码正确。业务拒绝必须是 BusiRejection ——

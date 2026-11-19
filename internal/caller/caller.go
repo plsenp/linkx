@@ -57,6 +57,22 @@ type Entry struct {
 	// 支持两种通配:整串 "*" 表示全部;以 "*" 结尾表示前缀,
 	// 如 "/linkx.conv.v1.ConvService/*"。
 	Allow []string `json:"allow"`
+
+	// UID 是绑定的用户身份。配了它,这个调用方在 SendAsService 里只能以
+	// 这个 uid 发言(bot 就是这种:一个服务一个 bot 账号)。
+	//
+	// 不配(0)表示不绑定 —— 此时它可以用任意 as_uid,但那必须由 Content
+	// 白名单来兜底,否则等于「持有令牌就能冒充任何人」。这个组合会被
+	// ValidateInbound 拒绝。
+	UID int64 `json:"uid"`
+
+	// Content 是这个调用方允许写入的正文类型,取 Content 的 oneof 分支名:
+	// "text" / "image" / "call" / ... ;"*" 表示全部。
+	//
+	// 空表示不许调 SendAsService。这个默认值的意义在于:网关、pusher、
+	// 管理端的令牌都不该能替别人写消息,而它们不配这个字段就自动没有
+	// 这个能力 —— 不需要谁记得去关掉。
+	Content []string `json:"content"`
 }
 
 // Config 是「调用方名字 → 凭据与授权」。名字在日志和 ctx 里出现,
@@ -88,6 +104,10 @@ func (s Settings) On() bool { return s.Enabled == nil || *s.Enabled }
 //
 // 空表 + 开启 = 拒绝一切调用。这个组合几乎总是漏配,而不是本意,
 // 所以宁可在启动时报错,也不要让服务「起来了一问三不知」。
+//
+// 还有一条**危险组合**必须在启动时拦住:没绑 uid 却允许任意内容。
+// 那等于「持有这把令牌就能以任何人的身份发任何消息」,与不做鉴权没有
+// 区别 —— 而它的配置看起来很正常,不会有人在 review 时注意到。
 func (s Settings) ValidateInbound() error {
 	if !s.On() {
 		return nil
@@ -104,6 +124,18 @@ func (s Settings) ValidateInbound() error {
 		}
 		if len(e.Allow) == 0 {
 			return fmt.Errorf("auth.callers.%s.allow 不能为空", name)
+		}
+		if e.UID < 0 {
+			return fmt.Errorf("auth.callers.%s.uid 不能为负数", name)
+		}
+		for _, c := range e.Content {
+			if c == "" {
+				return fmt.Errorf("auth.callers.%s.content 里有空名字", name)
+			}
+		}
+		if e.UID == 0 && e.allowsContent("*") {
+			return fmt.Errorf("auth.callers.%s: 没绑 uid 却允许任意 content,等于可以冒充任何人发消息。"+
+				"要么配 uid 绑定身份,要么把 content 收窄到具体类型(如 [\"call\"])", name)
 		}
 	}
 	return nil
@@ -124,6 +156,23 @@ func (s Settings) ValidateOutbound() error {
 type Identity struct {
 	Name  string
 	Admin bool
+	// UID 是绑定的身份,0 表示未绑定。见 Entry.UID。
+	UID int64
+	// Content 是允许写入的正文类型。见 Entry.Content。
+	Content []string
+}
+
+// AllowsContent 判断这个调用方能不能写入某一种正文。
+//
+// 空列表一律拒绝 —— 这是默认值的意义:「没配」等于「不能写」,
+// 而不是「没配等于全都能写」。
+func (id Identity) AllowsContent(kind string) bool {
+	for _, c := range id.Content {
+		if c == "*" || c == kind {
+			return true
+		}
+	}
+	return false
 }
 
 type ctxKey struct{}
@@ -191,7 +240,7 @@ func (c Config) authenticate(ctx context.Context, method string) (Identity, erro
 		return Identity{}, status.Errorf(codes.PermissionDenied,
 			"caller %q may not call %s", name, method)
 	}
-	return Identity{Name: name, Admin: e.Admin}, nil
+	return Identity{Name: name, Admin: e.Admin, UID: e.UID, Content: e.Content}, nil
 }
 
 func (e Entry) allows(method string) bool {
@@ -200,6 +249,16 @@ func (e Entry) allows(method string) bool {
 		case p == "*", p == method:
 			return true
 		case strings.HasSuffix(p, "*") && strings.HasPrefix(method, strings.TrimSuffix(p, "*")):
+			return true
+		}
+	}
+	return false
+}
+
+// allowsContent 是给 ValidateInbound 用的:它判断配置里有没有那个通配。
+func (e Entry) allowsContent(kind string) bool {
+	for _, c := range e.Content {
+		if c == "*" || c == kind {
 			return true
 		}
 	}

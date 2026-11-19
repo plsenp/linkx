@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
@@ -16,7 +15,7 @@ type orderValidator struct {
 	err   error
 }
 
-func (v *orderValidator) Validate(context.Context, *ingressv1.SendRequest, *msgv1.Content) error {
+func (v *orderValidator) Validate(context.Context, Envelope, *msgv1.Content) error {
 	*v.trace = append(*v.trace, v.name)
 	return v.err
 }
@@ -30,7 +29,7 @@ func TestChainRunsInOrder(t *testing.T) {
 		&orderValidator{name: "b", trace: &trace},
 		&orderValidator{name: "c", trace: &trace},
 	}
-	if err := c.Validate(context.Background(), nil, nil); err != nil {
+	if err := c.Validate(context.Background(), Envelope{}, nil); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
 	if len(trace) != 3 || trace[0] != "a" || trace[1] != "b" || trace[2] != "c" {
@@ -49,7 +48,7 @@ func TestChainShortCircuits(t *testing.T) {
 		&orderValidator{name: "b", trace: &trace, err: &BusiRejection{Code: 5, Msg: "no"}},
 		&orderValidator{name: "c", trace: &trace},
 	}
-	err := c.Validate(context.Background(), nil, nil)
+	err := c.Validate(context.Background(), Envelope{}, nil)
 	if err == nil {
 		t.Fatal("期望被拒")
 	}
@@ -67,7 +66,7 @@ func TestChainPropagatesSystemError(t *testing.T) {
 		&orderValidator{name: "a", trace: &trace, err: boom},
 		&orderValidator{name: "b", trace: &trace},
 	}
-	err := c.Validate(context.Background(), nil, nil)
+	err := c.Validate(context.Background(), Envelope{}, nil)
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want %v", err, boom)
 	}
@@ -80,7 +79,7 @@ func TestChainPropagatesSystemError(t *testing.T) {
 func TestChainSkipsNil(t *testing.T) {
 	var trace []string
 	c := Chain{nil, &orderValidator{name: "a", trace: &trace}, nil}
-	if err := c.Validate(context.Background(), nil, nil); err != nil {
+	if err := c.Validate(context.Background(), Envelope{}, nil); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
 	if len(trace) != 1 {
@@ -90,7 +89,7 @@ func TestChainSkipsNil(t *testing.T) {
 
 // 空链放行。它表示「没有配置任何校验」,与 validation 开关关闭等价。
 func TestEmptyChainAllows(t *testing.T) {
-	if err := (Chain{}).Validate(context.Background(), nil, nil); err != nil {
+	if err := (Chain{}).Validate(context.Background(), Envelope{}, nil); err != nil {
 		t.Fatalf("空链应当放行: %v", err)
 	}
 }

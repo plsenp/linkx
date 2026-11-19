@@ -28,9 +28,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	IngressService_Send_FullMethodName        = "/linkx.ingress.v1.IngressService/Send"
-	IngressService_Revoke_FullMethodName      = "/linkx.ingress.v1.IngressService/Revoke"
-	IngressService_AdminRevoke_FullMethodName = "/linkx.ingress.v1.IngressService/AdminRevoke"
+	IngressService_Send_FullMethodName          = "/linkx.ingress.v1.IngressService/Send"
+	IngressService_Revoke_FullMethodName        = "/linkx.ingress.v1.IngressService/Revoke"
+	IngressService_AdminRevoke_FullMethodName   = "/linkx.ingress.v1.IngressService/AdminRevoke"
+	IngressService_SendAsService_FullMethodName = "/linkx.ingress.v1.IngressService/SendAsService"
 )
 
 // IngressServiceClient is the client API for IngressService service.
@@ -54,7 +55,6 @@ type IngressServiceClient interface {
 	//   - RevokeResponse.error:业务拒绝,调用方不得重试。
 	Revoke(ctx context.Context, in *RevokeRequest, opts ...grpc.CallOption) (*RevokeResponse, error)
 	// AdminRevoke 由管理后台撤回**别人**的消息:被举报的、审核漏掉的。
-	//
 	// 权限:调用方必须被认证为管理端(caller.Entry.admin),而且这条 RPC 只
 	// 出现在管理端的 allow 列表里。网关的令牌调不动它 —— e2e 有一条断言守着。
 	//
@@ -64,6 +64,18 @@ type IngressServiceClient interface {
 	//
 	// 未接通这条 RPC 的部署(没配 admin 调用方)表现为 PermissionDenied。
 	AdminRevoke(ctx context.Context, in *AdminRevokeRequest, opts ...grpc.CallOption) (*AdminRevokeResponse, error)
+	// SendAsService 由可信服务以某个 uid 的身份写入一条 Content 消息。
+	//
+	// 它是 bot 与通话记录的共同入口 —— 两者在骨架里没有区别,都是「服务端
+	// 替某人写一条消息」。区别只在调用方配置:bot 的 uid 被绑死,通话服务
+	// 的 as_uid 任意但只能写 call。
+	//
+	// 校验与 Send 完全一致(成员、封禁、禁言、内容规则)。bot 在 conv_member
+	// 里就是一行普通记录,该禁言就禁言 —— 不为 bot 开特例,否则「bot 能不能
+	// 发」会变成一套只有它自己走的判断。
+	//
+	// 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
+	SendAsService(ctx context.Context, in *SendAsServiceRequest, opts ...grpc.CallOption) (*SendAsServiceResponse, error)
 }
 
 type ingressServiceClient struct {
@@ -104,6 +116,16 @@ func (c *ingressServiceClient) AdminRevoke(ctx context.Context, in *AdminRevokeR
 	return out, nil
 }
 
+func (c *ingressServiceClient) SendAsService(ctx context.Context, in *SendAsServiceRequest, opts ...grpc.CallOption) (*SendAsServiceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SendAsServiceResponse)
+	err := c.cc.Invoke(ctx, IngressService_SendAsService_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // IngressServiceServer is the server API for IngressService service.
 // All implementations must embed UnimplementedIngressServiceServer
 // for forward compatibility.
@@ -125,7 +147,6 @@ type IngressServiceServer interface {
 	//   - RevokeResponse.error:业务拒绝,调用方不得重试。
 	Revoke(context.Context, *RevokeRequest) (*RevokeResponse, error)
 	// AdminRevoke 由管理后台撤回**别人**的消息:被举报的、审核漏掉的。
-	//
 	// 权限:调用方必须被认证为管理端(caller.Entry.admin),而且这条 RPC 只
 	// 出现在管理端的 allow 列表里。网关的令牌调不动它 —— e2e 有一条断言守着。
 	//
@@ -135,6 +156,18 @@ type IngressServiceServer interface {
 	//
 	// 未接通这条 RPC 的部署(没配 admin 调用方)表现为 PermissionDenied。
 	AdminRevoke(context.Context, *AdminRevokeRequest) (*AdminRevokeResponse, error)
+	// SendAsService 由可信服务以某个 uid 的身份写入一条 Content 消息。
+	//
+	// 它是 bot 与通话记录的共同入口 —— 两者在骨架里没有区别,都是「服务端
+	// 替某人写一条消息」。区别只在调用方配置:bot 的 uid 被绑死,通话服务
+	// 的 as_uid 任意但只能写 call。
+	//
+	// 校验与 Send 完全一致(成员、封禁、禁言、内容规则)。bot 在 conv_member
+	// 里就是一行普通记录,该禁言就禁言 —— 不为 bot 开特例,否则「bot 能不能
+	// 发」会变成一套只有它自己走的判断。
+	//
+	// 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
+	SendAsService(context.Context, *SendAsServiceRequest) (*SendAsServiceResponse, error)
 	mustEmbedUnimplementedIngressServiceServer()
 }
 
@@ -153,6 +186,9 @@ func (UnimplementedIngressServiceServer) Revoke(context.Context, *RevokeRequest)
 }
 func (UnimplementedIngressServiceServer) AdminRevoke(context.Context, *AdminRevokeRequest) (*AdminRevokeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AdminRevoke not implemented")
+}
+func (UnimplementedIngressServiceServer) SendAsService(context.Context, *SendAsServiceRequest) (*SendAsServiceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SendAsService not implemented")
 }
 func (UnimplementedIngressServiceServer) mustEmbedUnimplementedIngressServiceServer() {}
 func (UnimplementedIngressServiceServer) testEmbeddedByValue()                        {}
@@ -229,6 +265,24 @@ func _IngressService_AdminRevoke_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _IngressService_SendAsService_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SendAsServiceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IngressServiceServer).SendAsService(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: IngressService_SendAsService_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IngressServiceServer).SendAsService(ctx, req.(*SendAsServiceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // IngressService_ServiceDesc is the grpc.ServiceDesc for IngressService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -247,6 +301,10 @@ var IngressService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AdminRevoke",
 			Handler:    _IngressService_AdminRevoke_Handler,
+		},
+		{
+			MethodName: "SendAsService",
+			Handler:    _IngressService_SendAsService_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

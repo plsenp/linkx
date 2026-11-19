@@ -62,6 +62,20 @@ type AdminRevoke struct {
 	CaseRef     string // 关联举报单/工单,不透明
 }
 
+// ServiceSend 是一条以服务身份写入的消息:bot 自动回复、通话记录。
+//
+// 它不复用 Outbound,因为语义不同:Outbound.Sender 是「网关认证过的用户」,
+// 而 AsUID 是「调用方声称要代表的人」—— 后者的合法性由调用方配置决定
+// (caller.Entry.uid / content),不由这个结构决定。混成一个类型会让「谁
+// 能代表谁」这件事在类型系统里看不出区别。
+type ServiceSend struct {
+	AsUID  int64
+	Device string
+	Conv   string
+	Cmid   string // 幂等键。通话服务应该用 call_id。
+	Body   []byte // linkx.msg.v1.Content
+}
+
 // Result 是投递结果。三态互斥,由高到低判断:
 //
 //	Invalid  sequencer 判定记录畸形(系统 bug)

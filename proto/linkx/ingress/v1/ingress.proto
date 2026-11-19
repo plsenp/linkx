@@ -31,6 +31,45 @@ message SendAck {
   bool dup = 2;
 }
 
+// SendAsServiceRequest 由可信服务写入一条用户消息。两个业务共用它:
+//
+//   - bot 自动回复:as_uid 是 bot 自己的 uid;
+//   - 通话记录:as_uid 是通话发起人的 uid(用户在通话,没人在打字,
+//     所以这条记录只能由通话服务写)。
+//
+// 与 SendRequest 分开,关键在 as_uid 的**约束方式**不同。SendRequest.uid
+// 来自网关对长连接的认证,填什么由用户决定但用户可以冒充的只有自己;
+// 这里的 as_uid 是可以指向别人的,所以它必须被调用方配置约束住:
+//
+//   - 配置了 caller.Entry.uid 的调用方(bot),as_uid 必须等于它 ——
+//     一个 bot 只能以自己发言;
+//   - 没配 uid 的调用方(通话服务),as_uid 任意,但内容类型被
+//     caller.Entry.content 限死(只能写 "call")。
+//
+// 「as_uid 任意 + 内容任意」这个组合等于完全绕过网关,所以它在
+// caller.Settings.ValidateInbound 里是启动错误,而不是运行时的拒绝。
+message SendAsServiceRequest {
+  // as_uid 是以谁的身份写入。服务端按调用方配置校验,不看这个字段的
+  // 字面值 —— 它只是「请求声称的身份」,能不能成立由令牌决定。
+  int64 as_uid = 1;
+  // device 是写入端标识。bot 一般填自己的实例名;通话服务留空。
+  // 它不参与认证,只用于多端策略与风控。
+  string device = 2;
+  string conv = 3;
+  // cmid 是幂等键。通话服务应该用 call_id:一次通话只该有一条记录,
+  // 而重试是常态(通话服务写库失败会重发)。
+  string cmid = 4;
+  // body 是 linkx.msg.v1.Content,与 SendRequest.body 同一种编码。
+  bytes body = 5;
+}
+
+message SendAsServiceResponse {
+  oneof result {
+    SendAck ok = 1;
+    BusiError error = 2;
+  }
+}
+
 // RevokeRequest 撤回一条消息。
 //
 // 与 SendRequest 分开定义而不是给它加一个 kind 字段:两条路径的正文来源
@@ -139,7 +178,6 @@ service IngressService {
   rpc Revoke(RevokeRequest) returns (RevokeResponse);
 
   // AdminRevoke 由管理后台撤回**别人**的消息:被举报的、审核漏掉的。
-  //
   // 权限:调用方必须被认证为管理端(caller.Entry.admin),而且这条 RPC 只
   // 出现在管理端的 allow 列表里。网关的令牌调不动它 —— e2e 有一条断言守着。
   //
@@ -149,4 +187,17 @@ service IngressService {
   //
   // 未接通这条 RPC 的部署(没配 admin 调用方)表现为 PermissionDenied。
   rpc AdminRevoke(AdminRevokeRequest) returns (AdminRevokeResponse);
+
+  // SendAsService 由可信服务以某个 uid 的身份写入一条 Content 消息。
+  //
+  // 它是 bot 与通话记录的共同入口 —— 两者在骨架里没有区别,都是「服务端
+  // 替某人写一条消息」。区别只在调用方配置:bot 的 uid 被绑死,通话服务
+  // 的 as_uid 任意但只能写 call。
+  //
+  // 校验与 Send 完全一致(成员、封禁、禁言、内容规则)。bot 在 conv_member
+  // 里就是一行普通记录,该禁言就禁言 —— 不为 bot 开特例,否则「bot 能不能
+  // 发」会变成一套只有它自己走的判断。
+  //
+  // 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
+  rpc SendAsService(SendAsServiceRequest) returns (SendAsServiceResponse);
 }

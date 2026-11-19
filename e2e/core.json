@@ -92,6 +92,25 @@
         "allow": [
           "/linkx.conv.v1.ConvService/*"
         ]
+      },
+      "bot": {
+        "token": "tk-bot",
+        "uid": 1003,
+        "content": [
+          "*"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
+      },
+      "call": {
+        "token": "tk-call",
+        "content": [
+          "call"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
       }
     }
   }

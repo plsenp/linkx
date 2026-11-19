@@ -8,12 +8,15 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/plsenp/linkx/deliver"
 	"github.com/plsenp/linkx/ingress"
+	"github.com/plsenp/linkx/internal/caller"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
@@ -82,7 +85,7 @@ func TestSendOK(t *testing.T) {
 // rejectingValidator 让服务端返回业务拒绝,验证 oneof 的往返。
 type rejectingValidator struct{ code ingressv1.BusiCode }
 
-func (r rejectingValidator) Validate(context.Context, *ingressv1.SendRequest, *msgv1.Content) error {
+func (r rejectingValidator) Validate(context.Context, ingress.Envelope, *msgv1.Content) error {
 	return &ingress.BusiRejection{Code: r.code, Msg: "rejected"}
 }
 
@@ -221,5 +224,131 @@ func TestEveryBusiCodeHasMapping(t *testing.T) {
 		if got == gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST {
 			t.Errorf("%s 没有映射,落到了 BAD_REQUEST 兜底", name)
 		}
+	}
+}
+
+// SendAsService 的往返:as_uid 必须原样到达服务端(它决定 sender),
+// 正文一个字节都不能变(通话服务按新版协议编的字段不能被吃掉)。
+func TestSendAsServiceRoundTrip(t *testing.T) {
+	d := &fakeDeliverer{res: deliver.Result{Seq: 7}}
+	c := startAuthed(t, d, nil, callCaller(), "call", "tk-call")
+
+	body := callBody()
+	res, err := c.SendAsService(context.Background(), deliver.ServiceSend{
+		AsUID: 1001, Device: "call-svc", Conv: "p:1001:2002", Cmid: "call-abc", Body: body,
+	})
+	if err != nil {
+		t.Fatalf("send as service: %v", err)
+	}
+	if res.Seq != 7 || res.Busi != nil {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(d.calls) != 1 {
+		t.Fatalf("deliverer called %d times", len(d.calls))
+	}
+	if got := d.calls[0]; got.Sender != "1001" || got.Cmid != "call-abc" || string(got.Body) != string(body) {
+		t.Fatalf("outbound = %+v", got)
+	}
+}
+
+// 业务拒绝同样走 oneof,不能被当成传输错误 —— 调用方要能区分
+// 「这条不该发」和「服务调不通,该退避重试」。
+func TestSendAsServiceBusiError(t *testing.T) {
+	c := startAuthed(t, &fakeDeliverer{}, rejectingValidator{
+		code: ingressv1.BusiCode_BUSI_CODE_NOT_IN_GROUP,
+	}, callCaller(), "call", "tk-call")
+	res, err := c.SendAsService(context.Background(), deliver.ServiceSend{
+		AsUID: 1001, Conv: "g:42", Cmid: "s1", Body: callBody(),
+	})
+	if err != nil {
+		t.Fatalf("business rejection must not surface as an error: %v", err)
+	}
+	if res.Busi == nil || res.Busi.Code != int32(gatewayv1.ErrorCode_ERROR_CODE_NOT_IN_GROUP) {
+		t.Fatalf("result = %+v, want NOT_IN_GROUP", res)
+	}
+}
+
+// callCaller 是通话服务那一侧的配置:as_uid 任意,但只能写 call。
+func callCaller() caller.Config {
+	return caller.Config{
+		"call": {Token: "tk-call", Content: []string{"call"},
+			Allow: []string{ingressv1.IngressService_SendAsService_FullMethodName}},
+	}
+}
+
+func callBody() []byte {
+	b, err := proto.Marshal(&msgv1.Content{
+		Body: &msgv1.Content_Call{Call: &msgv1.Call{
+			Media:  msgv1.CallMedia_CALL_MEDIA_VIDEO,
+			Result: msgv1.CallResult_CALL_RESULT_MISSED,
+			CallId: "call-abc",
+		}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// startAuthed 起一个装了调用方鉴权的 server,并用给定的身份连它。
+//
+// 与 start 分开而不是给它加参数:不带鉴权的 start 是绝大多数用例的基准,
+// 而这里验证的是另一条链路 —— 令牌 → 身份 → 能力判定,任何一环断了都该红。
+func startAuthed(t *testing.T, d *fakeDeliverer, v ingress.Validator,
+	cfg caller.Config, name, token string) *Client {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer(grpc.ChainUnaryInterceptor(cfg.Unary()))
+	ingressv1.RegisterIngressServiceServer(gs, ingress.NewService(ingress.ServiceConfig{
+		Deliverer: d,
+		Validator: v,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}))
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	opts := append([]grpc.DialOption{
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, caller.DialOptions(name, token)...)
+	conn, err := grpc.NewClient("passthrough:///bufnet", opts...)
+	if err != nil {
+		t.Fatalf("dial bufconn: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return NewFromConn(conn)
+}
+
+// 完整链路:令牌换成身份,身份带上 uid 与 content,服务端按它判定。
+func TestSendAsServiceWithCallerToken(t *testing.T) {
+	d := &fakeDeliverer{res: deliver.Result{Seq: 11}}
+	c := startAuthed(t, d, nil, callCaller(), "call", "tk-call")
+
+	res, err := c.SendAsService(context.Background(), deliver.ServiceSend{
+		AsUID: 1001, Conv: "p:1001:2002", Cmid: "call-abc", Body: callBody(),
+	})
+	if err != nil {
+		t.Fatalf("send as service: %v", err)
+	}
+	if res.Seq != 11 || res.Busi != nil {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+// 令牌对了但白名单没给这个 RPC:PermissionDenied。这条守的是「网关的令牌
+// 也调不动 SendAsService」—— 它的 allow 里没有这个方法。
+func TestSendAsServiceMethodNotAllowed(t *testing.T) {
+	cfg := caller.Config{
+		"gateway": {Token: "tk-gw", Allow: []string{ingressv1.IngressService_Send_FullMethodName}},
+	}
+	c := startAuthed(t, &fakeDeliverer{}, nil, cfg, "gateway", "tk-gw")
+
+	_, err := c.SendAsService(context.Background(), deliver.ServiceSend{
+		AsUID: 1001, Conv: "g:42", Cmid: "s1", Body: callBody(),
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied", status.Code(err))
 	}
 }

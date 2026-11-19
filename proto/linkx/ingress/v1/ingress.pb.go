@@ -236,6 +236,188 @@ func (x *SendAck) GetDup() bool {
 	return false
 }
 
+// SendAsServiceRequest 由可信服务写入一条用户消息。两个业务共用它:
+//
+//   - bot 自动回复:as_uid 是 bot 自己的 uid;
+//   - 通话记录:as_uid 是通话发起人的 uid(用户在通话,没人在打字,
+//     所以这条记录只能由通话服务写)。
+//
+// 与 SendRequest 分开,关键在 as_uid 的**约束方式**不同。SendRequest.uid
+// 来自网关对长连接的认证,填什么由用户决定但用户可以冒充的只有自己;
+// 这里的 as_uid 是可以指向别人的,所以它必须被调用方配置约束住:
+//
+//   - 配置了 caller.Entry.uid 的调用方(bot),as_uid 必须等于它 ——
+//     一个 bot 只能以自己发言;
+//   - 没配 uid 的调用方(通话服务),as_uid 任意,但内容类型被
+//     caller.Entry.content 限死(只能写 "call")。
+//
+// 「as_uid 任意 + 内容任意」这个组合等于完全绕过网关,所以它在
+// caller.Settings.ValidateInbound 里是启动错误,而不是运行时的拒绝。
+type SendAsServiceRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// as_uid 是以谁的身份写入。服务端按调用方配置校验,不看这个字段的
+	// 字面值 —— 它只是「请求声称的身份」,能不能成立由令牌决定。
+	AsUid int64 `protobuf:"varint,1,opt,name=as_uid,json=asUid,proto3" json:"as_uid,omitempty"`
+	// device 是写入端标识。bot 一般填自己的实例名;通话服务留空。
+	// 它不参与认证,只用于多端策略与风控。
+	Device string `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
+	Conv   string `protobuf:"bytes,3,opt,name=conv,proto3" json:"conv,omitempty"`
+	// cmid 是幂等键。通话服务应该用 call_id:一次通话只该有一条记录,
+	// 而重试是常态(通话服务写库失败会重发)。
+	Cmid string `protobuf:"bytes,4,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	// body 是 linkx.msg.v1.Content,与 SendRequest.body 同一种编码。
+	Body          []byte `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendAsServiceRequest) Reset() {
+	*x = SendAsServiceRequest{}
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendAsServiceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendAsServiceRequest) ProtoMessage() {}
+
+func (x *SendAsServiceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendAsServiceRequest.ProtoReflect.Descriptor instead.
+func (*SendAsServiceRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *SendAsServiceRequest) GetAsUid() int64 {
+	if x != nil {
+		return x.AsUid
+	}
+	return 0
+}
+
+func (x *SendAsServiceRequest) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *SendAsServiceRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *SendAsServiceRequest) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+func (x *SendAsServiceRequest) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+type SendAsServiceResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*SendAsServiceResponse_Ok
+	//	*SendAsServiceResponse_Error
+	Result        isSendAsServiceResponse_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendAsServiceResponse) Reset() {
+	*x = SendAsServiceResponse{}
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendAsServiceResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendAsServiceResponse) ProtoMessage() {}
+
+func (x *SendAsServiceResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendAsServiceResponse.ProtoReflect.Descriptor instead.
+func (*SendAsServiceResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SendAsServiceResponse) GetResult() isSendAsServiceResponse_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *SendAsServiceResponse) GetOk() *SendAck {
+	if x != nil {
+		if x, ok := x.Result.(*SendAsServiceResponse_Ok); ok {
+			return x.Ok
+		}
+	}
+	return nil
+}
+
+func (x *SendAsServiceResponse) GetError() *BusiError {
+	if x != nil {
+		if x, ok := x.Result.(*SendAsServiceResponse_Error); ok {
+			return x.Error
+		}
+	}
+	return nil
+}
+
+type isSendAsServiceResponse_Result interface {
+	isSendAsServiceResponse_Result()
+}
+
+type SendAsServiceResponse_Ok struct {
+	Ok *SendAck `protobuf:"bytes,1,opt,name=ok,proto3,oneof"`
+}
+
+type SendAsServiceResponse_Error struct {
+	Error *BusiError `protobuf:"bytes,2,opt,name=error,proto3,oneof"`
+}
+
+func (*SendAsServiceResponse_Ok) isSendAsServiceResponse_Result() {}
+
+func (*SendAsServiceResponse_Error) isSendAsServiceResponse_Result() {}
+
 // RevokeRequest 撤回一条消息。
 //
 // 与 SendRequest 分开定义而不是给它加一个 kind 字段:两条路径的正文来源
@@ -259,7 +441,7 @@ type RevokeRequest struct {
 
 func (x *RevokeRequest) Reset() {
 	*x = RevokeRequest{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[2]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -271,7 +453,7 @@ func (x *RevokeRequest) String() string {
 func (*RevokeRequest) ProtoMessage() {}
 
 func (x *RevokeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[2]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -284,7 +466,7 @@ func (x *RevokeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeRequest.ProtoReflect.Descriptor instead.
 func (*RevokeRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{2}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *RevokeRequest) GetUid() int64 {
@@ -335,7 +517,7 @@ type RevokeResponse struct {
 
 func (x *RevokeResponse) Reset() {
 	*x = RevokeResponse{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[3]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -347,7 +529,7 @@ func (x *RevokeResponse) String() string {
 func (*RevokeResponse) ProtoMessage() {}
 
 func (x *RevokeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[3]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -360,7 +542,7 @@ func (x *RevokeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeResponse.ProtoReflect.Descriptor instead.
 func (*RevokeResponse) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{3}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RevokeResponse) GetResult() isRevokeResponse_Result {
@@ -431,7 +613,7 @@ type AdminRevokeRequest struct {
 
 func (x *AdminRevokeRequest) Reset() {
 	*x = AdminRevokeRequest{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[4]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -443,7 +625,7 @@ func (x *AdminRevokeRequest) String() string {
 func (*AdminRevokeRequest) ProtoMessage() {}
 
 func (x *AdminRevokeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[4]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -456,7 +638,7 @@ func (x *AdminRevokeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdminRevokeRequest.ProtoReflect.Descriptor instead.
 func (*AdminRevokeRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{4}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *AdminRevokeRequest) GetConv() string {
@@ -514,7 +696,7 @@ type AdminRevokeResponse struct {
 
 func (x *AdminRevokeResponse) Reset() {
 	*x = AdminRevokeResponse{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[5]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -526,7 +708,7 @@ func (x *AdminRevokeResponse) String() string {
 func (*AdminRevokeResponse) ProtoMessage() {}
 
 func (x *AdminRevokeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[5]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -539,7 +721,7 @@ func (x *AdminRevokeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdminRevokeResponse.ProtoReflect.Descriptor instead.
 func (*AdminRevokeResponse) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{5}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AdminRevokeResponse) GetResult() isAdminRevokeResponse_Result {
@@ -593,7 +775,7 @@ type BusiError struct {
 
 func (x *BusiError) Reset() {
 	*x = BusiError{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[6]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -605,7 +787,7 @@ func (x *BusiError) String() string {
 func (*BusiError) ProtoMessage() {}
 
 func (x *BusiError) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[6]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -618,7 +800,7 @@ func (x *BusiError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BusiError.ProtoReflect.Descriptor instead.
 func (*BusiError) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{6}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *BusiError) GetCode() BusiCode {
@@ -652,7 +834,7 @@ type SendResponse struct {
 
 func (x *SendResponse) Reset() {
 	*x = SendResponse{}
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[7]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -664,7 +846,7 @@ func (x *SendResponse) String() string {
 func (*SendResponse) ProtoMessage() {}
 
 func (x *SendResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[7]
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -677,7 +859,7 @@ func (x *SendResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendResponse.ProtoReflect.Descriptor instead.
 func (*SendResponse) Descriptor() ([]byte, []int) {
-	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{7}
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *SendResponse) GetResult() isSendResponse_Result {
@@ -734,7 +916,17 @@ const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\x04body\x18\x05 \x01(\fR\x04body\"-\n" +
 	"\aSendAck\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x10\n" +
-	"\x03dup\x18\x02 \x01(\bR\x03dup\"\x80\x01\n" +
+	"\x03dup\x18\x02 \x01(\bR\x03dup\"\x81\x01\n" +
+	"\x14SendAsServiceRequest\x12\x15\n" +
+	"\x06as_uid\x18\x01 \x01(\x03R\x05asUid\x12\x16\n" +
+	"\x06device\x18\x02 \x01(\tR\x06device\x12\x12\n" +
+	"\x04conv\x18\x03 \x01(\tR\x04conv\x12\x12\n" +
+	"\x04cmid\x18\x04 \x01(\tR\x04cmid\x12\x12\n" +
+	"\x04body\x18\x05 \x01(\fR\x04body\"\x83\x01\n" +
+	"\x15SendAsServiceResponse\x12+\n" +
+	"\x02ok\x18\x01 \x01(\v2\x19.linkx.ingress.v1.SendAckH\x00R\x02ok\x123\n" +
+	"\x05error\x18\x02 \x01(\v2\x1b.linkx.ingress.v1.BusiErrorH\x00R\x05errorB\b\n" +
+	"\x06result\"\x80\x01\n" +
 	"\rRevokeRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x12\n" +
@@ -774,11 +966,12 @@ const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\x1aBUSI_CODE_CONTENT_REJECTED\x10\x05\x12\x1b\n" +
 	"\x17BUSI_CODE_REVOKE_DENIED\x10\x06\x12\x1c\n" +
 	"\x18BUSI_CODE_REVOKE_EXPIRED\x10\a\x12\x1e\n" +
-	"\x1aBUSI_CODE_REVOKE_NOT_FOUND\x10\b2\x80\x02\n" +
+	"\x1aBUSI_CODE_REVOKE_NOT_FOUND\x10\b2\xe2\x02\n" +
 	"\x0eIngressService\x12E\n" +
 	"\x04Send\x12\x1d.linkx.ingress.v1.SendRequest\x1a\x1e.linkx.ingress.v1.SendResponse\x12K\n" +
 	"\x06Revoke\x12\x1f.linkx.ingress.v1.RevokeRequest\x1a .linkx.ingress.v1.RevokeResponse\x12Z\n" +
-	"\vAdminRevoke\x12$.linkx.ingress.v1.AdminRevokeRequest\x1a%.linkx.ingress.v1.AdminRevokeResponseB:Z8github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1b\x06proto3"
+	"\vAdminRevoke\x12$.linkx.ingress.v1.AdminRevokeRequest\x1a%.linkx.ingress.v1.AdminRevokeResponse\x12`\n" +
+	"\rSendAsService\x12&.linkx.ingress.v1.SendAsServiceRequest\x1a'.linkx.ingress.v1.SendAsServiceResponseB:Z8github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1b\x06proto3"
 
 var (
 	file_linkx_ingress_v1_ingress_proto_rawDescOnce sync.Once
@@ -793,37 +986,43 @@ func file_linkx_ingress_v1_ingress_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_ingress_v1_ingress_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_linkx_ingress_v1_ingress_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_linkx_ingress_v1_ingress_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_linkx_ingress_v1_ingress_proto_goTypes = []any{
-	(BusiCode)(0),               // 0: linkx.ingress.v1.BusiCode
-	(*SendRequest)(nil),         // 1: linkx.ingress.v1.SendRequest
-	(*SendAck)(nil),             // 2: linkx.ingress.v1.SendAck
-	(*RevokeRequest)(nil),       // 3: linkx.ingress.v1.RevokeRequest
-	(*RevokeResponse)(nil),      // 4: linkx.ingress.v1.RevokeResponse
-	(*AdminRevokeRequest)(nil),  // 5: linkx.ingress.v1.AdminRevokeRequest
-	(*AdminRevokeResponse)(nil), // 6: linkx.ingress.v1.AdminRevokeResponse
-	(*BusiError)(nil),           // 7: linkx.ingress.v1.BusiError
-	(*SendResponse)(nil),        // 8: linkx.ingress.v1.SendResponse
+	(BusiCode)(0),                 // 0: linkx.ingress.v1.BusiCode
+	(*SendRequest)(nil),           // 1: linkx.ingress.v1.SendRequest
+	(*SendAck)(nil),               // 2: linkx.ingress.v1.SendAck
+	(*SendAsServiceRequest)(nil),  // 3: linkx.ingress.v1.SendAsServiceRequest
+	(*SendAsServiceResponse)(nil), // 4: linkx.ingress.v1.SendAsServiceResponse
+	(*RevokeRequest)(nil),         // 5: linkx.ingress.v1.RevokeRequest
+	(*RevokeResponse)(nil),        // 6: linkx.ingress.v1.RevokeResponse
+	(*AdminRevokeRequest)(nil),    // 7: linkx.ingress.v1.AdminRevokeRequest
+	(*AdminRevokeResponse)(nil),   // 8: linkx.ingress.v1.AdminRevokeResponse
+	(*BusiError)(nil),             // 9: linkx.ingress.v1.BusiError
+	(*SendResponse)(nil),          // 10: linkx.ingress.v1.SendResponse
 }
 var file_linkx_ingress_v1_ingress_proto_depIdxs = []int32{
-	2,  // 0: linkx.ingress.v1.RevokeResponse.ok:type_name -> linkx.ingress.v1.SendAck
-	7,  // 1: linkx.ingress.v1.RevokeResponse.error:type_name -> linkx.ingress.v1.BusiError
-	2,  // 2: linkx.ingress.v1.AdminRevokeResponse.ok:type_name -> linkx.ingress.v1.SendAck
-	7,  // 3: linkx.ingress.v1.AdminRevokeResponse.error:type_name -> linkx.ingress.v1.BusiError
-	0,  // 4: linkx.ingress.v1.BusiError.code:type_name -> linkx.ingress.v1.BusiCode
-	2,  // 5: linkx.ingress.v1.SendResponse.ok:type_name -> linkx.ingress.v1.SendAck
-	7,  // 6: linkx.ingress.v1.SendResponse.error:type_name -> linkx.ingress.v1.BusiError
-	1,  // 7: linkx.ingress.v1.IngressService.Send:input_type -> linkx.ingress.v1.SendRequest
-	3,  // 8: linkx.ingress.v1.IngressService.Revoke:input_type -> linkx.ingress.v1.RevokeRequest
-	5,  // 9: linkx.ingress.v1.IngressService.AdminRevoke:input_type -> linkx.ingress.v1.AdminRevokeRequest
-	8,  // 10: linkx.ingress.v1.IngressService.Send:output_type -> linkx.ingress.v1.SendResponse
-	4,  // 11: linkx.ingress.v1.IngressService.Revoke:output_type -> linkx.ingress.v1.RevokeResponse
-	6,  // 12: linkx.ingress.v1.IngressService.AdminRevoke:output_type -> linkx.ingress.v1.AdminRevokeResponse
-	10, // [10:13] is the sub-list for method output_type
-	7,  // [7:10] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	2,  // 0: linkx.ingress.v1.SendAsServiceResponse.ok:type_name -> linkx.ingress.v1.SendAck
+	9,  // 1: linkx.ingress.v1.SendAsServiceResponse.error:type_name -> linkx.ingress.v1.BusiError
+	2,  // 2: linkx.ingress.v1.RevokeResponse.ok:type_name -> linkx.ingress.v1.SendAck
+	9,  // 3: linkx.ingress.v1.RevokeResponse.error:type_name -> linkx.ingress.v1.BusiError
+	2,  // 4: linkx.ingress.v1.AdminRevokeResponse.ok:type_name -> linkx.ingress.v1.SendAck
+	9,  // 5: linkx.ingress.v1.AdminRevokeResponse.error:type_name -> linkx.ingress.v1.BusiError
+	0,  // 6: linkx.ingress.v1.BusiError.code:type_name -> linkx.ingress.v1.BusiCode
+	2,  // 7: linkx.ingress.v1.SendResponse.ok:type_name -> linkx.ingress.v1.SendAck
+	9,  // 8: linkx.ingress.v1.SendResponse.error:type_name -> linkx.ingress.v1.BusiError
+	1,  // 9: linkx.ingress.v1.IngressService.Send:input_type -> linkx.ingress.v1.SendRequest
+	5,  // 10: linkx.ingress.v1.IngressService.Revoke:input_type -> linkx.ingress.v1.RevokeRequest
+	7,  // 11: linkx.ingress.v1.IngressService.AdminRevoke:input_type -> linkx.ingress.v1.AdminRevokeRequest
+	3,  // 12: linkx.ingress.v1.IngressService.SendAsService:input_type -> linkx.ingress.v1.SendAsServiceRequest
+	10, // 13: linkx.ingress.v1.IngressService.Send:output_type -> linkx.ingress.v1.SendResponse
+	6,  // 14: linkx.ingress.v1.IngressService.Revoke:output_type -> linkx.ingress.v1.RevokeResponse
+	8,  // 15: linkx.ingress.v1.IngressService.AdminRevoke:output_type -> linkx.ingress.v1.AdminRevokeResponse
+	4,  // 16: linkx.ingress.v1.IngressService.SendAsService:output_type -> linkx.ingress.v1.SendAsServiceResponse
+	13, // [13:17] is the sub-list for method output_type
+	9,  // [9:13] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_linkx_ingress_v1_ingress_proto_init() }
@@ -832,14 +1031,18 @@ func file_linkx_ingress_v1_ingress_proto_init() {
 		return
 	}
 	file_linkx_ingress_v1_ingress_proto_msgTypes[3].OneofWrappers = []any{
+		(*SendAsServiceResponse_Ok)(nil),
+		(*SendAsServiceResponse_Error)(nil),
+	}
+	file_linkx_ingress_v1_ingress_proto_msgTypes[5].OneofWrappers = []any{
 		(*RevokeResponse_Ok)(nil),
 		(*RevokeResponse_Error)(nil),
 	}
-	file_linkx_ingress_v1_ingress_proto_msgTypes[5].OneofWrappers = []any{
+	file_linkx_ingress_v1_ingress_proto_msgTypes[7].OneofWrappers = []any{
 		(*AdminRevokeResponse_Ok)(nil),
 		(*AdminRevokeResponse_Error)(nil),
 	}
-	file_linkx_ingress_v1_ingress_proto_msgTypes[7].OneofWrappers = []any{
+	file_linkx_ingress_v1_ingress_proto_msgTypes[9].OneofWrappers = []any{
 		(*SendResponse_Ok)(nil),
 		(*SendResponse_Error)(nil),
 	}
@@ -849,7 +1052,7 @@ func file_linkx_ingress_v1_ingress_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_ingress_v1_ingress_proto_rawDesc), len(file_linkx_ingress_v1_ingress_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

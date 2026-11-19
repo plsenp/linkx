@@ -3,7 +3,6 @@ package ingress
 import (
 	"context"
 
-	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
@@ -21,13 +20,13 @@ import (
 type Chain []Validator
 
 // Validate 实现 Validator。
-func (c Chain) Validate(ctx context.Context, req *ingressv1.SendRequest, content *msgv1.Content) error {
+func (c Chain) Validate(ctx context.Context, env Envelope, content *msgv1.Content) error {
 	for _, v := range c {
 		if v == nil {
 			// 允许配置里留空槽,省得调用方组装时自己过滤。
 			continue
 		}
-		if err := v.Validate(ctx, req, content); err != nil {
+		if err := v.Validate(ctx, env, content); err != nil {
 			return err
 		}
 	}

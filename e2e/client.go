@@ -650,3 +650,21 @@ func (c *client) sendMsgRaw(conv, cmid string, content *msgv1.Content) int64 {
 	}
 	return ack.Seq
 }
+
+// drain 丢掉 d 之内到达的所有帧。
+//
+// 建群与加人会往客户端推事件,而这一节断言的是「之后发的那条消息」。
+// 不丢掉的话,expectPush 会先拿到建群事件 —— 它的 conv 也是同一个,
+// 于是断言看起来在跑,验的却是另一条记录。
+func (c *client) drain(d time.Duration) {
+	deadline := time.After(d)
+	for {
+		select {
+		case <-c.in:
+		case <-deadline:
+			return
+		case <-c.dead:
+			return
+		}
+	}
+}

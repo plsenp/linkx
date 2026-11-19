@@ -291,6 +291,41 @@ e2e),`gateway.json` / `pusher.json` 的 `auth.self`。改一处必须同时改�
 它 `"admin": true`,第 2 条立刻变红(返回 OK)。说明那条断言真的在测权限,
 不是在测别的什么。
 
+## 服务端身份写入（`./bin/e2e -service`）
+
+验 P5:bot 发消息、通话服务写通话记录。两者共用 `SendAsService`,所以真正要验的
+是**授权模型**而不是两条 RPC。
+
+```bash
+./bin/e2e -service         # 需要 core + gateway(或完整形态 B),先 reset.sh
+```
+
+11 条断言:
+
+**正向**
+
+- bot(uid 1003)以自己身份发 text → 群里真人收到推送,`sender` 是 1003
+- 通话服务以 alice(1001)身份写 `Content.call` → 对端收到 `call_id` / 时长 / 参与者
+- 同 `call_id` 重发命中幂等(通话服务写库失败后重发是常态,不是异常)
+- 单聊也能写(会话由 `conv_id` 推出,不查 `conv_member`,是另一条校验分支)
+
+**权限边界**(只验正向的话,把白名单配成 `*` 也能全绿)
+
+- bot 把 `as_uid` 填成 1001 → `PermissionDenied`(绑定的 uid 不可改)
+- 通话服务写 `text` → `PermissionDenied`(内容白名单)
+- 网关令牌调 `SendAsService` → `PermissionDenied`(白名单按方法授)
+- bot 往自己不在的群发 → `NOT_IN_GROUP`(与普通成员同一套校验)
+
+**两个不能混的配置**
+
+- bot:`uid` 绑死 + `content: ["*"]` —— 只能以自己发言
+- 通话服务:`uid` 不配 + `content: ["call"]` —— 能以任意 uid 写,但只能写通话记录
+- 「`uid` 不配 + `content: ["*"]`」是**启动错误**,不是运行时拒绝:那等于「持有
+  这把令牌就能冒充任何人」,而它的配置看起来完全正常。
+
+反向验证过:把 `SendAsService` 里的 `uid` 绑定判定与内容白名单判定同时短路,
+第 7、8 条立刻变红,其余照常通过。
+
 ## 一个必须知道的时序
 
 `SendAck` 返回只代表**定序完成**,落库是另一个消费者(store)的事,推送又是

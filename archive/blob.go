@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -29,6 +31,25 @@ type BlobStore interface {
 	Stat(ctx context.Context, key string) (int64, error)
 	// Delete 删一个对象。对象本来就不存在不算错 —— 调用方要的是「它没了」。
 	Delete(ctx context.Context, key string) error
+}
+
+// BlobObject 是列目录返回的一项。
+type BlobObject struct {
+	// Key 是相对 key(不含 S3Config.Prefix),与 Put/Get 的入参同一坐标系。
+	Key     string
+	Size    int64
+	ModTime time.Time
+}
+
+// BlobLister 是列目录能力。
+//
+// 单独一个接口,不并进 BlobStore:写路径(归档、导出)不需要列目录,而
+// 「能把 bucket 里所有东西列出来」是一项只有 GC 该有的权限。把两者放在
+// 一个接口里,任何拿到 BlobStore 的地方就顺手拿到了这个能力。
+type BlobLister interface {
+	// List 按 key 升序遍历 prefix 下的所有对象。fn 返回错误时中止。
+	// prefix 为空表示整个 bucket。
+	List(ctx context.Context, prefix string, fn func(BlobObject) error) error
 }
 
 // S3Config 是 S3 兼容存储的连接参数。
@@ -132,6 +153,33 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 			return nil
 		}
 		return fmt.Errorf("archive: delete %s: %w", key, err)
+	}
+	return nil
+}
+
+// List 实现 BlobLister。
+//
+// 用 Recursive 而不是自己按分隔符递归:GC 要的是「全量对象」,分层只是
+// key 的命名习惯,不是遍历需要。
+//
+// 返回的 key 去掉自身 prefix —— 与 Get/Put 的入参保持同一坐标系,否则
+// 调用方会拿 "v1/xx/yy" 去调 Delete,而 Delete 又加一次 prefix。
+func (s *S3) List(ctx context.Context, prefix string, fn func(BlobObject) error) error {
+	full := s.key(prefix)
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
+		Prefix:    full,
+		Recursive: true,
+	}) {
+		if obj.Err != nil {
+			return fmt.Errorf("archive: list %s: %w", prefix, obj.Err)
+		}
+		key := obj.Key
+		if s.prefix != "" {
+			key = strings.TrimPrefix(key, s.prefix+"/")
+		}
+		if err := fn(BlobObject{Key: key, Size: obj.Size, ModTime: obj.LastModified}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -36,8 +36,8 @@ func main() {
 		mode    string
 	)
 	flag.StringVar(&cfgPath, "config", "archiver.json", "配置文件路径")
-	flag.BoolVar(&once, "once", false, "只跑一轮归档然后退出(导出任务不处理)")
-	flag.StringVar(&mode, "mode", "all", "all | archive | export")
+	flag.BoolVar(&once, "once", false, "只跑一轮然后退出:默认跑归档,-mode=gc 跑一轮 GC")
+	flag.StringVar(&mode, "mode", "all", "all | archive | export | gc")
 	flag.Parse()
 
 	if err := run(cfgPath, once, mode); err != nil {
@@ -56,7 +56,22 @@ type config struct {
 		Interval          appconfig.Duration `json:"interval"`
 		BatchConvs        int                `json:"batch_convs"`
 		ExportConcurrency int                `json:"export_concurrency"`
+		// TokenTTL / ObjectTTL 是导出令牌与产物的有效期。core / ingress 那边
+		// 建任务时用的是默认值;要改就两边一起改,否则会出现「archiver 认为
+		// 昨天的产物已经过期,而服务端还在承诺 24 小时」。
+		TokenTTL  appconfig.Duration `json:"token_ttl"`
+		ObjectTTL appconfig.Duration `json:"object_ttl"`
 	} `json:"archive"`
+	// GC 是对象与任务行的清理。默认开启 —— 它删的都是「已经过期」或
+	// 「没有任何索引引用」的东西,不开只会让存储和任务表无限增长。
+	GC struct {
+		Enabled      *bool              `json:"enabled"`
+		Interval     appconfig.Duration `json:"interval"`
+		ReadyRowTTL  appconfig.Duration `json:"ready_row_ttl"`
+		FailedRowTTL appconfig.Duration `json:"failed_row_ttl"`
+		OrphanGrace  appconfig.Duration `json:"orphan_grace"`
+		Batch        int                `json:"batch"`
+	} `json:"gc"`
 	ObjectStore struct {
 		Endpoint  string `json:"endpoint"`
 		Bucket    string `json:"bucket"`
@@ -93,7 +108,16 @@ func (c *config) setDefaults() error {
 	if c.ObjectStore.Prefix == "" {
 		c.ObjectStore.Prefix = "v1"
 	}
+	if c.GC.Interval <= 0 {
+		c.GC.Interval = appconfig.Duration(24 * time.Hour)
+	}
 	return nil
+}
+
+// gcOn 用指针区分「没配」和「配了 false」:GC 应该默认开着,而 bool 的
+// 零值会让忘记配的部署静默关掉它 —— 那正是「存储一直涨但没人发现」。
+func (c *config) gcOn() bool {
+	return c.GC.Enabled == nil || *c.GC.Enabled
 }
 
 func run(path string, once bool, mode string) error {
@@ -104,10 +128,14 @@ func run(path string, once bool, mode string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	// enabled 只约束归档循环。导出循环不受它影响 —— 一个部署完全可能
-	// 「不自动归档,但要能响应客户端的冷读请求」,那是两个独立的能力。
-	if !once && (mode == "all" || mode == "archive") && !cfg.Archive.Enabled {
-		return errors.New("archive.enabled=false:归档循环没有启动(要单独跑一轮用 -once,只跑导出用 -mode=export)")
+	// 每个循环各自受自己的开关约束。但显式点名一个没开的循环是配置错误,
+	// 不该静默地什么都不做 —— 那种「进程起来了、日志也正常、就是不干活」
+	// 的部署最难排查。
+	if mode == "archive" && !cfg.Archive.Enabled {
+		return errors.New("archive.enabled=false:归档循环没有启动(只跑一轮用 -once)")
+	}
+	if mode == "gc" && !cfg.gcOn() {
+		return errors.New("gc.enabled=false:GC 循环没有启动(只跑一轮用 -once -mode=gc)")
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
 	slog.SetDefault(log)
@@ -142,23 +170,46 @@ func run(path string, once bool, mode string) error {
 		Retention:         time.Duration(cfg.Archive.Retention),
 		BatchConvs:        cfg.Archive.BatchConvs,
 		ExportConcurrency: cfg.Archive.ExportConcurrency,
+		TokenTTL:          cfg.Archive.TokenTTL.Std(),
+		ObjectTTL:         cfg.Archive.ObjectTTL.Std(),
 	}
 	writer := archive.NewWriter(pool, blob, acfg, log)
 	exporter := archive.NewExporter(pool, blob, conv.NewStore(pool), acfg, log)
 
+	gcCfg := archive.GCConfig{
+		ReadyRowTTL:  cfg.GC.ReadyRowTTL.Std(),
+		FailedRowTTL: cfg.GC.FailedRowTTL.Std(),
+		OrphanGrace:  cfg.GC.OrphanGrace.Std(),
+		Batch:        cfg.GC.Batch,
+	}
+	collector := archive.NewCollector(pool, blob, gcCfg, log)
+
 	if once {
-		st, err := writer.RunOnce(rootCtx)
-		log.Info("归档完成", "months", st.Months, "convs", st.Convs, "rows", st.Rows,
-			"bytes", st.Bytes, "objects", st.Objects, "skipped", st.Skipped,
-			"purged", st.PurgedObjects, "err", err)
-		return err
+		// -once 只跑一件事:一轮归档,或一轮 GC。它不处理导出任务 ——
+		// 导出是常驻 worker 的活,跑一轮没有意义(任务还在排队,谁也消费不了)。
+		switch mode {
+		case "gc":
+			st, err := collector.RunOnce(rootCtx)
+			log.Info("GC 完成", "scanned", st.Scanned, "export_objects", st.ExportObjects,
+				"export_rows", st.ExportRows, "orphans", st.OrphanObjects,
+				"dangling", st.DanglingIndex, "err", err)
+			return err
+		case "export":
+			return errors.New("-once 不支持 -mode=export:导出是常驻 worker 的活")
+		default:
+			st, err := writer.RunOnce(rootCtx)
+			log.Info("归档完成", "months", st.Months, "convs", st.Convs, "rows", st.Rows,
+				"bytes", st.Bytes, "objects", st.Objects, "skipped", st.Skipped,
+				"purged", st.PurgedObjects, "err", err)
+			return err
+		}
 	}
 
-	// 两个循环各自在自己的 goroutine 里,互不等待:归档一轮可能跑几十分钟,
-	// 导出任务不该被它堵住。
+	// 三个循环各自在自己的 goroutine 里,互不等待:归档一轮可能跑几十分钟,
+	// 导出任务和 GC 都不该被它堵住。
 	var wg sync.WaitGroup
-	fail := make(chan error, 2)
-	if mode == "all" || mode == "archive" {
+	fail := make(chan error, 3)
+	if (mode == "all" || mode == "archive") && cfg.Archive.Enabled {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -166,12 +217,24 @@ func run(path string, once bool, mode string) error {
 				fail <- err
 			}
 		}()
+	} else if mode == "all" {
+		log.Warn("archive.enabled=false:归档循环没有启动,只跑导出与 GC")
 	}
 	if mode == "all" || mode == "export" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if err := exporter.Run(rootCtx, 2*time.Second); err != nil && !errors.Is(err, context.Canceled) {
+				fail <- err
+			}
+		}()
+	}
+
+	if (mode == "all" || mode == "gc") && cfg.gcOn() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := gcLoop(rootCtx, collector, time.Duration(cfg.GC.Interval), log); err != nil {
 				fail <- err
 			}
 		}()
@@ -197,6 +260,21 @@ func archiveLoop(ctx context.Context, w *archive.Writer, interval time.Duration,
 		} else if err == nil {
 			log.Info("归档轮次完成", "months", st.Months, "convs", st.Convs, "rows", st.Rows,
 				"objects", st.Objects, "skipped", st.Skipped, "purged", st.PurgedObjects)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+func gcLoop(ctx context.Context, c *archive.Collector, interval time.Duration, log *slog.Logger) error {
+	for {
+		// 统计由 RunOnce 自己打(有删除时才打,否则每轮一条空日志)。
+		// 这里只负责把错误捞出来并维持节奏。
+		if _, err := c.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Error("GC 轮次失败", "err", err)
 		}
 		select {
 		case <-ctx.Done():

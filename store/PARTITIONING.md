@@ -157,7 +157,8 @@ CREATE INDEX conv_msg_cold_export_dedup
 
 - 索引表尺寸：每 conv 每月 ~1 行。100 万活跃会话 × 60 个月 = 6000 万行 × ~120B ≈ 7GB，可以接受；更大量级时改成「每 conv 一行 + 月份→段 的 JSONB」，先不做。
 - floor 每 conv 至多一行，有界。保留它只为一个目的：把「没有更早的了」和「有但已过 5 年删了」区分开（第 8 节）。
-- 导出任务表是**临时数据**，不是账本：READY 的行 7 天后删（连带对象），FAILED 的 1 天后删。表只装「进行中 + 最近一小段」，不会长大——这是它和上面两张表的根本区别。
+- 导出任务表是**临时数据**，不是账本：READY 的行 7 天后删（连带对象），FAILED 的 1 天后删。表只装「进行中 + 最近一小段」，不会长大——这是它和上面两张表的根本区别。清理由 GC 做（第 6 节末尾）。
+- 产物本身比行短命：`object_expires_at` 24 小时。过了就删对象、**留着行**——客户端拿着 `task_id` 回来时看到的是 `READY + rows>0 + 无下载地址`，据此重建任务；行也删掉的话它只能得到 404，分不清「过期」和「从未存在」。
 
 ## 6. 归档协议：对象先写，PG 后提交
 
@@ -179,9 +180,30 @@ CREATE INDEX conv_msg_cold_export_dedup
 | Put 之后、事务提交前 | 留下孤儿对象；下次重跑按相同 key 覆盖写，幂等；事务提交后不再有孤儿 |
 | 事务提交后 | 完成 |
 
-孤儿对象由每月 GC 兜底：列 bucket 与索引表做差集，删除 7 天前的孤儿。
-
 **迟到的旧行**（store 消费者长时间落后，`ts` 属于已封存月的行晚到）：下一次运行会再次扫到该封存月，这行构成同 (conv, 月) 的第二个对象（key 里的 seq 段不同），索引多一行。冷读按 seq 段归并，无影响。数量应极少，超过阈值告警。
+
+### 6.1 GC：四件事，一条保守规则
+
+`cmd/archiver -mode=gc`（`-once` 跑一轮）。它删四类东西，来源各不相同：
+
+| 删什么 | 判据 | 为什么会有 |
+|---|---|---|
+| 过期导出产物 | `object_expires_at` 到期 | 纯粹是漏做：列早就写进任务行了 |
+| 过期导出任务行 | READY 7 天 / FAILED 1 天 | 临时状态表，不清会随每次冷读增长 |
+| 孤儿对象 | 在 bucket 里、没有任何行引用 | Put 成功但 PG 事务失败；`ON CONFLICT` 换 key 留下的旧对象 |
+| 悬空索引 | 索引行在、对象没了 | purge「先删对象再删索引」中间崩了 |
+
+前两类是回收空间。第四类改的是**读路径会看到的状态**：索引行留着会让 `older` 一直答 `ARCHIVED`，客户端于是建一个必然失败的导出任务（worker 报 `cold_data_expired`，但没人会去看）。所以 GC 不只删行，还要把 floor 推到这一行的 `to_seq` —— 两件事必须同一个事务，只删行会让 `older` 退回 `NONE`，那是谎报「到底了」。
+
+**GC 是全系统唯一有删除权限的地方，所以它的规则必须保守到「看不懂就放过」。** 三条护栏：
+
+- **key 形状不认识就不动**。归档对象是 `<2 hex>/<conv>/<YYYY-MM>.<from>-<to>.jsonl.zst`，导出对象是 `export/<2 hex>/<conv>/<task_id>.jsonl.gz`，其余一律跳过。同一个 bucket 里可能有别的系统写的东西，也可能是将来新增的对象类型，而这个版本的 GC 不认识它。
+- **太新的孤儿不动**（默认 7 天）。`archiveConv` 是「先 Put 再提交事务」，中间那几秒对象在索引里查不到 —— 它看起来就是孤儿。
+- **`Stat` 报的不是「不存在」就不动**。存储抖动、权限、超时都会让「对象不存在」变成一个没有证据的猜测，而据此删索引就是不可恢复的数据丢失。
+
+反向验证过两条：把 key 形状判定短路 → 「看不懂的对象被删了」变红；让悬空索引只删行不推水位 → 「floor 没写」变红。
+
+
 
 ## 7. 读路径：普通历史只碰热表，冷读是异步导出
 
@@ -261,9 +283,12 @@ rpc RefreshExport(GetExportRequest) returns (GetExportResponse);  // 重签 toke
 GET /v1/cold/export/{task_id}
 Authorization: Bearer <download_token>
 → 200 application/gzip（流式）
-→ 404 对象已过期 / 任务不存在
-→ 403 token 无效或权限已失效
+→ 404 令牌无效 / 令牌过期 / 任务不存在  → 调 RefreshExport 重签
+→ 410 产物已被 GC 删掉                  → 重建任务(重签没用)
+→ 403 权限已失效(退群了)
 ```
+
+**404 与 410 必须分开。** 前者是「票过期了，换一张」——`RefreshExport` 一条 UPDATE 就解决；后者是「东西没了」，重签再多次也下不到。压成一个码会让客户端只能一律重建任务，而重建一个刚过期的任务纯属浪费。
 
 **为什么是服务端代理下载，不是 presigned URL**：
 
@@ -272,6 +297,8 @@ Authorization: Bearer <download_token>
 3. 代价是服务端出带宽。冷读是低频操作，这个代价可接受；真扛不住再上 CDN 或 presigned，接口形状不变。
 
 **Token 的语义**：`CreateExport`/`RefreshExport` 返回的随机串，存在任务行里，绑定 `(task_id, uid)`，TTL 1 小时。它不是身份凭证——下载端点校验 token 后仍要查 `conv_msg_cold_export.uid` 并用它做 `CanAccess`。token 只回答「这张票是不是这个任务的」，不回答「你是谁」。
+
+**TTL 短是因为有重签。** 客户端隔一夜回来下载会拿到 404，调 `RefreshExport` 换一张票。重签是 `SET token=...` 一条 UPDATE，**旧令牌立刻失效**——允许多个有效令牌意味着泄漏面随重签次数线性增长。`tokenTTL` 是常量而不是配置项：需要调它的时候，先想清楚是不是该改成「每个任务独立 TTL」。
 
 **导出 worker 的流程**（跑在 `cmd/archiver` 里，与归档 loop 并列）：
 
@@ -309,12 +336,12 @@ Authorization: Bearer <download_token>
 
 1. ✅ `migrations/0007_msg_partition.sql`：热表分区化（rename → create + 64 分区 → copy → drop）+ `ts` 索引。
 2. ✅ `migrations/0008_cold.sql`：`conv_msg_cold_index` + `conv_msg_cold_floor` + `conv_msg_cold_export`。
-3. ✅ `archive/` 包：`BlobStore`(minio-go) / `Layout` / `Codec` / `Writer` / `Exporter` / `Tasks` / `Index`。
-4. ✅ `cmd/archiver`：归档 loop + 导出 loop，`-once` 跑一轮归档，`-mode=export` 只跑导出。
+3. ✅ `archive/` 包：`BlobStore`(minio-go) / `Layout` / `Codec` / `Writer` / `Exporter` / `Tasks` / `Index` / `Collector`(GC)。
+4. ✅ `cmd/archiver`：归档 loop + 导出 loop + GC loop，`-once` 跑一轮归档（`-mode=gc` 跑一轮 GC），`-mode=export` 只跑导出。
 5. ✅ `history/`：`ListResponse` 的 `older`/`gap_in_cold`；三个导出 RPC；HTTP 下载 handler。
 6. ✅ `gateway/`：`HistoryResult` 透传 `older`/`gap_in_cold`；帧 12–15；新增 `ERROR_CODE_NOT_FOUND`。
 7. ✅ 配置：`object_store.*`、`cold_http.addr`（`cmd/core` 与 `cmd/ingress` 各一份）。
-8. ✅ e2e：compose 加 SeaweedFS（`-s3` + 显式 s3.config）；`-archive` 专项 12 条断言。
+8. ✅ e2e：compose 加 SeaweedFS（`-s3` + 显式 s3.config）；`-archive` 专项 26 条断言（含 RefreshExport 端到端 5 条、GC 6 条）。
 
 实现时与本文档的三处差异：
 
@@ -353,5 +380,5 @@ Authorization: Bearer <download_token>
 未覆盖、留给生产前：
 
 - **崩溃幂等**只做了「Put 失败」这一侧，没有真的在 Put 与事务提交之间杀进程。补它需要故障注入点，代价大于收益 —— 崩溃的后果（孤儿对象）由 GC 兜底，而「数据丢失」那一侧已经被反向验证守住了。
-- **导出对象的 24 小时 GC** 还没实现。`object_expires_at` 已经写进任务行，清理逻辑待补（和孤儿对象 GC 一起做）。
-- **token 过期后 `RefreshExport` 重签**只有单元测试，没有端到端验（要等 1 小时，或者把 TTL 做成配置 —— 现在是常量）。
+- ~~**导出对象的 24 小时 GC**~~ → 已实现（`archive.Collector`，见 6.1），连孤儿对象与悬空索引一起。
+- ~~**token 过期后 `RefreshExport` 重签**只有单元测试~~ → 已端到端验：e2e 改库把 `token_expires_at` 置 0（不真的等一小时），断言「过期 404 → 重签换新票 → 新票能下且内容一致 → 旧票失效 → 别人的任务 FORBIDDEN」。

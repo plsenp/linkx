@@ -675,3 +675,20 @@ func (c *client) drain(d time.Duration) {
 		}
 	}
 }
+
+// getExportErr 查/重签任务并期望一个错误码。与 getExport 分开而不是
+// 给它加一个 want error 参数:失败路径要么断言错误码、要么断言任务内容,
+// 混在一个返回值里会让「拿到空任务」和「拿到错误」看起来一样。
+func (c *client) getExportErr(taskID string, refresh bool) gatewayv1.ErrorCode {
+	seq := c.send(cmdExportGet, mustMarshal(&gatewayv1.ExportGetRequest{TaskId: taskID, Refresh: refresh}))
+	f := c.expect(cmdError, seq, 10*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("查导出任务期望错误帧,拿到 %v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	if err := proto.Unmarshal(f.Payload, &e); err != nil {
+		fail("解 Error: %v", err)
+	}
+	return e.Code
+}

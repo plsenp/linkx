@@ -255,7 +255,7 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
-		tasks := archive.NewTasks(pool)
+		tasks := archive.NewTasks(pool, archive.TasksConfig{})
 		coldIndex = archive.NewIndex(pool)
 		coldExport = tasks
 		download, err = history.NewDownload(history.DownloadConfig{

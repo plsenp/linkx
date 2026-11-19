@@ -1,0 +1,31 @@
+{
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
+  "log_level": "info",
+  "archive": {
+    "enabled": false,
+    "hot_window": "2160h",
+    "retention": "43800h",
+    "interval": "1h",
+    "batch_convs": 200,
+    "export_concurrency": 4,
+    "token_ttl": "1h",
+    "object_ttl": "24h"
+  },
+  "gc": {
+    "enabled": true,
+    "interval": "24h",
+    "ready_row_ttl": "168h",
+    "failed_row_ttl": "24h",
+    "orphan_grace": "168h",
+    "batch": 200
+  },
+  "object_store": {
+    "endpoint": "127.0.0.1:8333",
+    "bucket": "linkx-cold",
+    "access_key": "CHANGE-ME",
+    "secret_key": "CHANGE-ME",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "v1"
+  }
+}

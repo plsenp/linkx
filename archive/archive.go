@@ -27,6 +27,14 @@ type Config struct {
 	BatchConvs int
 	// ExportConcurrency 是同时运行的导出任务数。
 	ExportConcurrency int
+	// TokenTTL 是导出下载令牌的有效期。零值用 1 小时。
+	//
+	// 它不需要长:过期后客户端调 RefreshExport 重签,而长时间有效的令牌
+	// 一旦泄漏,窗口也长。
+	TokenTTL time.Duration
+	// ObjectTTL 是导出产物的有效期。零值用 24 小时。过了这个点 GC 删对象,
+	// 任务行再留几天,让客户端看到「产物过期了,重建一个」而不是「任务消失」。
+	ObjectTTL time.Duration
 }
 
 // DefaultConfig 是保守的默认值,生产要按对象存储吞吐调。

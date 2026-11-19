@@ -36,12 +36,24 @@ const (
 const (
 	defaultMaxMsgs = 500
 	maxMaxMsgs     = 5000
-	tokenTTL       = time.Hour
-	objectTTL      = 24 * time.Hour
-	dedupWindow    = 10 * time.Minute
-	leaseTTL       = 5 * time.Minute
-	maxAttempts    = 3
+	// defaultTokenTTL 是下载令牌的有效期。
+	//
+	// 不需要把它调到很长:过期之后客户端调 RefreshExport 重签。长时间有效
+	// 的令牌一旦泄漏,窗口也长 —— 而重签的成本只是一次 UPDATE。
+	defaultTokenTTL = time.Hour
+	// defaultObjectTTL 是导出产物的有效期。过了这个点 GC 会删对象,
+	// 任务行再留几天让客户端能看到「产物过期了,重建一个」。
+	defaultObjectTTL = 24 * time.Hour
+	dedupWindow      = 10 * time.Minute
+	leaseTTL         = 5 * time.Minute
+	maxAttempts      = 3
 )
+
+// TasksConfig 是任务表的运行参数。零值用默认(令牌 1 小时、产物 24 小时)。
+type TasksConfig struct {
+	TokenTTL  time.Duration
+	ObjectTTL time.Duration
+}
 
 // Task 是一行导出任务。字段与 conv_msg_cold_export 一一对应。
 type Task struct {
@@ -71,10 +83,20 @@ type Task struct {
 // Exporter(消费任务)之间的共享层 —— 两边操作同一张表,但事务边界不同:
 // 建任务是一次插入,消费是一段长计算然后一次更新。
 type Tasks struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	tokenTTL  time.Duration
+	objectTTL time.Duration
 }
 
-func NewTasks(pool *pgxpool.Pool) *Tasks { return &Tasks{pool: pool} }
+func NewTasks(pool *pgxpool.Pool, cfg TasksConfig) *Tasks {
+	if cfg.TokenTTL <= 0 {
+		cfg.TokenTTL = defaultTokenTTL
+	}
+	if cfg.ObjectTTL <= 0 {
+		cfg.ObjectTTL = defaultObjectTTL
+	}
+	return &Tasks{pool: pool, tokenTTL: cfg.TokenTTL, objectTTL: cfg.ObjectTTL}
+}
 
 // CreateRequest 是建任务的入参。UID 由调用方从认证结果填入,不接受客户端自报。
 type CreateRequest struct {
@@ -193,10 +215,55 @@ func (t *Tasks) RefreshToken(ctx context.Context, taskID string, uid int64) (Tas
 		SET token=$2, token_expires_at=$3, updated_at=$4
 		WHERE task_id=$1
 		RETURNING `+taskColumns,
-		taskID, token, now.Add(tokenTTL).UnixMilli(), now.UnixMilli(),
+		taskID, token, now.Add(t.tokenTTL).UnixMilli(), now.UnixMilli(),
 	).Scan(taskScan(&tk)...)
 	if err != nil {
 		return Task{}, err
+	}
+	return tk, nil
+}
+
+// ReadyResult 是一次导出产生的产物描述。
+//
+// 空结果(rows=0,冷区确实没有数据了)是合法的:它照样进 READY,只是
+// ObjectKey 为空、没有下载地址。客户端据此知道「不是失败,是真的没有了」。
+type ReadyResult struct {
+	ObjectKey string
+	Rows      int64
+	Bytes     int64
+	FirstSeq  int64
+	LastSeq   int64
+	HasMore   bool
+}
+
+// MarkReady 把任务标成就绪,并签发下载令牌。
+//
+// 签发放在这里而不是 Exporter 里,是因为令牌是任务行的一列:TTL 只该有
+// 一个来源,而 Exporter 的职责是「导出什么」,不是「这个任务现在算什么
+// 状态」。
+//
+// 返回落库后的任务:调用方不该自己拼一份内存里的副本,那会和库里漂移
+// (比如令牌 TTL 用的是常量还是配置,两处各写一遍迟早不一致)。
+func (t *Tasks) MarkReady(ctx context.Context, taskID string, r ReadyResult) (Task, error) {
+	token, err := randomID()
+	if err != nil {
+		return Task{}, err
+	}
+	now := time.Now()
+	var tk Task
+	err = t.pool.QueryRow(ctx, `
+		UPDATE conv_msg_cold_export SET
+			status=$2, object_key=$3, rows=$4, bytes=$5, first_seq=$6, last_seq=$7,
+			has_more_cold=$8, token=$9, token_expires_at=$10, object_expires_at=$11,
+			error='', updated_at=$12
+		WHERE task_id=$1
+		RETURNING `+taskColumns,
+		taskID, StatusReady, r.ObjectKey, r.Rows, r.Bytes, r.FirstSeq, r.LastSeq,
+		r.HasMore, token, now.Add(t.tokenTTL).UnixMilli(), now.Add(t.objectTTL).UnixMilli(),
+		now.UnixMilli(),
+	).Scan(taskScan(&tk)...)
+	if err != nil {
+		return Task{}, fmt.Errorf("archive: 标记就绪: %w", err)
 	}
 	return tk, nil
 }

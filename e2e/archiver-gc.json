@@ -1,0 +1,19 @@
+{
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
+  "log_level": "info",
+  "archive": {
+    "enabled": false
+  },
+  "gc": {
+    "orphan_grace": "1s"
+  },
+  "object_store": {
+    "endpoint": "127.0.0.1:58333",
+    "bucket": "linkx-cold",
+    "access_key": "linkx",
+    "secret_key": "linkx-secret",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "v1"
+  }
+}

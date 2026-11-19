@@ -47,7 +47,10 @@ func NewExporter(pool *pgxpool.Pool, blob BlobStore, access AccessChecker, cfg C
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Exporter{pool: pool, blob: blob, tasks: NewTasks(pool), access: access, cfg: cfg, log: log}
+	return &Exporter{
+		pool: pool, blob: blob, access: access, cfg: cfg, log: log,
+		tasks: NewTasks(pool, TasksConfig{TokenTTL: cfg.TokenTTL, ObjectTTL: cfg.ObjectTTL}),
+	}
 }
 
 // Run 常驻消费。interval 是两轮之间的间隔,不是任务间隔 —— 有任务时会
@@ -349,21 +352,12 @@ func (e *Exporter) hasMoreCold(ctx context.Context, tk Task, acc []seqmsg.Messag
 }
 
 func (e *Exporter) markReady(ctx context.Context, tk Task, msgs []seqmsg.Message, size, first, last int64, hasMore bool, key string) error {
-	token, err := randomID()
+	_, err := e.tasks.MarkReady(ctx, tk.ID, ReadyResult{
+		ObjectKey: key, Rows: int64(len(msgs)), Bytes: size,
+		FirstSeq: first, LastSeq: last, HasMore: hasMore,
+	})
 	if err != nil {
 		return err
-	}
-	now := time.Now()
-	_, err = e.pool.Exec(ctx, `
-		UPDATE conv_msg_cold_export SET
-			status=$2, object_key=$3, rows=$4, bytes=$5, first_seq=$6, last_seq=$7,
-			has_more_cold=$8, token=$9, token_expires_at=$10, object_expires_at=$11,
-			error='', updated_at=$12
-		WHERE task_id=$1`,
-		tk.ID, StatusReady, key, len(msgs), size, first, last, hasMore,
-		token, now.Add(tokenTTL).UnixMilli(), now.Add(objectTTL).UnixMilli(), now.UnixMilli())
-	if err != nil {
-		return fmt.Errorf("archive: 标记就绪: %w", err)
 	}
 	e.log.Info("导出就绪", "task", tk.ID, "conv", tk.ConvID, "rows", len(msgs), "bytes", size, "more", hasMore)
 	return nil

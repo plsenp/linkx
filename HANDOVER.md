@@ -48,7 +48,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | `sequencer/` | 可用 | — |
 | `store/` + `history/` | 可用 | — |
 | `read/`（已读位置与会话列表） | 可用 | 会话列表只有群;已读回执是拉取式 |
-| `archive/`（冷读） | 可用 | 导出对象/孤儿对象 GC 未做 |
+| `archive/`（冷读 + GC） | 可用 | — |
 | `pusher/` + `pushclient/` | 可用 | — |
 | `bizevent/`（业务消费组） | 可用 | — |
 | `cmd/*` | 可用 | — |
@@ -433,10 +433,10 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    前要想清楚。与之对照：`SendAsService` 的 `as_uid` 已经有约束了（`caller.Entry.uid`
    与 `content`），因为那条路径的对错可以静态判定；`actor_uid` 不行，它需要一张
    「谁能代表谁」的表，那是权限系统而不是鉴权。
-2. **导出对象与孤儿对象的 GC 还没写**。`conv_msg_cold_export.object_expires_at`
-   已经写进任务行（24 小时），但没有进程去删过期对象；归档器「Put 成功后、事务
-   提交前崩溃」留下的孤儿对象也只有差集扫描能发现，那一轮 GC 同样没实现。
-   两者可以合成一个 `cmd/archiver -mode=gc`。
+2. ~~**导出对象与孤儿对象的 GC 还没写**~~ → **已实现**：`archive.Collector`，
+   `cmd/archiver -mode=gc`（常驻或 `-once`）。四件事：过期导出产物、过期任务行、
+   孤儿对象、悬空索引（索引在、对象没了 → 删行 + 推 floor，让 `older` 变 `EXPIRED`）。
+   设计见 [`store/PARTITIONING.md`](store/PARTITIONING.md) 第 6.1 节。
 3. **大规模群的推送**。设计 v1：[`pusher/PUSHING.md`](pusher/PUSHING.md)。
    **P1（`routes` 并发化）已完成**：一万人群 18.3ms → 8.9ms，默认
    `lookup_concurrency=4`。档 2 以上的索引策略（`conv_online`）**暂缓**——

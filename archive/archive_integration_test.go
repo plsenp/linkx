@@ -412,7 +412,7 @@ func TestExportBackwardLimitAndMore(t *testing.T) {
 	resetData(t)
 	mustArchive(t, "g:30", 10)
 
-	tasks := archive.NewTasks(testPool)
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
 	e := archive.NewExporter(testPool, testBlob, &fakeAccess{allow: true}, testCfg, quietLog)
 
 	task, err := tasks.Create(context.Background(), archive.CreateRequest{
@@ -464,7 +464,7 @@ func TestExportForward(t *testing.T) {
 	resetData(t)
 	mustArchive(t, "g:40", 8)
 
-	tasks := archive.NewTasks(testPool)
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
 	e := archive.NewExporter(testPool, testBlob, &fakeAccess{allow: true}, testCfg, quietLog)
 
 	task, err := tasks.Create(context.Background(), archive.CreateRequest{
@@ -485,7 +485,7 @@ func TestExportPermissionDenied(t *testing.T) {
 	resetData(t)
 	mustArchive(t, "g:50", 5)
 
-	tasks := archive.NewTasks(testPool)
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
 	e := archive.NewExporter(testPool, testBlob, &fakeAccess{allow: false}, testCfg, quietLog)
 
 	task, err := tasks.Create(context.Background(), archive.CreateRequest{
@@ -508,7 +508,7 @@ func TestExportPermissionDenied(t *testing.T) {
 func TestExportDedup(t *testing.T) {
 	need(t)
 	resetData(t)
-	tasks := archive.NewTasks(testPool)
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
 	req := archive.CreateRequest{ConvID: "g:60", UID: 1001, Direction: archive.DirBackward, MaxMsgs: 100}
 
 	a, err := tasks.Create(context.Background(), req)
@@ -528,7 +528,7 @@ func TestExportDedup(t *testing.T) {
 func TestTaskOwnership(t *testing.T) {
 	need(t)
 	resetData(t)
-	tasks := archive.NewTasks(testPool)
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
 	tk, err := tasks.Create(context.Background(), archive.CreateRequest{
 		ConvID: "g:70", UID: 1001, Direction: archive.DirBackward,
 	})

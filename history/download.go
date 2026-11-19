@@ -122,10 +122,17 @@ func (d *Download) serveExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 产物已被 GC 删掉(任务行还在,object_key 已清空)。410 而不是 404:
+	// 客户端据此知道要重建任务,而不是「这个 task_id 从来不存在」。
+	if task.ObjectKey == "" {
+		http.Error(w, "export expired", http.StatusGone)
+		return
+	}
+
 	rc, err := d.blob.Get(ctx, task.ObjectKey)
 	if err != nil {
 		if errors.Is(err, archive.ErrNotFound) {
-			// 对象过了 24 小时被清理,而任务行还在。客户端应该重建任务。
+			// 对象过了保留期被 GC 删了,而任务行还在。客户端应该重建任务。
 			http.Error(w, "export expired", http.StatusGone)
 			return
 		}

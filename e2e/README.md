@@ -81,9 +81,11 @@ store / pusher / archiver —— 适合「跑第二遍」,没在跑的会跳过�
 ## 归档器(可选)
 
 ```bash
-./bin/archiver -config archiver.json -once        # 跑一轮就退出
-./bin/archiver -config archiver.json              # 常驻:归档 + 导出两个循环
-./bin/archiver -config archiver.json -mode=export # 只跑导出
+./bin/archiver -config archiver.json -once              # 跑一轮归档就退出
+./bin/archiver -config archiver.json -once -mode=gc     # 跑一轮 GC 就退出
+./bin/archiver -config archiver.json                    # 常驻:归档 + 导出 + GC
+./bin/archiver -config archiver.json -mode=export       # 只跑导出
+./bin/archiver -config archiver.json -mode=gc           # 只跑 GC
 ```
 
 标准套件的 18 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
@@ -189,14 +191,31 @@ redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)�
 ./bin/e2e -archive -pg "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable"
 ```
 
-12 条断言：建群发 10 条 → 把 `ts` 挪到 100 天前 → `archiver -once` → 热表清空
-且 `older=ARCHIVED` → 建导出任务 → 轮询到 `READY` → HTTP 下载并解压比对 →
-续拉到底（`has_more_cold=false`）→ 非成员建导出 `FORBIDDEN` → 错误令牌 404 →
-`archiver-purge.json`（retention 1 秒）跑一轮后 `older=EXPIRED` → 已交付的
-导出对象仍可下载 → 冷区空后新任务返回 `rows=0`。
+26 条断言，四段：
 
-两个配置文件的区别只在 `retention`：`archiver.json` 是 5 年（正常路径），
-`archiver-purge.json` 是 1 秒（让刚归档的对象立刻过期，验 `EXPIRED`）。
+**归档与导出（主路径）**：建群发 10 条 → 把 `ts` 挪到 100 天前 →
+`archiver -once` → 热表清空且 `older=ARCHIVED` → 建导出任务 → 轮询到 `READY` →
+HTTP 下载并解压比对 → 续拉到底（`has_more_cold=false`）→ 非成员建导出
+`FORBIDDEN` → 错误令牌 404 → `archiver-purge.json`（retention 1 秒）跑一轮后
+`older=EXPIRED` → 已交付的导出对象仍可下载 → 冷区空后新任务返回 `rows=0`。
+
+**重签（5 条）**：改库把 `token_expires_at` 置 0（不真的等一小时）→ 下载 404 →
+`RefreshExport` 换新票（`task_id`/`rows`/区间不变，说明是重签不是新建）→
+新票能下且内容一致 → 旧票失效 → 成员重签别人的任务 `FORBIDDEN`。
+
+**GC（6 条）**：把产物置为过期 → 跑 `archiver -once -mode=gc` → 对象没了、
+行留着、`object_key` 清空、下载 410（不是 404：重签没用，要重建任务）→
+8 天前的 READY 行连对象一起删 → 孤儿对象删除、看不懂的对象不碰 →
+悬空索引删行且水位推到 `to_seq`（`older` 从 `ARCHIVED` 变 `EXPIRED`）。
+
+**一个必须知道的时间**：GC 的孤儿判定有宽限期（保护「刚 Put、事务还没提交」
+的对象）。`archiver-gc.json` 把它设成 1 秒，所以套件里有一处
+`time.Sleep(1200ms)` —— 对象的 `LastModified` 由服务端决定，没有别的办法
+把「刚写的」和「很久以前的」区分开。
+
+三个配置文件的区别：`archiver.json` 正常路径（retention 5 年）；
+`archiver-purge.json` retention 1 秒（让刚归档的对象立刻过期，验 `EXPIRED`）；
+`archiver-gc.json` 只开 GC、`orphan_grace` 1 秒。
 
 ## 业务消费组契约（`./bin/e2e -audit`）
 

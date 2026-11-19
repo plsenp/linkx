@@ -104,6 +104,12 @@ func (BusiCode) EnumDescriptor() ([]byte, []int) {
 }
 
 // SendRequest 是网关已经完成认证后转交的上行消息。
+//
+// 「uid 由网关填」这句话的正确性完全依赖一条配置事实:allow 里写了 Send 的
+// 调用方只有网关。谁被加进那个列表,谁就能以任意 uid 发消息 —— 这一点无法
+// 在代码里判定(网关和 bot 在协议上长得一样),所以它必须写在配置评审的
+// 检查项里。对照 SendAsService:那条路径的 as_uid 有静态约束(uid 绑定 +
+// content 白名单),因为它知道自己是「替别人写」;这里不知道,也不该假装知道。
 type SendRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// uid 是网关认证过的发送者,不接受客户端自报。

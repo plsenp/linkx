@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -66,6 +67,16 @@ func run(path string) error {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// 证书先加载:配错是部署时能立刻发现的错,没必要先花时间建 gRPC 连接
+	// 和 Redis 探针,再在一个更远的报错里把它盖住。
+	tlsCfg, err := cfg.loadTLS()
+	if err != nil {
+		return err
+	}
+	if tlsCfg == nil {
+		log.Warn("未启用 TLS:token 会明文过网,只允许用于开发联调")
+	}
+
 	pres, err := setupPresence(rootCtx, &cfg, log)
 	if err != nil {
 		return err
@@ -77,17 +88,19 @@ func run(path string) error {
 		Sender: mc,
 		// 撤回与发送是同一条下游连接:两者都要 IngressService,分两条
 		// 只会多维护一份重连状态。
-		Revoker:        mc,
-		Presence:       pres,
-		History:        hc,
-		Exports:        hc,
-		Reads:          rc,
-		SendTimeout:    cfg.SendTimeout.Std(),
-		HistoryTimeout: cfg.HistoryTimeout.Std(),
-		AuthTimeout:    cfg.AuthTimeout.Std(),
-		MaxUnauth:      cfg.MaxUnauth,
-		MaxUnauthPerIP: cfg.MaxUnauthPerIP,
-		Logger:         log,
+		Revoker:             mc,
+		Presence:            pres,
+		History:             hc,
+		Exports:             hc,
+		Reads:               rc,
+		SendTimeout:         cfg.SendTimeout.Std(),
+		HistoryTimeout:      cfg.HistoryTimeout.Std(),
+		AuthTimeout:         cfg.AuthTimeout.Std(),
+		MaxUnauth:           cfg.MaxUnauth,
+		MaxUnauthPerIP:      cfg.MaxUnauthPerIP,
+		TLS:                 tlsCfg,
+		TLSHandshakeTimeout: cfg.TLS.HandshakeTimeout.Std(),
+		Logger:              log,
 	})
 	if err != nil {
 		return err
@@ -118,7 +131,7 @@ func run(path string) error {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Info("gateway started", "listen", cfg.Listen, "grpc", cfg.GRPCListen,
+	log.Info("gateway started", "listen", cfg.Listen, "tls", tlsCfg != nil, "grpc", cfg.GRPCListen,
 		"core", cfg.CoreAddr, "presence", pres != nil, "gateway_addr", cfg.GatewayAddr)
 
 	select {
@@ -261,6 +274,20 @@ type config struct {
 	// Auth 两个方向都要:入站是 pusher 调 GatewayPushService,出站是网关
 	// 自己调 IngressService / HistoryService。
 	Auth caller.Settings `json:"auth"`
+
+	// TLS 配了 cert_file + key_file 就启用,整条长连接端口强制 TLS。
+	//
+	// 刻意不给 enabled 开关:两个路径只填一个必然是配置错误,让它在启动时报
+	// 比在握手时静默退回明文安全得多。不启用就整段留空。
+	TLS struct {
+		CertFile string `json:"cert_file"`
+		KeyFile  string `json:"key_file"`
+		// MinVersion 取 "1.2"(默认)或 "1.3"。1.2 是底线:TLS 1.0/1.1
+		// 已被主流浏览器与移动平台废弃,而 Go 的默认值也是 1.2。
+		MinVersion string `json:"min_version"`
+		// HandshakeTimeout 是单连接握手上限,默认 10s。
+		HandshakeTimeout appconfig.Duration `json:"handshake_timeout"`
+	} `json:"tls"`
 }
 
 func (c *config) setDefaults() error {
@@ -306,4 +333,51 @@ func (c *config) setDefaults() error {
 		return errors.New("tokens 不能为空")
 	}
 	return nil
+}
+
+// loadTLS 把配置里的证书路径变成 tls.Config。返回 nil 表示不启用 TLS。
+//
+// 只支持「两个文件都给」或「两个都不给」。给了一个是配置错误,不是「部分启用」——
+// 半配置的 TLS 在运行时的表现是握手失败,而失败信息只出现在客户端那边。
+//
+// 证书轮换:当前是启动时加载一次,轮换靠滚动重启。要免重启的话在这里换成
+// tls.Config.GetCertificate + 文件 mtime 检查;现在不做,因为多一种「证书从哪来」
+// 的状态就多一处能出错的地方,而滚动重启在所有部署形态下都成立。
+func (c *config) loadTLS() (*tls.Config, error) {
+	if c.TLS.CertFile == "" && c.TLS.KeyFile == "" {
+		return nil, nil
+	}
+	if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
+		return nil, errors.New("tls.cert_file 与 tls.key_file 必须同时配置")
+	}
+	cert, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("tls: 加载 %s / %s 失败: %w", c.TLS.CertFile, c.TLS.KeyFile, err)
+	}
+	minVer, err := tlsMinVersion(c.TLS.MinVersion)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   minVer,
+		// WebSocket 的握手是 HTTP/1.1(不是 h2)。显式声明,免得浏览器
+		// 在 ALPN 上猜出一个本服务端不实现的结果。
+		NextProtos: []string{"http/1.1"},
+	}, nil
+}
+
+// tlsMinVersion 把配置里的字符串翻成 crypto/tls 的常量。
+//
+// 不提供 1.0/1.1:它们已被 RFC 8996 弃用,而且 Go 在 1.22 之后默认就不谈判
+// 低于 1.2 的版本 —— 开放成配置项只会让人误以为「支持」是真的。
+func tlsMinVersion(s string) (uint16, error) {
+	switch s {
+	case "", "1.2":
+		return tls.VersionTLS12, nil
+	case "1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf(`tls.min_version 只支持 "1.2" / "1.3",收到 %q`, s)
+	}
 }

@@ -50,6 +50,11 @@ for t in raw kafka-seq; do
     --config cleanup.policy=delete --config retention.ms=259200000 >/dev/null
 done
 
+echo "== TLS 证书 =="
+# 网关在 e2e 里一律启用 TLS,所以证书是环境的一部分(不是测试数据,
+# 不清也不重生成)。私钥不进 git,见 .gitignore。
+./gencert.sh
+
 echo "== 重置完成 =="
 echo "形态 A(两个进程,各开一个终端):"
 echo "  ./bin/core    -config core.json    # pusher 内嵌"

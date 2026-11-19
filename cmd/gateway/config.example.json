@@ -3,6 +3,11 @@
   "grpc_listen": ":9091",
   "gateway_addr": "10.0.0.5:9091",
   "core_addr": "127.0.0.1:9090",
+  "tls": {
+    "cert_file": "",
+    "key_file": "",
+    "min_version": "1.2"
+  },
   "tokens": {
     "dev-token-alice": 1001,
     "dev-token-bob": 1002

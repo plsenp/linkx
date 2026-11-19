@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"github.com/plsenp/gwx"
@@ -60,7 +61,13 @@ type client struct {
 }
 
 func dial(addr string) (*client, error) {
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	// e2e 的网关一律开 TLS。这条路径必须在这里被覆盖:单测起的是进程内的
+	// 服务,看不到「配置文件里的证书路径能不能真的装上」。
+	//
+	// 自签证书所以跳过验证 —— 这里验的是链路加密与「TLS 之后协议还通」,
+	// PKI 的正确性归 crypto/tls 自己。
+	d := &net.Dialer{Timeout: 3 * time.Second}
+	conn, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		return nil, err
 	}

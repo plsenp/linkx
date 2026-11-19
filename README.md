@@ -104,6 +104,7 @@ go run . -config core.json
 # gateway
 cd cmd/gateway
 cp config.example.json gateway.json       # 改 core_addr / tokens / gateway_addr / redis
+# 生产必须配 tls（cert_file + key_file）；不配就是明文，启动会打 WARN。
 go run . -config gateway.json
 ```
 
@@ -325,6 +326,9 @@ ConvService.AddMember
   所以客户端收到推送时,那条消息不一定已经出现在 `conv_msg` 里。这不是 bug,
   是这条链路的固有性质:补缺口(FORWARD)不能「拉一次就断定没漏」,要再确认
   一次;`e2e/` 里的 `historyUntil` 就是这个模式。
+- **网关不支持 mTLS,证书也不热更新**。长连接面向公网 App,客户端证书没有可
+  分发的方式;服务间身份走 `internal/caller` 的令牌,不走证书。证书轮换靠
+  滚动重启——见 `gateway/README.md` 的「TLS」一节。
 
 
 

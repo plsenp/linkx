@@ -4,6 +4,8 @@ CHANGELOG.md
 .workbuddy/
 e2e/bin/
 e2e/logs/
+# e2e 的自签证书:私钥不进 git,由 e2e/gencert.sh 生成。
+e2e/tls/
 
 # 编译产物。
 #

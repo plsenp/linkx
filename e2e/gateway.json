@@ -3,6 +3,11 @@
   "grpc_listen": ":9091",
   "gateway_addr": "127.0.0.1:9091",
   "core_addr": "127.0.0.1:9090",
+  "tls": {
+    "cert_file": "./tls/cert.pem",
+    "key_file": "./tls/key.pem",
+    "min_version": "1.2"
+  },
   "tokens": {
     "tk-alice": 1001,
     "tk-bob": 1002,
@@ -24,7 +29,6 @@
   "max_unauth_per_ip": 200,
   "log_level": "debug",
   "shutdown_timeout": "15s",
-
   "auth": {
     "self": {
       "name": "gateway",

@@ -111,6 +111,71 @@
 
 这个字段和帧头的 `version` 不是一回事:后者是 gwx 的帧格式版本,业务无权解释。
 
+## TLS
+
+配了 `tls.cert_file` + `tls.key_file` 就启用，**整条监听链路强制 TLS**：
+监听器被 `tls.NewListener` 包装，解密后的字节流才交给 mux 做帧/WS 分流。
+
+```
+客户端 ──TLS──> std(tls.NewListener) ──解密流──> mux ──> 帧 / WS
+```
+
+所以：
+
+| 客户端用 | 结果 |
+|---|---|
+| `tls://gw:8080` + LengthField 帧 | ✅ |
+| `wss://gw:8080` | ✅ |
+| `ws://gw:8080` | ❌ 握手阶段失败 |
+| `tcp://gw:8080` 明文帧 | ❌ 服务端读 TLS 记录头就关闭，客户端拿到 EOF |
+
+**不做「同端口同时收明文与 TLS」。** mux 支持（它按首字节把 `0x16` 分给 TLS、
+`0x00` 分给裸帧），但那样「服务端支持 TLS」就退化成「客户端自觉用 TLS」——
+一个配错的客户端会静默降级成明文 token，而且服务端日志里没有任何异常。
+要灰度就另起一个实例，别在同一个端口上留明文入口。
+
+代价是健康检查、内网探针也必须走 TLS。用 `openssl s_client -connect` 或
+任何支持 TLS 的探针即可；这条代价换的是「不可能误配成明文」。
+
+### 装配位置在 std，不在 mux
+
+`mux.Config` 里也有一个 `TLS *tls.Config`，那是另一种用法：**明文端口上还要
+接 TLS 客户端**（首字节 `0x16` → mux 自己握手 → 在解密流上二次嗅探）。本部署
+不用它，因为 std 层的 `tls.NewListener` 更早、更彻底，而且 `std` 已经处理了
+TLS 连接的写合并（`tls.Conn` 不支持 writev，逐块写会变成每帧一条 TLS record）。
+
+两条路只能选一条：两处都配会让每个连接被 TLS 包两次，表现为握手永远超时。
+
+### 配置
+
+```json
+"tls": {
+  "cert_file": "/etc/linkx/tls/fullchain.pem",
+  "key_file":  "/etc/linkx/tls/privkey.pem",
+  "min_version": "1.2",
+  "handshake_timeout": "10s"
+}
+```
+
+- 两个路径**必须同时给**。只给一个是启动错误，不是「部分启用」——半配置的
+  TLS 在运行时的表现是客户端握手失败，而失败信息只出现在客户端那边。
+- `min_version` 只接受 `"1.2"`（默认）与 `"1.3"`。不提供 1.0/1.1：它们已被
+  RFC 8996 弃用，开放成配置项只会让人误以为「支持」是真的。
+- `handshake_timeout` 默认 10s。它与 mux 的 `SniffTimeout`(5s) 叠加，取先到的。
+
+### 证书轮换
+
+启动时加载一次，轮换靠滚动重启。没有做 `GetCertificate` + 文件监听：多一种
+「证书从哪来」的状态就多一处能出错的地方，而滚动重启在所有部署形态下都成立。
+真要免重启，改 `Config.TLS` 的构造即可，`gateway` 包拿的是 `*tls.Config`，
+不关心它从哪来。
+
+### 明文被拒的表现
+
+不是 `CMD_ERROR`，是连接直接关。原因：TLS 握手发生在任何帧解析之前，
+服务端在 `crypto/tls` 里就把明文当成畸形记录丢掉了，网关的 Handler 根本
+没被调用。客户端看到的是 `EOF` 或 `connection reset`，不是业务错误码。
+
 ## 认证
 
 `Authenticator` 只把 token 换成 uid,不返回 device。uid 绝不能由客户端自报,
@@ -232,6 +297,9 @@ PushRequest{msg: Push, uids: []int64, device: string} → PushResponse{delivered
 `redis.addr` 为空则不启用在线状态(网关仍收发,只是推送找不到它);
 配了 `redis` 就必须配 `gateway_addr`,且必须是对外可达地址。
 
+`tls` 整段为空时明文监听,启动会打一条 WARN —— **只允许用于开发联调**。
+生产必须配齐 `cert_file` / `key_file`,理由见上面「TLS」一节。
+
 ## 测试
 
 `gateway/gateway_test.go` 用 gwx 的 `gatewaytest` 内存引擎驱动,走的是与线上
@@ -242,3 +310,9 @@ PushRequest{msg: Push, uids: []int64, device: string} → PushResponse{delivered
 
 `gateway/presence_test.go` 用 fake presence 验证钩子:认证即注册、关闭即注销、
 未认证连接不产生注销、注册失败不阻断认证与发送、多端各自一条。
+
+`gateway/tls_test.go` 走**真 socket**——内存引擎不经过 `std` 的监听器,
+而 TLS 是包在那一层的,内存引擎看不到它。三条:TLS 上的裸帧认证+发送、
+明文连 TLS 端口拿不到响应、wss 握手后能认证。客户端侧自己实现了「WS message
+→ 字节流」的拼接,和服务端 `wsstream` 对称:只调库的话,断言证明的是库,
+不是协议。

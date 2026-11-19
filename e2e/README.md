@@ -35,7 +35,7 @@ go build -o bin/e2e       .
 # 归档器:标准套件不需要它,跑归档专项时才起。
 go build -o bin/archiver  ../cmd/archiver
 
-# 3. 建表 + 建 topic(64 分区,LogAppendTime)
+# 3. 建表 + 建 topic(64 分区,LogAppendTime),顺带生成网关的 TLS 证书
 ./reset.sh --keep
 
 # 4a. 形态 A:两个进程,各开一个终端
@@ -59,6 +59,11 @@ store / pusher / archiver —— 适合「跑第二遍」,没在跑的会跳过�
 删的库,不清的话索引/floor 的断言会看到上一轮的数据。
 它重建 topic 不只是为了清数据:重跑时 PG 里的 sequencer 检查点被清掉,
 它会从 raw offset 0 重新消费,**旧的 raw 记录会被当成新消息重新分配 seq**。
+
+`reset.sh` 末尾会跑 `gencert.sh` 生成网关的自签证书(`tls/`,不进 git)。
+**e2e 的网关一律启用 TLS**:这条路径如果只在单测里验证,「配置里的证书路径
+能不能真的装上」就没人测。客户端跳过证书验证——验的是链路加密与协议共存,
+PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则跳过)。
 
 ## 端口
 

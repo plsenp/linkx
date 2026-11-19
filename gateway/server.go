@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/plsenp/gwx"
@@ -44,7 +46,18 @@ type Config struct {
 	AuthTimeout    time.Duration // 接入后必须完成认证的时限,默认 10s
 	MaxUnauth      int           // 全进程未认证连接上限,默认 10000
 	MaxUnauthPerIP int           // 每 IP 未认证连接上限,默认 200
-	Logger         *slog.Logger
+	// TLS 非 nil 时**整条监听链路强制 TLS**:监听器被 tls.NewListener 包装,
+	// 解密后的字节流才交给 mux 做帧/WS 分流。所以配了它之后客户端只能用
+	// tls:// 或 wss://,明文连接在握手阶段就失败 —— 这正是生产要的:
+	// token 不能明文过网。开发联调不配即可。
+	//
+	// 不做「同端口同时收明文与 TLS」:mux 支持(它按首字节分流),但那样
+	// 「服务端支持 TLS」就退化成「客户端自觉用 TLS」,一个误配置的客户端
+	// 会静默降级。要灰度就另起一个实例,别在同一个端口上留明文入口。
+	TLS *tls.Config
+	// TLSHandshakeTimeout 是单连接握手上限,默认 10s。
+	TLSHandshakeTimeout time.Duration
+	Logger              *slog.Logger
 }
 
 // defaultMaxPayload 是单帧 payload 的默认上限,也是 codec 与下行推送服务
@@ -74,6 +87,9 @@ func (c *Config) setDefaults() {
 	if c.MaxUnauthPerIP <= 0 {
 		c.MaxUnauthPerIP = 200
 	}
+	if c.TLSHandshakeTimeout <= 0 {
+		c.TLSHandshakeTimeout = 10 * time.Second
+	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
@@ -86,12 +102,14 @@ func (c *Config) setDefaults() {
 //	std(单端口监听) → mux(按首字节嗅探) → wsstream(WS 握手,可选) → LengthField 分帧
 //
 // 裸 TCP 帧与 WebSocket 共用同一个端口和同一套 Frame 语义:前者首字节是长度字段,
-// 后者走 HTTP Upgrade,由 mux 分流。
+// 后者走 HTTP Upgrade,由 mux 分流。配了 TLS 时 tls.NewListener 包在最外层,
+// 解密后的流才进入上面这条链路 —— 所以 wss 与「TLS 上的裸帧」也共用这个端口。
 type Server struct {
 	h          *Handler
 	srv        *gwx.Server
 	log        *slog.Logger
 	maxPayload int
+	addr       net.Addr
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
@@ -112,9 +130,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("gateway: build codec: %w", err)
 	}
 
-	tr := std.New(cfg.Listen, std.WithConnUpgrade(mux.Handler(mux.Config{
-		WS: wsstream.UpgradeConn,
-	})))
+	tr := std.New(cfg.Listen, transportOptions(cfg)...)
+	// 在这里就把端口占住:起不来要在 New 里报错,而不是等 Serve 才暴露。
+	// 顺带让 Addr() 在 Listen 为 :0 时能给出真实端口(测试与注册用)。
+	if err := tr.Listen(); err != nil {
+		return nil, fmt.Errorf("gateway: listen %s: %w", cfg.Listen, err)
+	}
 
 	h := NewHandler(ctx, HandlerConfig{
 		Auth:           cfg.Auth,
@@ -136,7 +157,28 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("gateway: build server: %w", err)
 	}
 
-	return &Server{h: h, srv: srv, log: cfg.Logger, maxPayload: cfg.MaxPayload}, nil
+	return &Server{h: h, srv: srv, log: cfg.Logger, maxPayload: cfg.MaxPayload, addr: tr.Addr()}, nil
+}
+
+// transportOptions 是 std 引擎的装配项。
+//
+// TLS 必须在 ConnUpgrade **之前**:std 用 tls.NewListener 包监听器,accept
+// 拿到的就是 *tls.Conn,首次 Read 触发握手。mux 读首字节时读的是解密流,
+// 所以它看到的是帧长度(0x00)或 'G'(GET),不需要认识 TLS —— mux 里那条
+// 0x16 分支只在「明文端口上还要接 TLS」时才会用到,本部署不用。
+func transportOptions(cfg Config) []std.Option {
+	opts := []std.Option{
+		std.WithConnUpgrade(mux.Handler(mux.Config{
+			WS: wsstream.UpgradeConn,
+		})),
+	}
+	if cfg.TLS != nil {
+		opts = append(opts,
+			std.WithTLS(cfg.TLS),
+			std.WithTLSHandshakeTimeout(cfg.TLSHandshakeTimeout),
+		)
+	}
+	return opts
 }
 
 // serverOptions 是除 transport 之外的 gwx 装配项。单独拆出来是为了让测试
@@ -182,6 +224,10 @@ func (s *Server) Stats() (authed, sent, failed int64) { return s.h.Stats() }
 
 // Online 返回当前连接数(含未认证)。
 func (s *Server) Online() int64 { return s.srv.Online() }
+
+// Addr 返回实际监听地址。Listen 配成 ":0" 时用它取真实端口 ——
+// 测试与「把端口写进注册中心」都依赖它,而不是猜配置里的那个字符串。
+func (s *Server) Addr() net.Addr { return s.addr }
 
 // PushService 返回下行推送服务,供进程入口注册到 gRPC。
 //

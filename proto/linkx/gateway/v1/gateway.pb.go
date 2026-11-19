@@ -19,6 +19,7 @@ package gatewayv1
 
 import (
 	v1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	v11 "github.com/plsenp/linkx/proto/linkx/read/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -62,6 +63,15 @@ const (
 	// 是客户端可控的字段。
 	Cmd_CMD_REVOKE     Cmd = 16 // C→S RevokeRequest
 	Cmd_CMD_REVOKE_ACK Cmd = 17 // S→C RevokeAck
+	// 已读位置不是消息:它不占 seq、不进历史、不进归档。所以它有自己的
+	// 命令,而不是一条 kind="read" 的 Push —— 那个 kind 会让客户端的
+	// 消息分支多出一个"seq 是 0 的消息"要处理。
+	Cmd_CMD_READ              Cmd = 18 // C→S ReadRequest
+	Cmd_CMD_READ_ACK          Cmd = 19 // S→C ReadAck
+	Cmd_CMD_READ_QUERY        Cmd = 20 // C→S ReadQuery
+	Cmd_CMD_READ_QUERY_RESULT Cmd = 21 // S→C ReadQueryResult
+	Cmd_CMD_DIALOGS           Cmd = 22 // C→S 空 payload
+	Cmd_CMD_DIALOGS_RESULT    Cmd = 23 // S→C DialogsResult
 )
 
 // Enum value maps for Cmd.
@@ -85,6 +95,12 @@ var (
 		15: "CMD_HISTORY_EXPORT_GET_RESULT",
 		16: "CMD_REVOKE",
 		17: "CMD_REVOKE_ACK",
+		18: "CMD_READ",
+		19: "CMD_READ_ACK",
+		20: "CMD_READ_QUERY",
+		21: "CMD_READ_QUERY_RESULT",
+		22: "CMD_DIALOGS",
+		23: "CMD_DIALOGS_RESULT",
 	}
 	Cmd_value = map[string]int32{
 		"CMD_UNSPECIFIED":                  0,
@@ -105,6 +121,12 @@ var (
 		"CMD_HISTORY_EXPORT_GET_RESULT":    15,
 		"CMD_REVOKE":                       16,
 		"CMD_REVOKE_ACK":                   17,
+		"CMD_READ":                         18,
+		"CMD_READ_ACK":                     19,
+		"CMD_READ_QUERY":                   20,
+		"CMD_READ_QUERY_RESULT":            21,
+		"CMD_DIALOGS":                      22,
+		"CMD_DIALOGS_RESULT":               23,
 	}
 )
 
@@ -1163,11 +1185,267 @@ func (x *ExportGetResult) GetTask() *v1.ExportTask {
 	return nil
 }
 
+type ReadRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// seq 是客户端声称读到的位置。服务端**只前进不后退**(多端并发上报时
+	// 后到的旧值不会把位置拉回去),但**不校验它是否超过会话最大 seq** ——
+	// 那个校验依赖 conv_seq,而它是定序器的周期快照,刚发的消息还看不到。
+	Seq           int64 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadRequest) Reset() {
+	*x = ReadRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadRequest) ProtoMessage() {}
+
+func (x *ReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
+func (*ReadRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ReadRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ReadRequest) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+type ReadAck struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// last_seq 是**落库后**的位置,可能比请求大:另一台设备已经读得更远。
+	// 不会比请求小 —— 位置只前进不后退。
+	// 客户端应当以它为准更新本地状态,不要假设"我报什么就是什么"。
+	LastSeq       int64 `protobuf:"varint,2,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadAck) Reset() {
+	*x = ReadAck{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadAck) ProtoMessage() {}
+
+func (x *ReadAck) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadAck.ProtoReflect.Descriptor instead.
+func (*ReadAck) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ReadAck) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ReadAck) GetLastSeq() int64 {
+	if x != nil {
+		return x.LastSeq
+	}
+	return 0
+}
+
+type ReadQuery struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// uids 为空表示查自己。单聊查对方时显式传两个 uid ——
+	// 这样"我读到哪"和"对方读到哪"是同一次往返。
+	Uids          []int64 `protobuf:"varint,2,rep,packed,name=uids,proto3" json:"uids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadQuery) Reset() {
+	*x = ReadQuery{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadQuery) ProtoMessage() {}
+
+func (x *ReadQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadQuery.ProtoReflect.Descriptor instead.
+func (*ReadQuery) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ReadQuery) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *ReadQuery) GetUids() []int64 {
+	if x != nil {
+		return x.Uids
+	}
+	return nil
+}
+
+type ReadQueryResult struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 没有记录的 uid 不会出现在结果里。客户端应当把它理解成"没读过"
+	// (位置 0),而不是"查询失败"。
+	Reads         []*v11.ReadState `protobuf:"bytes,1,rep,name=reads,proto3" json:"reads,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadQueryResult) Reset() {
+	*x = ReadQueryResult{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadQueryResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadQueryResult) ProtoMessage() {}
+
+func (x *ReadQueryResult) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadQueryResult.ProtoReflect.Descriptor instead.
+func (*ReadQueryResult) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ReadQueryResult) GetReads() []*v11.ReadState {
+	if x != nil {
+		return x.Reads
+	}
+	return nil
+}
+
+type DialogsResult struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 只包含群会话。单聊列表由客户端本地维护 —— 服务端没有"我有哪些
+	// 单聊"的记录(单聊没有加入动作)。详见 linkx.read.v1 的包注释。
+	Dialogs       []*v11.Dialog `protobuf:"bytes,1,rep,name=dialogs,proto3" json:"dialogs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DialogsResult) Reset() {
+	*x = DialogsResult{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DialogsResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DialogsResult) ProtoMessage() {}
+
+func (x *DialogsResult) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DialogsResult.ProtoReflect.Descriptor instead.
+func (*DialogsResult) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *DialogsResult) GetDialogs() []*v11.Dialog {
+	if x != nil {
+		return x.Dialogs
+	}
+	return nil
+}
+
 var File_linkx_gateway_v1_gateway_proto protoreflect.FileDescriptor
 
 const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\n" +
-	"\x1elinkx/gateway/v1/gateway.proto\x12\x10linkx.gateway.v1\x1a\x1elinkx/history/v1/history.proto\"Q\n" +
+	"\x1elinkx/gateway/v1/gateway.proto\x12\x10linkx.gateway.v1\x1a\x18linkx/read/v1/read.proto\x1a\x1elinkx/history/v1/history.proto\"Q\n" +
 	"\vAuthRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x14\n" +
@@ -1224,7 +1502,20 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x18\n" +
 	"\arefresh\x18\x02 \x01(\bR\arefresh\"C\n" +
 	"\x0fExportGetResult\x120\n" +
-	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task*\xf1\x02\n" +
+	"\x04task\x18\x01 \x01(\v2\x1c.linkx.history.v1.ExportTaskR\x04task\"3\n" +
+	"\vReadRequest\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03seq\x18\x02 \x01(\x03R\x03seq\"8\n" +
+	"\aReadAck\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x19\n" +
+	"\blast_seq\x18\x02 \x01(\x03R\alastSeq\"3\n" +
+	"\tReadQuery\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x12\n" +
+	"\x04uids\x18\x02 \x03(\x03R\x04uids\"A\n" +
+	"\x0fReadQueryResult\x12.\n" +
+	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"@\n" +
+	"\rDialogsResult\x12/\n" +
+	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs*\xe9\x03\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bCMD_AUTH\x10\x01\x12\x0f\n" +
@@ -1245,7 +1536,13 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x1dCMD_HISTORY_EXPORT_GET_RESULT\x10\x0f\x12\x0e\n" +
 	"\n" +
 	"CMD_REVOKE\x10\x10\x12\x12\n" +
-	"\x0eCMD_REVOKE_ACK\x10\x11*\xde\x03\n" +
+	"\x0eCMD_REVOKE_ACK\x10\x11\x12\f\n" +
+	"\bCMD_READ\x10\x12\x12\x10\n" +
+	"\fCMD_READ_ACK\x10\x13\x12\x12\n" +
+	"\x0eCMD_READ_QUERY\x10\x14\x12\x19\n" +
+	"\x15CMD_READ_QUERY_RESULT\x10\x15\x12\x0f\n" +
+	"\vCMD_DIALOGS\x10\x16\x12\x16\n" +
+	"\x12CMD_DIALOGS_RESULT\x10\x17*\xde\x03\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -1278,7 +1575,7 @@ func file_linkx_gateway_v1_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_gateway_v1_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(Cmd)(0),                    // 0: linkx.gateway.v1.Cmd
 	(ErrorCode)(0),              // 1: linkx.gateway.v1.ErrorCode
@@ -1297,24 +1594,33 @@ var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(*ExportCreateResult)(nil),  // 14: linkx.gateway.v1.ExportCreateResult
 	(*ExportGetRequest)(nil),    // 15: linkx.gateway.v1.ExportGetRequest
 	(*ExportGetResult)(nil),     // 16: linkx.gateway.v1.ExportGetResult
-	(v1.Direction)(0),           // 17: linkx.history.v1.Direction
-	(*v1.Message)(nil),          // 18: linkx.history.v1.Message
-	(v1.OlderState)(0),          // 19: linkx.history.v1.OlderState
-	(*v1.ExportTask)(nil),       // 20: linkx.history.v1.ExportTask
+	(*ReadRequest)(nil),         // 17: linkx.gateway.v1.ReadRequest
+	(*ReadAck)(nil),             // 18: linkx.gateway.v1.ReadAck
+	(*ReadQuery)(nil),           // 19: linkx.gateway.v1.ReadQuery
+	(*ReadQueryResult)(nil),     // 20: linkx.gateway.v1.ReadQueryResult
+	(*DialogsResult)(nil),       // 21: linkx.gateway.v1.DialogsResult
+	(v1.Direction)(0),           // 22: linkx.history.v1.Direction
+	(*v1.Message)(nil),          // 23: linkx.history.v1.Message
+	(v1.OlderState)(0),          // 24: linkx.history.v1.OlderState
+	(*v1.ExportTask)(nil),       // 25: linkx.history.v1.ExportTask
+	(*v11.ReadState)(nil),       // 26: linkx.read.v1.ReadState
+	(*v11.Dialog)(nil),          // 27: linkx.read.v1.Dialog
 }
 var file_linkx_gateway_v1_gateway_proto_depIdxs = []int32{
 	1,  // 0: linkx.gateway.v1.Error.code:type_name -> linkx.gateway.v1.ErrorCode
-	17, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
-	18, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
-	19, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
-	17, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
-	20, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
-	20, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
-	7,  // [7:7] is the sub-list for method output_type
-	7,  // [7:7] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	22, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
+	23, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
+	24, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
+	22, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
+	25, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
+	25, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
+	26, // 7: linkx.gateway.v1.ReadQueryResult.reads:type_name -> linkx.read.v1.ReadState
+	27, // 8: linkx.gateway.v1.DialogsResult.dialogs:type_name -> linkx.read.v1.Dialog
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_linkx_gateway_v1_gateway_proto_init() }
@@ -1328,7 +1634,7 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_gateway_v1_gateway_proto_rawDesc), len(file_linkx_gateway_v1_gateway_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   15,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

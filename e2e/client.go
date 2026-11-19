@@ -33,6 +33,13 @@ const (
 
 	cmdRevoke    = uint16(gatewayv1.Cmd_CMD_REVOKE)
 	cmdRevokeAck = uint16(gatewayv1.Cmd_CMD_REVOKE_ACK)
+
+	cmdRead            = uint16(gatewayv1.Cmd_CMD_READ)
+	cmdReadAck         = uint16(gatewayv1.Cmd_CMD_READ_ACK)
+	cmdReadQuery       = uint16(gatewayv1.Cmd_CMD_READ_QUERY)
+	cmdReadQueryResult = uint16(gatewayv1.Cmd_CMD_READ_QUERY_RESULT)
+	cmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)
+	cmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。

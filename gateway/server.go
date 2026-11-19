@@ -34,6 +34,9 @@ type Config struct {
 	// Exports 提供冷读导出。为 nil 时导出命令返回 CodeInternal,而热数据
 	// 的历史查询不受影响 —— 没有对象存储的部署只是翻不到更早的部分。
 	Exports Exports
+	// Reads 提供已读位置与会话列表。为 nil 时三个相关命令返回 CodeInternal:
+	// 收发与历史都正常,只是客户端的红点消不掉。
+	Reads Reads
 
 	MaxPayload     int           // 单帧 payload 上限,默认 64KB
 	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
@@ -120,6 +123,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Presence:       cfg.Presence,
 		History:        cfg.History,
 		Exports:        cfg.Exports,
+		Reads:          cfg.Reads,
 		SendTimeout:    cfg.SendTimeout,
 		HistoryTimeout: cfg.HistoryTimeout,
 		MaxPayload:     cfg.MaxPayload,

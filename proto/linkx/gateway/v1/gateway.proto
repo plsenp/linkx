@@ -15,6 +15,11 @@ package linkx.gateway.v1;
 
 option go_package = "github.com/plsenp/linkx/proto/linkx/gateway/v1;gatewayv1";
 
+// ReadState / Dialog 与 ReadService 共用同一份定义。
+// 抄一份到本文件会省掉一次 import,但两边的字段迟早漂移 —— 而"客户端的
+// 已读位置"和"服务端的已读位置"是同一个概念,不该有两种形状。
+import "linkx/read/v1/read.proto";
+
 // 历史消息的字段形状在「客户端协议」和「HistoryService」之间是同一份。
 // 复用而不是各定义一遍:多一份定义就多一处会漂的地方,而漂了之后是客户端
 // 渲染缺字段 —— 那种错在编译期和服务端日志里都看不出来。
@@ -47,6 +52,15 @@ enum Cmd {
   // 是客户端可控的字段。
   CMD_REVOKE = 16;      // C→S RevokeRequest
   CMD_REVOKE_ACK = 17;  // S→C RevokeAck
+  // 已读位置不是消息:它不占 seq、不进历史、不进归档。所以它有自己的
+  // 命令,而不是一条 kind="read" 的 Push —— 那个 kind 会让客户端的
+  // 消息分支多出一个"seq 是 0 的消息"要处理。
+  CMD_READ = 18;               // C→S ReadRequest
+  CMD_READ_ACK = 19;           // S→C ReadAck
+  CMD_READ_QUERY = 20;         // C→S ReadQuery
+  CMD_READ_QUERY_RESULT = 21;  // S→C ReadQueryResult
+  CMD_DIALOGS = 22;            // C→S 空 payload
+  CMD_DIALOGS_RESULT = 23;     // S→C DialogsResult
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -223,4 +237,44 @@ message ExportGetRequest {
 
 message ExportGetResult {
   linkx.history.v1.ExportTask task = 1;
+}
+
+// ---- 已读位置与会话列表 ----
+//
+// 这四个消息刻意做得很小:已读上报是高频路径(用户滚动会话时就会触发一次,
+// 客户端做节流),payload 里每多一个字段都要在这条路径上多付一次编解码。
+
+message ReadRequest {
+  string conv = 1;
+  // seq 是客户端声称读到的位置。服务端**只前进不后退**(多端并发上报时
+  // 后到的旧值不会把位置拉回去),但**不校验它是否超过会话最大 seq** ——
+  // 那个校验依赖 conv_seq,而它是定序器的周期快照,刚发的消息还看不到。
+  int64 seq = 2;
+}
+
+message ReadAck {
+  string conv = 1;
+  // last_seq 是**落库后**的位置,可能比请求大:另一台设备已经读得更远。
+  // 不会比请求小 —— 位置只前进不后退。
+  // 客户端应当以它为准更新本地状态,不要假设"我报什么就是什么"。
+  int64 last_seq = 2;
+}
+
+message ReadQuery {
+  string conv = 1;
+  // uids 为空表示查自己。单聊查对方时显式传两个 uid ——
+  // 这样"我读到哪"和"对方读到哪"是同一次往返。
+  repeated int64 uids = 2;
+}
+
+message ReadQueryResult {
+  // 没有记录的 uid 不会出现在结果里。客户端应当把它理解成"没读过"
+  // (位置 0),而不是"查询失败"。
+  repeated linkx.read.v1.ReadState reads = 1;
+}
+
+message DialogsResult {
+  // 只包含群会话。单聊列表由客户端本地维护 —— 服务端没有"我有哪些
+  // 单聊"的记录(单聊没有加入动作)。详见 linkx.read.v1 的包注释。
+  repeated linkx.read.v1.Dialog dialogs = 1;
 }

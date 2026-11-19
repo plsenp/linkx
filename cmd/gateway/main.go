@@ -26,6 +26,7 @@ import (
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/presence"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+	"github.com/plsenp/linkx/readclient"
 )
 
 func main() {
@@ -59,6 +60,7 @@ func run(path string) error {
 	}
 	defer mc.Close()
 	hc := historyclient.NewFromConn(mc.Conn())
+	rc := readclient.NewFromConn(mc.Conn())
 
 	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
 	rootCtx, cancel := context.WithCancel(context.Background())
@@ -79,6 +81,7 @@ func run(path string) error {
 		Presence:       pres,
 		History:        hc,
 		Exports:        hc,
+		Reads:          rc,
 		SendTimeout:    cfg.SendTimeout.Std(),
 		HistoryTimeout: cfg.HistoryTimeout.Std(),
 		AuthTimeout:    cfg.AuthTimeout.Std(),

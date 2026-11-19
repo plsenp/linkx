@@ -84,6 +84,7 @@ func start(t *testing.T, cfg Config, sender Sender) (*Handler, *gatewaytest.Tran
 		Presence:       cfg.Presence,
 		History:        cfg.History,
 		Exports:        cfg.Exports,
+		Reads:          cfg.Reads,
 		SendTimeout:    time.Second,
 		HistoryTimeout: time.Second,
 		MaxPayload:     cfg.MaxPayload,

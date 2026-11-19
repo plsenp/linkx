@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+// 已读位置与会话列表。
+//
+// 它是一条独立的服务,而不是 HistoryService 的一个方法:已读位置不在
+// 消息流里(不占 seq、不进归档),两边的存储与生命周期完全不同。合在
+// 一起会让 history 的读路径被一个每天改几十次的小表拖住。
+//
+// 为什么不"顺手在推送里带未读数":推送是 per-message 的,而未读数是
+// per-(conv, uid) 的状态。两者一旦并进同一条消息,乱序、重复、丢包
+// 都会让它变成错的数 —— 而客户端无法判断该信哪个。
+
+package linkx.read.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/read/v1;readv1";
+
+// ReadState 是某个用户在某个会话里读到哪了。
+message ReadState {
+  string conv = 1;
+  int64  uid  = 2;
+  // last_seq 是已读位置:seq <= last_seq 的消息都算已读。
+  // 0 表示一条都没读(或者是新成员)。
+  int64 last_seq = 3;
+  // updated_ts 是位置最后一次**前进**的时间(Unix 毫秒)。
+  // 重复上报同一个位置不会更新它。
+  int64 updated_ts = 4;
+}
+
+// MarkReadRequest 由客户端上报「我读到 seq 了」。
+//
+// 它是幂等的,而且**只前进不后退**:多端并发上报时(平板读到 50、手机
+// 读到 100,先后到达),后到的 50 不会把位置拉回去。没有这条,未读数会
+// 倒退 —— 用户会看到红点重新出现,而那是最容易被当成 bug 的现象。
+message MarkReadRequest {
+  // uid 由网关填,不接受客户端自报。
+  int64  uid  = 1;
+  string conv = 2;
+  // seq 是客户端声称读到的位置。
+  //
+  // 服务端**不校验它是否超过会话当前的最大 seq**,只保证单调前进。
+  // 那个校验看起来稳妥,实际依赖 conv_seq —— 而 conv_seq 由定序器的
+  // 周期快照写入(默认 4 秒),刚发的消息还没进去。校验会把一个完全
+  // 正确的上报归零,而那个零不会自己恢复。
+  //
+  // 上报一个未来的值只会让客户端自己看不到未读,那是自伤而非攻击;
+  // 未读数变负则由服务端用 GREATEST(..., 0) 兜住。
+  int64 seq = 3;
+}
+
+message MarkReadResponse {
+  // state 是**落库后**的真实位置,可能比请求里的 seq 大(另一台设备
+  // 已经读到更后面)。客户端应该以它为准。
+  ReadState state = 1;
+}
+
+// GetReadsRequest 查某些用户在一个会话里的已读位置。
+//
+// 主要用途是单聊里显示"对方已读"。群聊不显示已读人数 —— 一条消息在
+// 万人群里可能有一万人读了,那是"每条消息一个 bitmap"级别的成本,而
+// 用户能感知到的信息只有"有人读了"。这个取舍写在 BUSINESS.md。
+message GetReadsRequest {
+  // uid 是请求者,用于权限校验:你得在这个会话里,才能看别人的已读。
+  int64 uid  = 1;
+  string conv = 2;
+  // uids 是要查谁。空表示查自己。上限由服务端截断(默认 200),
+  // 因为它不是为"列出一个万人大群的所有已读"设计的。
+  repeated int64 uids = 3;
+}
+
+message GetReadsResponse {
+  repeated ReadState reads = 1;
+}
+
+// Dialog 是会话列表里的一行。
+message Dialog {
+  string conv = 1;
+  // last_seq 是会话当前最大 seq,来自 conv_seq(定序器维护)。
+  // 它是"这个会话一共到第几条",与我来没来无关。
+  int64 last_seq = 2;
+  // last_read_seq 是我的已读位置。
+  int64 last_read_seq = 3;
+  // unread 是 last_seq - last_read_seq,服务端算好给客户端。
+  //
+  // 不让客户端自己减:两个字段到达客户端的时刻可能不同(一个是历史
+  // 接口带回来的,一个是本地存的),减出来的负数或虚高的数都需要额外
+  // 判断。服务端只有一份数据,算得准。
+  int64 unread = 4;
+}
+
+message ListDialogsRequest {
+  int64 uid = 1;
+}
+
+// ListDialogsResponse 只包含**群会话**。
+//
+// 单聊不在里面,这不是遗漏:单聊会话是隐式的(conv_id 里就是双方 uid),
+// 没有"加入"这个动作,所以服务端没有一张"我有哪些单聊"的表。客户端的
+// 单聊列表来自它自己的本地记录 —— 它知道自己给谁发过消息。
+//
+// 硬要补的话,得在发第一条消息时写一行"参与了单聊"的记录,那是另一张表
+// 和另一套一致性(退群/拉黑/注销都要维护它)。在有人真的需要"换设备后
+// 单聊列表还在"之前,不值得。
+message ListDialogsResponse {
+  repeated Dialog dialogs = 1;
+}
+
+service ReadService {
+  // MarkRead 上报已读位置。幂等,只前进不后退。
+  //
+  // 失败语义与消息类 RPC 不同:它**没有业务拒绝分支**。不在会话里、
+  // 会话不存在,都返回 gRPC status(PermissionDenied / NotFound)。
+  // 理由是已读上报是尽力而为的 —— 客户端收到任何错误都可以丢弃,
+  // 下次打开会话再报一次。为它设计一套 oneof 只会让调用方多写一个
+  // 分支,而那个分支的处置动作与"网络失败了"完全一样。
+  rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
+
+  // GetReads 查已读位置。单聊显示"对方已读"用它(拉取式,不推送)。
+  rpc GetReads(GetReadsRequest) returns (GetReadsResponse);
+
+  // ListDialogs 返回我的群会话与未读数。
+  rpc ListDialogs(ListDialogsRequest) returns (ListDialogsResponse);
+}

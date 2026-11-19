@@ -42,11 +42,12 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | `gateway/` | 可用 | — |
 | `presence/` | 可用 | — |
 | `ingress/` | 可用 | 后台撤回限 90 天(热窗口),更早的归档消息撤不了 |
-| `ingress/` 的 `SendAsService` | 可用 | 只有 bot 与通话记录在用;编辑/已读还没接 |
+| `ingress/` 的 `SendAsService` | 可用 | 只有 bot 与通话记录在用;编辑还没接 |
 | `conv/` | 可用 | `actor_uid` 仍由调用方自报(令牌只证明调用方是谁) |
 | `internal/caller/` | 可用 | 只有令牌,没有 mTLS;只覆盖 gRPC 面 |
 | `sequencer/` | 可用 | — |
 | `store/` + `history/` | 可用 | — |
+| `read/`（已读位置与会话列表） | 可用 | 会话列表只有群;已读回执是拉取式 |
 | `archive/`（冷读） | 可用 | 导出对象/孤儿对象 GC 未做 |
 | `pusher/` + `pushclient/` | 可用 | — |
 | `bizevent/`（业务消费组） | 可用 | — |

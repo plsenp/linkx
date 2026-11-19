@@ -59,7 +59,10 @@
           "/linkx.history.v1.HistoryService/List",
           "/linkx.history.v1.HistoryService/CreateExport",
           "/linkx.history.v1.HistoryService/GetExport",
-          "/linkx.history.v1.HistoryService/RefreshExport"
+          "/linkx.history.v1.HistoryService/RefreshExport",
+          "/linkx.read.v1.ReadService/MarkRead",
+          "/linkx.read.v1.ReadService/GetReads",
+          "/linkx.read.v1.ReadService/ListDialogs"
         ]
       },
       "admin": {

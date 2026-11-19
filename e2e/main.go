@@ -61,6 +61,7 @@ func main() {
 	revoke := flag.Bool("revoke", false, "撤回套件(需要 ingress/core 配了很短的 revoke_window,先 reset.sh)")
 	admin := flag.Bool("admin", false, "后台撤回与管理端权限边界(先 reset.sh)")
 	svc := flag.Bool("service", false, "服务端身份写入:bot 消息与通话记录(先 reset.sh)")
+	rd := flag.Bool("read", false, "已读位置与未读数(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
@@ -105,6 +106,12 @@ func main() {
 	}
 	if *svc {
 		if !runService() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *rd {
+		if !runRead() {
 			os.Exit(1)
 		}
 		return

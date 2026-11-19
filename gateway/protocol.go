@@ -42,6 +42,15 @@ const (
 	// 客户端只给 target_seq。
 	CmdRevoke    = uint16(gatewayv1.Cmd_CMD_REVOKE)     // C→S RevokeRequest
 	CmdRevokeAck = uint16(gatewayv1.Cmd_CMD_REVOKE_ACK) // S→C RevokeAck
+
+	// 已读位置。它不是消息:不占 seq、不进历史、不推送。客户端按连接内
+	// 的帧 Seq 关联请求与应答,与 Send 用的是同一套机制。
+	CmdRead            = uint16(gatewayv1.Cmd_CMD_READ)              // C→S ReadRequest
+	CmdReadAck         = uint16(gatewayv1.Cmd_CMD_READ_ACK)          // S→C ReadAck
+	CmdReadQuery       = uint16(gatewayv1.Cmd_CMD_READ_QUERY)        // C→S ReadQuery
+	CmdReadQueryResult = uint16(gatewayv1.Cmd_CMD_READ_QUERY_RESULT) // S→C ReadQueryResult
+	CmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)           // C→S 空
+	CmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)    // S→C DialogsResult
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。

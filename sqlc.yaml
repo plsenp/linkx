@@ -49,3 +49,20 @@ sql:
         sql_package: "pgx/v5"
         emit_empty_slices: true
         emit_pointers_for_null_types: false
+
+  # 已读位置与会话列表。schema 要带上 conv_member / conv / conv_seq:
+  # ListDialogs 是一次 join,不是三次往返。
+  - engine: "postgresql"
+    schema:
+      - "migrations/0001_init.sql"
+      - "migrations/0003_conv.sql"
+      - "migrations/0009_read.sql"
+    queries:
+      - "read/queries"
+    gen:
+      go:
+        package: "readgen"
+        out: "read/readgen"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        emit_pointers_for_null_types: false

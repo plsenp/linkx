@@ -40,8 +40,10 @@ import (
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 	"github.com/plsenp/linkx/pushclient"
 	"github.com/plsenp/linkx/pusher"
+	"github.com/plsenp/linkx/read"
 	seq "github.com/plsenp/linkx/sequencer"
 	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
 	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
@@ -277,6 +279,18 @@ func run(path string) error {
 		return err
 	}
 	historyv1.RegisterHistoryServiceServer(gs, histSvc)
+
+	// 已读位置。它和 history 在同一个进程上,但走自己的表与自己的服务:
+	// 已读每天改几十次,历史只增不改,两者的存储与生命周期完全不同。
+	readSvc, err := read.New(read.Config{
+		Store:  read.NewStore(pool),
+		Access: convStore,
+		Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	readv1.RegisterReadServiceServer(gs, readSvc)
 	go func() { errCh <- gs.Serve(lis) }()
 
 	// ---- 冷数据下载 ----

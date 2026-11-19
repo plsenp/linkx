@@ -22,7 +22,12 @@ const (
 	serviceConv = "g:e2e-svc"
 	// uidBot 不在网关的令牌表里:bot 没有长连接,它是纯服务端身份。
 	// 这一点本身就是断言的一部分 —— 它在 conv_member 里只是一行记录。
-	uidBot = 1003
+	//
+	// 1004 而不是 1003:1003 是 carol(网关令牌表里的普通用户,用于
+	// "非成员"类断言)。同一个 uid 在两个套件里扮演两个角色,一旦有人
+	// 把两个套件拼在一起跑,就会得到"bot 是群成员但 carol 不是"这种
+	// 自相矛盾的世界。
+	uidBot = 1004
 
 	// 与 core.json / ingress.json 的 auth.callers 保持一致。
 	botCaller  = "bot"

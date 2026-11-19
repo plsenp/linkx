@@ -54,9 +54,19 @@
 | 15 | `CMD_HISTORY_EXPORT_GET_RESULT` | S→C | `ExportGetResult{task}` |
 | 16 | `CMD_REVOKE` | C→S | `RevokeRequest{conv, cmid, target_seq}` |
 | 17 | `CMD_REVOKE_ACK` | S→C | `RevokeAck{cmid, seq, dup}`,seq 是**撤回记录自己**的 |
+| 18 | `CMD_READ` | C→S | `ReadRequest{conv, seq}` |
+| 19 | `CMD_READ_ACK` | S→C | `ReadAck{conv, last_seq}`,last_seq 是**落库后**的位置 |
+| 20 | `CMD_READ_QUERY` | C→S | `ReadQuery{conv, uids}`,uids 空表示查自己 |
+| 21 | `CMD_READ_QUERY_RESULT` | S→C | `ReadQueryResult{reads}` |
+| 22 | `CMD_DIALOGS` | C→S | 空(uid 来自连接,payload 被忽略) |
+| 23 | `CMD_DIALOGS_RESULT` | S→C | `DialogsResult{dialogs}`,只有群会话 |
 
 `CMD_REVOKE` 不是「带特殊 body 的 `CMD_SEND`」:撤回的正文由服务端构造
 (`target_sender` 要查库),客户端只给 `target_seq`。
+`CMD_READ` 那三条不是消息:已读位置不占 seq、不进历史、不进归档,所以它没有
+自己的 `Push`。失败时网关**不断连接**(与 `CMD_SEND` 相反)—— 已读是尽力而为的
+状态上报,失败了客户端下次打开会话再报一次就补回来了。
+
 `CMD_REVOKE_ACK.seq` 是这条撤回记录的 seq,不是 `target_seq` —— 撤回也占一个
 位置,客户端按它去重与排序。
 

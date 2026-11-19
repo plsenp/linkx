@@ -18,6 +18,7 @@ import (
 	"github.com/plsenp/linkx/deliver"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 )
 
 // sidOf 把 128 位会话 ID 转成十六进制串,只用于日志关联。
@@ -75,6 +76,17 @@ type History interface {
 	List(ctx context.Context, req *historyv1.ListRequest) (*historyv1.ListResponse, error)
 }
 
+// Reads 是已读位置与会话列表。
+//
+// 三个方法放在一个接口里而不是拆成三个:它们由同一个服务提供,一起装配、
+// 一起缺失。拆开只会让 HandlerConfig 多两个 nil 判断,而"有已读上报但没有
+// 会话列表"这种组合在部署上不存在。
+type Reads interface {
+	MarkRead(ctx context.Context, req *readv1.MarkReadRequest) (*readv1.MarkReadResponse, error)
+	GetReads(ctx context.Context, req *readv1.GetReadsRequest) (*readv1.GetReadsResponse, error)
+	ListDialogs(ctx context.Context, req *readv1.ListDialogsRequest) (*readv1.ListDialogsResponse, error)
+}
+
 // Exports 是冷读导出。
 //
 // 与 History 分开而不是塞进同一个接口:导出只在「热表翻到头且冷区有货」
@@ -99,7 +111,10 @@ type HandlerConfig struct {
 	History History
 	// Exports 为 nil 时冷读命令返回 CodeInternal。它不影响热数据的历史
 	// 查询 —— 没有对象存储的部署只是翻不到更早的部分。
-	Exports     Exports
+	Exports Exports
+	// Reads 为 nil 时三个已读命令返回 CodeInternal。缺了它网关照常收发,
+	// 只是客户端的红点不会消、会话列表拉不到。
+	Reads       Reads
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	// HistoryTimeout 是单次历史查询的上限,默认 5s。
 	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。
@@ -124,6 +139,7 @@ type Handler struct {
 	presence Presence
 	history  History
 	exports  Exports
+	reads    Reads
 	timeout  time.Duration
 	histTmo  time.Duration
 	maxFrame int
@@ -155,6 +171,7 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		presence: cfg.Presence,
 		history:  cfg.History,
 		exports:  cfg.Exports,
+		reads:    cfg.Reads,
 		timeout:  cfg.SendTimeout,
 		histTmo:  cfg.HistoryTimeout,
 		maxFrame: cfg.MaxPayload,
@@ -229,6 +246,12 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 		return h.handleExportCreate(c, f)
 	case CmdExportGet:
 		return h.handleExportGet(c, f)
+	case CmdRead:
+		return h.handleRead(c, f)
+	case CmdReadQuery:
+		return h.handleReadQuery(c, f)
+	case CmdDialogs:
+		return h.handleDialogs(c, f)
 	case CmdPing:
 		h.reply(c, f.Seq, CmdPong, nil)
 		return nil

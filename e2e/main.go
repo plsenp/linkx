@@ -52,6 +52,10 @@ const (
 
 var failed int
 
+// convSvc 是直连 ConvService 的客户端,供后段用例(媒体段要把 bob 加回群)
+// 复用:主流程建群时一起拨好,不必每个用例各自维护连接。
+var convSvc convv1.ConvServiceClient
+
 func main() {
 	hold := flag.Duration("hold", 0, "只认证并保持连接这么久,用于观察在线状态")
 	multi := flag.Bool("multi", false, "多网关 + 崩溃场景套件(形态 B 拓扑,必须先 reset.sh)")
@@ -128,6 +132,7 @@ func main() {
 		fatal("dial core", err)
 	}
 	conv := convv1.NewConvServiceClient(conn)
+	convSvc = conv
 
 	_, err = conv.CreateConv(ctx, &convv1.CreateConvRequest{ConvId: convID, OwnerUid: uidAlice})
 	if err != nil {
@@ -424,6 +429,13 @@ func main() {
 	// revoke 的正是 tk-carol。顺序反过来,carol 会在 convops 中途认证失败,
 	// 且失败原因(authmock 还记着上一轮的 revoke)与被测代码毫无关系。
 	runConvOps()
+
+	// ---- 媒体:上传 → 发消息 → 下载(独立 HTTP 服务) ----
+	//
+	// 只依赖 alice/bob 的 token,不受吊销用例影响,放在它前后都行;
+	// 排在这里是因为它验的链路(上传 → 消息 → 推送 → 下载)依赖前面
+	// 已经建好的 convID 会话。
+	runMedia()
 
 	// ---- 认证走独立认证服务:吊销语义 ----
 	//

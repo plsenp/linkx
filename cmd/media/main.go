@@ -1,0 +1,173 @@
+// Command media 是媒体上传/下载进程的入口。
+//
+// 独立进程而不是 core 的一部分:媒体的带宽特征(大流量、流式)与消息
+// 进程完全不同,分开部署才不会「传一张图把发消息拖慢」。它无状态、
+// 无数据库 —— 状态全部在对象存储里,扩容就是多起几个实例。
+//
+// 依赖两个外部系统:
+//   - 认证服务(客户端 token → uid),与网关共用同一套 token;
+//   - 对象存储(SeaweedFS S3 兼容面),key 前缀建议与归档分开,
+//     生命周期(是否清理、清理到几岁)两边注定不同。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/plsenp/linkx/archive"
+	"github.com/plsenp/linkx/authclient"
+	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/media"
+)
+
+func main() {
+	var cfgPath string
+	flag.StringVar(&cfgPath, "config", "media.json", "配置文件路径")
+	flag.Parse()
+	if err := run(cfgPath); err != nil {
+		slog.Error("media stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+type config struct {
+	Listen string `json:"listen"`
+
+	// AuthService 与网关的配置段同形、同一个认证服务。客户端对网关和
+	// 媒体服务出示同一个 token —— 认证边界只有一处。
+	AuthService struct {
+		Addr        string             `json:"addr"`
+		Timeout     appconfig.Duration `json:"timeout"`
+		CacheTTL    appconfig.Duration `json:"cache_ttl"`
+		StaleTTL    appconfig.Duration `json:"stale_ttl"`
+		CacheSize   int                `json:"cache_size"`
+		MaxInflight int                `json:"max_inflight"`
+	} `json:"auth_service"`
+
+	// ObjectStore 的形状与 core/ingress 的 object_store 完全一致。
+	// prefix 必须与归档的错开:GC 按前缀扫描,共前缀等于媒体被当成
+	// 归档清理掉。
+	ObjectStore archive.S3Config `json:"object_store"`
+
+	// MaxBytes 是单个上传上限,默认 20MB。
+	MaxBytes int64 `json:"max_bytes"`
+	// Timeout 是单个请求时限,默认 60s。
+	Timeout appconfig.Duration `json:"timeout"`
+	// MaxInflightPerUID 是单用户并发上限,默认 4。
+	MaxInflightPerUID int `json:"max_inflight_per_uid"`
+
+	LogLevel string `json:"log_level"`
+}
+
+func (c *config) setDefaults() error {
+	if c.Listen == "" {
+		c.Listen = ":8200"
+	}
+	if c.AuthService.Addr == "" {
+		return errors.New("auth_service.addr 不能为空:media 必须走独立认证服务,不存在静态 token 表的降级 —— 客户端对网关出示什么 token,对媒体就出示什么")
+	}
+	if c.AuthService.Timeout <= 0 {
+		c.AuthService.Timeout = appconfig.Duration(500 * time.Millisecond)
+	}
+	if c.ObjectStore.Endpoint == "" || c.ObjectStore.Bucket == "" {
+		return errors.New("object_store.endpoint 与 bucket 必填")
+	}
+	if c.ObjectStore.Prefix == "" {
+		c.ObjectStore.Prefix = "media"
+	}
+	return nil
+}
+
+func run(path string) error {
+	var cfg config
+	if err := appconfig.Load(path, &cfg); err != nil {
+		return err
+	}
+	if err := cfg.setDefaults(); err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
+	slog.SetDefault(log)
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 证书先加载:配错是部署时能立刻发现的错(与 gateway 同一立场)。
+	blob, err := archive.NewS3(rootCtx, cfg.ObjectStore)
+	if err != nil {
+		return err
+	}
+
+	// authclient.Client 的 Authenticate(ctx, token, device) 比媒体接口
+	// 多一个 device —— HTTP 请求里没有这个概念,适配收窄在 cmd 侧,
+	// media 包不必知道 device 的存在。
+	auth, err := authclient.Dial(cfg.AuthService.Addr, authclient.Config{
+		Timeout:     cfg.AuthService.Timeout.Std(),
+		CacheTTL:    cfg.AuthService.CacheTTL.Std(),
+		StaleTTL:    cfg.AuthService.StaleTTL.Std(),
+		CacheSize:   cfg.AuthService.CacheSize,
+		MaxInflight: cfg.AuthService.MaxInflight,
+		Logger:      log,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		s := auth.Stats()
+		log.Info("认证统计", "hit", s.Hit, "miss", s.Miss, "stale", s.Stale,
+			"upstream_err", s.Upstream, "rejected", s.Rejected)
+		_ = auth.Close()
+	}()
+
+	h, err := media.New(media.Config{
+		Auth: media.AuthenticatorFunc(func(ctx context.Context, token string) (int64, error) {
+			return auth.Authenticate(ctx, token, "")
+		}),
+		Blob:              blob,
+		MaxBytes:          cfg.MaxBytes,
+		Timeout:           cfg.Timeout.Std(),
+		MaxInflightPerUID: cfg.MaxInflightPerUID,
+		Logger:            log,
+	})
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           h.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		// 写超时不设:媒体响应是流式传输,慢网络下固定超时会截断,
+		// 真正的上限由每个请求的 ctx(media.Config.Timeout)控制。
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("media listening", "addr", cfg.Listen,
+			"auth", cfg.AuthService.Addr, "bucket", cfg.ObjectStore.Bucket,
+			"prefix", cfg.ObjectStore.Prefix, "max_bytes", cfg.MaxBytes)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-sigCtx.Done():
+	}
+
+	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer scancel()
+	return srv.Shutdown(sctx)
+}

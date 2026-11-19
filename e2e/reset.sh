@@ -24,7 +24,7 @@ if [ "$1" != "--keep" ]; then
   # authmock 也在列表里:它的吊销/过期状态在内存里,不重启的话上一轮
   # revoke 的 token 这轮还在生效,用例会在「干净的跑」里失败,且原因
   # 与被测代码毫无关系。
-  killall -TERM core gateway ingress sequencer store pusher archiver authmock 2>/dev/null || true
+  killall -TERM core gateway ingress sequencer store pusher archiver authmock media 2>/dev/null || true
   sleep 3
 fi
 

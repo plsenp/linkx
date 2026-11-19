@@ -841,16 +841,15 @@ func (c *Client) DissolveConv(ctx context.Context, conv string) error
 | 1 | ~~**网关 TLS**~~ | ✅ 已实现：`std.WithTLS` 强制整条监听链路，明文连接在握手阶段被关 | — | 完成 |
 | 2 | ~~**token 签发/续期/吊销**~~ | ✅ 边界已定：linkx 不签发不吊销，`authclient` 调独立认证服务（`proto/linkx/auth/v1`），SDK 的 `TokenProvider` 就是调认证服务 | — | 完成 |
 | 3 | ~~**建群/加人的客户端协议**~~ | ✅ 已实现：`CMD_CONV_OP`（oneof：create/add/remove/dissolve），actor 由网关填，mute/role/transfer 的 oneof 编号已预留 | — | 完成 |
-| 4 | **媒体上传** | `Content` 里只有 `url` 字段 | 只能发纯文字 | **P0** |
+| 4 | ~~**媒体上传**~~ | ✅ 已实现：独立 `cmd/media` 进程（HTTP），`PUT /v1/media/{kind}` 签发相对路径 url，`GET` 服务端代理下载。类型由服务端按 magic bytes 判定；下载不校验会话成员（转发契约，e2e 有用例固定） | — | 完成 |
 | 5 | **离线推送（APNs/FCM）** | 只有在线推送 | App 被杀后收不到任何东西 | P1 |
 | 6 | **已读回执的推送** | `MarkRead` 只写库，不通知对方 | 单聊看不到「对方已读」，只能轮询 | P1 |
 | 7 | **消息检索 / 成员查询** | 无 RPC | 后台只能直连 PG | P1 |
 
-第 4 条是「SDK 写完了也只能在开发环境跑」的最后一条功能底线。
-
-注意第 4 条的一个设计约束：媒体上传**不走长连接**（帧上限 64KB），所以 SDK 里
-会有一个 HTTP 客户端。它的鉴权应该和长连接共用同一个 token 体系 —— 否则客户端要
-维护两套凭证。
+四个 P0 已全部落地。SDK 的媒体 API 对应关系：`MediaUpload(kind, r)` 调
+`PUT /v1/media/{kind}`，返回的 `url` 直接填进 `Content`；下载就是普通 HTTP
+GET，url 拼上部署域名即可。鉴权与长连接共用同一个 token —— 这正是设计里
+预告过的「同一个 token 体系」。
 
 ---
 

@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:8200",
+  "auth_service": {
+    "addr": "127.0.0.1:9100",
+    "timeout": "500ms"
+  },
+  "object_store": {
+    "endpoint": "127.0.0.1:58333",
+    "bucket": "linkx-cold",
+    "access_key": "linkx",
+    "secret_key": "linkx-secret",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "media"
+  },
+  "max_bytes": 1048576,
+  "max_inflight_per_uid": 3,
+  "log_level": "info"
+}

@@ -59,13 +59,13 @@ type BlobLister interface {
 // 凭据放配置文件是既定选择 —— SeaweedFS 通常内网自建,密钥由部署方写入
 // 只读配置;要做轮换再引外部密钥管理。
 type S3Config struct {
-	Endpoint  string // host:port,不带 scheme
-	Bucket    string
-	AccessKey string
-	SecretKey string
-	Region    string
-	Secure    bool
-	Prefix    string // key 前缀,如 "v1"
+	Endpoint  string `json:"endpoint"` // host:port,不带 scheme
+	Bucket    string `json:"bucket"`
+	AccessKey string `json:"access_key"`
+	SecretKey string `json:"secret_key"`
+	Region    string `json:"region"`
+	Secure    bool   `json:"secure"`
+	Prefix    string `json:"prefix"` // key 前缀,如 "v1"
 }
 
 // S3 是 BlobStore 的 minio-go 实现。

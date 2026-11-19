@@ -1,0 +1,24 @@
+{
+  "listen": ":8200",
+  "auth_service": {
+    "addr": "",
+    "timeout": "500ms",
+    "cache_ttl": "60s",
+    "stale_ttl": "60s",
+    "cache_size": 100000,
+    "max_inflight": 256
+  },
+  "object_store": {
+    "endpoint": "",
+    "bucket": "",
+    "access_key": "",
+    "secret_key": "",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "media"
+  },
+  "max_bytes": 20971520,
+  "timeout": "60s",
+  "max_inflight_per_uid": 4,
+  "log_level": "info"
+}

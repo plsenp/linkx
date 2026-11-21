@@ -48,6 +48,25 @@ impl Driver {
         let _ = self.req_tx.send(req);
     }
 
+    /// 回前台:恢复心跳/死链计时;若在等待重连则立即重连。
+    pub fn foreground(&self) {
+        self.post(Request::Foreground);
+    }
+
+    /// 进后台:暂停心跳/死链/退避计时(避免后台期间退避被拉长)。
+    pub fn background(&self) {
+        self.post(Request::Background);
+    }
+
+    /// 切网:立即判定当前连接失效并重连,重置退避。
+    pub fn network_changed(&self) {
+        self.post(Request::NetworkChanged);
+    }
+
+    pub fn provide_token(&self, token: impl Into<String>) {
+        self.post(Request::ProvideToken { token: token.into() });
+    }
+
     /// 取走眼下可用的 Reply(最多等 100ms 拿第一条)。
     pub fn poll(&self) -> Vec<Reply> {
         let Ok(first) = self.reply_rx.recv_timeout(Duration::from_millis(100)) else {
@@ -177,6 +196,70 @@ mod tests {
     use linkx_core::wire::{Codec, Frame};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn network_changed_reconnects_and_reaches_ready_again() {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(lis.local_addr().unwrap()).unwrap();
+                let codec = Codec::gateway();
+                // 两次连接,各自完成一次 AUTH。
+                for _ in 0..2 {
+                    let (mut s, _) = lis.accept().await.unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        let n = s.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Ok((f, _)) = codec.decode(&buf) {
+                            assert_eq!(f.cmd, 1);
+                            break;
+                        }
+                    }
+                    let ack = vec![0x08, 42];
+                    s.write_all(&codec.encode(&Frame::new(2, 0, ack)).unwrap()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), ClientConfig::default(), NetworkConfig::default());
+        let mut need_token = false;
+        for _ in 0..30 {
+            for r in driver.poll() {
+                if matches!(r, Reply::NeedToken) { need_token = true; }
+            }
+            if need_token { break; }
+        }
+        assert!(need_token);
+        driver.provide_token("tok");
+        let mut ready = false;
+        for _ in 0..50 {
+            for r in driver.poll() {
+                if matches!(r, Reply::Event(Event::StateChanged { state: 4 })) { ready = true; }
+            }
+            if ready { break; }
+        }
+        assert!(ready, "首次认证未到 Ready");
+
+        driver.network_changed();
+        let mut saw_disconnect = false;
+        let mut back_to_ready = false;
+        for _ in 0..80 {
+            for r in driver.poll() {
+                if let Reply::Event(Event::StateChanged { state }) = r {
+                    if state == 1 { saw_disconnect = true; }
+                    if state == 4 && saw_disconnect { back_to_ready = true; }
+                }
+            }
+            if back_to_ready { break; }
+        }
+        assert!(saw_disconnect, "切网应触发 Disconnected");
+        assert!(back_to_ready, "切网后应自动重连并重新 Ready");
+    }
 
     #[tokio::test]
     async fn auth_deadline_fires_and_closes() {

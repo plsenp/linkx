@@ -261,6 +261,108 @@ mod tests {
         assert!(back_to_ready, "切网后应自动重连并重新 Ready");
     }
 
+    fn spawn_gateway(
+        heartbeat_ack: bool,
+        pings_tx: std::sync::mpsc::Sender<u32>,
+    ) -> (std::sync::mpsc::Receiver<std::net::SocketAddr>, std::thread::JoinHandle<()>) {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(lis.local_addr().unwrap()).unwrap();
+                let (mut s, _) = lis.accept().await.unwrap();
+                let codec = Codec::gateway();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                // 等 AUTH。
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Ok((f, used)) = codec.decode(&buf) {
+                        assert_eq!(f.cmd, 1);
+                        buf.drain(..used);
+                        break;
+                    }
+                }
+                s.write_all(&codec.encode(&Frame::new(2, 0, vec![0x08, 42])).unwrap()).await.unwrap();
+                // 处理 PING;不心跳应答时保持沉默,让死链定时器触发。
+                let mut pings = 0u32;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                while tokio::time::Instant::now() < deadline {
+                    let n = match tokio::time::timeout(Duration::from_millis(120), s.read(&mut chunk)).await {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    };
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    loop {
+                        match codec.decode(&buf) {
+                            Ok((f, used)) => {
+                                buf.drain(..used);
+                                if f.cmd == 5 {
+                                    pings += 1;
+                                    if heartbeat_ack {
+                                        s.write_all(&codec.encode(&Frame::new(6, 0, Vec::new())).unwrap()).await.unwrap();
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = pings_tx.send(pings);
+            });
+        });
+        (addr_rx, handle)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_pings_and_keeps_link_alive() {
+        let (pings_tx, pings_rx) = std::sync::mpsc::channel();
+        let (addr_rx, server) = spawn_gateway(true, pings_tx);
+        let addr = addr_rx.recv().unwrap();
+        let mut session = linkx_core::session::SessionConfig::default();
+        session.heartbeat_ms = 80;
+        session.dead_ms = 2_000;
+        let cfg = ClientConfig { session, ..ClientConfig::default() };
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        // 等 NeedToken -> 给 token。
+        for _ in 0..30 {
+            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
+        }
+        driver.provide_token("tok");
+        let pings = pings_rx.recv_timeout(Duration::from_secs(2)).expect("server result");
+        server.join().unwrap();
+        assert!(pings >= 2, "心跳应至少发 2 次, got {pings}");
+    }
+
+    #[tokio::test]
+    async fn silence_triggers_dead_link_reconnect() {
+        let (pings_tx, _pings_rx) = std::sync::mpsc::channel();
+        let (addr_rx, server) = spawn_gateway(false, pings_tx);
+        let addr = addr_rx.recv().unwrap();
+        let mut session = linkx_core::session::SessionConfig::default();
+        session.heartbeat_ms = 80;
+        session.dead_ms = 200;
+        let cfg = ClientConfig { session, ..ClientConfig::default() };
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        for _ in 0..30 {
+            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
+        }
+        driver.provide_token("tok");
+        let mut disconnected = false;
+        for _ in 0..30 {
+            for r in driver.poll() {
+                if matches!(r, Reply::Event(Event::StateChanged { state: 1 })) { disconnected = true; }
+            }
+            if disconnected { break; }
+        }
+        server.join().unwrap();
+        assert!(disconnected, "无心跳应答时死链定时器应触发 Disconnected");
+    }
+
     #[tokio::test]
     async fn auth_deadline_fires_and_closes() {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();

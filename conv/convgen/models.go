@@ -35,6 +35,8 @@ type ConvOutbox struct {
 	Attempts int32
 	// 最近一次投递失败的原因。成功投递时清空
 	LastError string
+	// 投递成功后拿到的会话内 seq;0=尚未成功定序。用于重投时跳过重复 produce
+	Seq int64
 }
 
 type UserBan struct {

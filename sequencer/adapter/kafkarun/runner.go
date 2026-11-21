@@ -21,14 +21,24 @@ package kafkarun
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	seq "github.com/plsenp/linkx/sequencer"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
+
+// verifyTimeout 是启动时校验分区元数据的总时限。
+//
+// 它同时覆盖「topic 还没建出来」这种正常的上线时序:建 topic 与起服务
+// 通常是并行的,短暂重试比直接崩掉友好;但超过这个时限还看不到一致的分区
+// 数,就说明是配置问题,必须失败得响。
+const verifyTimeout = 20 * time.Second
 
 type Config struct {
 	Brokers        []string
@@ -37,7 +47,14 @@ type Config struct {
 	RawTopic       string
 	SeqTopic       string // 分区数必须与 RawTopic 相同(固定 64)
 	SessionTimeout time.Duration
-	Worker         seq.Config // 模板,Partition 由 Runner 填充
+	// Partitions 是期望的分区数;0 表示只校验 raw 与 kafka-seq 一致。
+	//
+	// 生产建议显式设置(与 migrations/0002_seed_partitions.sql 的 64 一致)。
+	// 为什么校验它:seq 的正确性依赖「一个 conv 只落一个分区」,而这条不变量
+	// 由分区键 + partitioner + 分区数共同决定。前两者是代码,最后一个是运维
+	// 状态 —— 它漂移时现有代码不会报错,只会安静地产生重复 seq。
+	Partitions int
+	Worker     seq.Config // 模板,Partition 由 Runner 填充
 }
 
 type Runner struct {
@@ -161,6 +178,99 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 	return r, nil
 }
 
+// errTopicUnavailable 表示 topic 还不存在或没有 leader。启动校验对它重试,
+// 对其他错误(权限、网络)立即失败 —— 后者等多久都不会变好。
+var errTopicUnavailable = errors.New("topic unavailable")
+
+// verifyPartitions 校验「一个 conv 只落一个分区」这条运维前提。
+//
+// 完整的不变量是:同一个 conv 的所有 raw 记录,必须由同一个分区、同一个
+// worker 按顺序处理。它由分区键(conv_id)+ partitioner + 分区数决定。
+// 前两者写在代码里、构建时固定;分区数在 Kafka 里,只有启动时才能看到。
+// 这条校验就是把「看不见的运维状态」变成「启动失败」。
+func (r *Runner) verifyPartitions(ctx context.Context) error {
+	cctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
+
+	var lastErr error
+	for {
+		raw, err := r.topicPartitions(cctx, r.cfg.RawTopic)
+		if err == nil {
+			var seqParts int
+			if seqParts, err = r.topicPartitions(cctx, r.cfg.SeqTopic); err == nil {
+				if cerr := checkPartitionCounts(raw, seqParts, r.cfg.Partitions); cerr != nil {
+					return cerr
+				}
+				r.log.Info("partition mapping verified",
+					"raw", r.cfg.RawTopic, "raw_partitions", raw,
+					"seq", r.cfg.SeqTopic, "seq_partitions", seqParts,
+					"expected", r.cfg.Partitions)
+				return nil
+			}
+		}
+		lastErr = err
+		if !errors.Is(err, errTopicUnavailable) {
+			return fmt.Errorf("verify partitions: %w", err)
+		}
+		select {
+		case <-cctx.Done():
+			return fmt.Errorf("verify partitions: %q/%q 在 %s 内不可用(topic 未创建或没有 leader): %w",
+				r.cfg.RawTopic, r.cfg.SeqTopic, verifyTimeout, lastErr)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// checkPartitionCounts 是纯函数:把「分区数不一致」的判定与 Kafka 调用分开,
+// 这样它可以在没有 broker 的环境里被钉住。
+func checkPartitionCounts(raw, seqParts, expected int) error {
+	if raw <= 0 || seqParts <= 0 {
+		return fmt.Errorf("partition metadata is empty: raw=%d seq=%d", raw, seqParts)
+	}
+	if raw != seqParts {
+		return fmt.Errorf("raw 与 kafka-seq 的分区数不一致: raw=%d seq=%d。"+
+			"两者必须相同,否则 ManualPartitioner 会把记录写进不存在的分区", raw, seqParts)
+	}
+	if expected > 0 && raw != expected {
+		return fmt.Errorf("分区数与配置不一致: topic=%d expected=%d。"+
+			"分区数决定 conv→分区的映射,变更会让同一个 conv 落到两个分区并产生重复 seq;"+
+			"要改分区数必须停写并重建 topic(见 docs/seq.md)", raw, expected)
+	}
+	return nil
+}
+
+// topicPartitions 用 Metadata 请求读一个 topic 的分区数。
+func (r *Runner) topicPartitions(ctx context.Context, topic string) (int, error) {
+	req := &kmsg.MetadataRequest{
+		Topics: []kmsg.MetadataRequestTopic{{Topic: kmsg.StringPtr(topic)}},
+	}
+	resp, err := r.cons.Request(ctx, req)
+	if err != nil {
+		return 0, fmt.Errorf("metadata %s: %w", topic, err)
+	}
+	md, ok := resp.(*kmsg.MetadataResponse)
+	if !ok {
+		return 0, fmt.Errorf("metadata %s: unexpected response type %T", topic, resp)
+	}
+	for _, t := range md.Topics {
+		if t.Topic == nil || *t.Topic != topic {
+			continue
+		}
+		if t.ErrorCode != 0 {
+			e := kerr.ErrorForCode(t.ErrorCode)
+			if errors.Is(e, kerr.UnknownTopicOrPartition) || errors.Is(e, kerr.LeaderNotAvailable) {
+				return 0, fmt.Errorf("%w: %s: %v", errTopicUnavailable, topic, e)
+			}
+			return 0, fmt.Errorf("metadata %s: %w", topic, e)
+		}
+		if len(t.Partitions) == 0 {
+			return 0, fmt.Errorf("%w: %s has no partitions", errTopicUnavailable, topic)
+		}
+		return len(t.Partitions), nil
+	}
+	return 0, fmt.Errorf("%w: %s missing from metadata response", errTopicUnavailable, topic)
+}
+
 // adjust 在 offset 拉取之后、开始消费之前调用(晚于 OnPartitionsAssigned):
 // 把起点覆盖为 PG 检查点。Claim 复用 onAssigned 已经创建的结果,
 // 若调用顺序与预期不同,这里会自己创建,两者拿到的是同一个 epoch。
@@ -264,6 +374,12 @@ func (r *Runner) fatal(err error) {
 // Run 是 poll 循环,阻塞到 ctx 取消或 client 被 Close。两种情况都返回 nil:
 // 退出原因不影响调用方 —— 分区归属由消费组决定,消费起点由 PG 检查点决定。
 func (r *Runner) Run(ctx context.Context) error {
+	// 开始消费前先校验分区映射的前提。这是整个 seq 方案唯一的「运维不变量」:
+	// 违反它不会在运行时立刻报错,只会安静地产生重复 seq,所以必须在最前面挡。
+	if err := r.verifyPartitions(ctx); err != nil {
+		return err
+	}
+
 	// 用子 ctx 管 resumeLoop:Run 无论是 ctx 取消还是 client 关闭退出,
 	// defer stop 都能让它停下来,不留孤儿 goroutine。
 	runCtx, stop := context.WithCancel(ctx)

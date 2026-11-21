@@ -26,12 +26,18 @@ type fakeStore struct {
 	ckptTs    int64
 	convs     map[string]int64
 	segs      []fakeSeg
+	evts      map[EventKey]int64
 	snaps     int
-	failAfter int // >=0:成功 failAfter 次后所有快照都返回错误(模拟 PG 故障)
+	failAfter int   // >=0:成功 failAfter 次后所有快照都返回错误(模拟 PG 故障)
+	snapErr   error // 非 nil 时快照直接返回它(模拟围栏/冲突)
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{convs: map[string]int64{}, failAfter: -1}
+	return &fakeStore{
+		convs:     map[string]int64{},
+		evts:      map[EventKey]int64{},
+		failAfter: -1,
+	}
 }
 
 func (f *fakeStore) Claim(_ context.Context, _ int32) (Claim, error) {
@@ -65,11 +71,32 @@ func (f *fakeStore) LoadDedupSegs(_ context.Context, _ int32, since int64) ([][]
 	return out, nil
 }
 
+func (f *fakeStore) LoadEventDedup(_ context.Context, keys []EventKey) (map[EventKey]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[EventKey]int64, len(keys))
+	for _, k := range keys {
+		if v, ok := f.evts[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) evtCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.evts)
+}
+
 func (f *fakeStore) Snapshot(_ context.Context, s Snapshot) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if s.Epoch != f.epoch {
 		return ErrFenced
+	}
+	if f.snapErr != nil {
+		return f.snapErr
 	}
 	if f.failAfter >= 0 && f.snaps >= f.failAfter {
 		return errors.New("pg unavailable")
@@ -80,6 +107,11 @@ func (f *fakeStore) Snapshot(_ context.Context, s Snapshot) error {
 	}
 	if len(s.DedupSeg) > 0 {
 		f.segs = append(f.segs, fakeSeg{maxTs: s.DedupMaxTs, data: s.DedupSeg})
+	}
+	for _, e := range s.EventDedup {
+		if _, ok := f.evts[e.Key]; !ok { // 与 SQL 的 ON CONFLICT DO NOTHING 对齐
+			f.evts[e.Key] = e.Seq
+		}
 	}
 	kept := f.segs[:0]
 	for _, sg := range f.segs {
@@ -98,6 +130,13 @@ func (f *fakeStore) convLast(id string) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.convs[id]
+}
+
+// setSnapErr 让快照直接返回指定错误(模拟 conv_seq 被另一个分区写过)。
+func (f *fakeStore) setSnapErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapErr = err
 }
 
 // setFailAfter:>=0 时,成功这么多次快照后所有快照都失败;-1 恢复正常。
@@ -452,6 +491,74 @@ func TestProduceFailureAbandonsWithoutSnapshot(t *testing.T) {
 	}
 	if rep.count() != 0 {
 		t.Fatal("must not reply with a seq that was never acked")
+	}
+}
+
+// conv_seq 被另一个分区写过,说明「一个 conv 只落一个分区」已被破坏。
+// 这不是可重试的 PG 抖动:必须放弃分区,让进程退出,而不是继续发号。
+func TestConvSeqConflictIsFatal(t *testing.T) {
+	st, rep := newFakeStore(), newFakeReplier()
+	st.setSnapErr(fmt.Errorf("%w: conv \"A\" cannot be written to partition 0", ErrConvSeqConflict))
+	w := newTestWorker(st, &fakeSink{}, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+	defer cancel()
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrConvSeqConflict) {
+			t.Fatalf("Run returned %v, want ErrConvSeqConflict", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not abandon on conv_seq conflict")
+	}
+}
+
+// 非用户记录(kind != "")在内存去重窗口过期后重投,必须拿回原 seq。
+//
+// 这是 outbox 无界重试的正确性依赖:一条事件投递成功但没被标记 sent,
+// 重投可能发生在数分钟之后,此时内存窗口早已过期;没有持久去重就会分配
+// 第二个 seq,时间线里出现两条同样的事件。
+func TestEventRetryOutsideWindowReusesDurableSeq(t *testing.T) {
+	st, sink, rep := newFakeStore(), &fakeSink{}, newFakeReplier()
+	// 窗口 100ms,便于用时间戳把它推远。
+	w := newTestWorker(st, sink, rep, 100*time.Millisecond)
+	cancel, _ := start(w)
+	defer cancel()
+
+	evt := func(off, ts int64, reply string) RawRecord {
+		return RawRecord{
+			Offset: off, TsMillis: ts, Conv: "A", Sender: "u1", ClientMsgID: "evt-7",
+			Kind: "conv_event", Reply: reply, Body: []byte("event"),
+		}
+	}
+
+	// 1) 事件首次投递 → seq 1
+	w.In() <- []RawRecord{evt(0, 1000, "r0")}
+	waitFor(t, 2*time.Second, "first event reply", func() bool { return rep.count() == 1 })
+	// 2) 等快照把持久去重写下去
+	waitFor(t, 2*time.Second, "event dedup persisted", func() bool { return st.evtCount() == 1 })
+
+	// 3) 用一条普通消息把时间包络推远,让窗口必然过期
+	w.In() <- []RawRecord{rec(1, 5000, "A", "u2", "m1")}
+	waitFor(t, 2*time.Second, "user message reply", func() bool { return rep.count() == 2 })
+
+	// 4) 重投同一个事件(ts 已超出窗口)
+	w.In() <- []RawRecord{evt(2, 5001, "r2")}
+	waitFor(t, 2*time.Second, "replay reply", func() bool { return rep.count() == 3 })
+
+	r, _ := rep.get("r2")
+	if r.Seq != 1 || !r.Duplicate {
+		t.Fatalf("durable dedup hit = %+v, want seq 1 dup", r)
+	}
+	// 不能再 emit 一条记录:持久去重命中必须在分配之前。
+	if n := len(sink.all()); n != 2 {
+		t.Fatalf("emitted %d records, want 2 (event + user message)", n)
+	}
+	// 只有非用户记录会被持久化。
+	if n := st.evtCount(); n != 1 {
+		t.Fatalf("persisted %d event dedup rows, want 1", n)
 	}
 }
 

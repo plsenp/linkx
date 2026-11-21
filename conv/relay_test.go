@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -19,19 +20,21 @@ import (
 
 // fakeOutbox 是内存版的 outbox。重试与幂等的验证不需要 PG。
 type fakeOutbox struct {
-	mu     sync.Mutex
-	rows   []conv.OutboxRow
-	sent   map[int64]int64
-	failed map[int64]string
+	mu      sync.Mutex
+	rows    []conv.OutboxRow
+	sent    map[int64]int64
+	sentSeq map[int64]int64
+	failed  map[int64]string
 
 	loadErr error
 }
 
 func newFakeOutbox(rows ...conv.OutboxRow) *fakeOutbox {
 	return &fakeOutbox{
-		rows:   rows,
-		sent:   make(map[int64]int64),
-		failed: make(map[int64]string),
+		rows:    rows,
+		sent:    make(map[int64]int64),
+		sentSeq: make(map[int64]int64),
+		failed:  make(map[int64]string),
 	}
 }
 
@@ -79,13 +82,14 @@ func (f *fakeOutbox) LoadUnsentOutboxByConv(_ context.Context, convID string, ba
 	return out, nil
 }
 
-func (f *fakeOutbox) MarkOutboxSent(_ context.Context, id int64, sentMS int64) (bool, error) {
+func (f *fakeOutbox) MarkOutboxSent(_ context.Context, id int64, sentMS int64, seq int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.sent[id]; ok {
 		return false, nil
 	}
 	f.sent[id] = sentMS
+	f.sentSeq[id] = seq
 	return true, nil
 }
 
@@ -118,6 +122,26 @@ func (f *fakeDeliverer) Send(_ context.Context, m deliver.Outbound) (deliver.Res
 		return deliver.Result{}, errors.New("deliver failed")
 	}
 	return deliver.Result{Seq: int64(len(f.calls))}, nil
+}
+
+// stuckDeliverer 一直阻塞到 ctx 取消:模拟 sequencer 挂掉后 Send 等不到 seq 回复。
+type stuckDeliverer struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *stuckDeliverer) Send(ctx context.Context, _ deliver.Outbound) (deliver.Result, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	<-ctx.Done()
+	return deliver.Result{}, ctx.Err()
+}
+
+func (s *stuckDeliverer) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
 }
 
 func eventPayload(t *testing.T, e *convv1.ConvEvent) []byte {
@@ -329,5 +353,128 @@ func TestDeliverPendingLeavesFailureForRelay(t *testing.T) {
 	}
 	if d.calls[0].Cmid != d.calls[1].Cmid {
 		t.Fatalf("redelivery changed cmid: %q vs %q", d.calls[0].Cmid, d.calls[1].Cmid)
+	}
+}
+
+// 单条投递卡住(seq 回复丢失)时,relay 必须按 DeliverTimeout 放弃本轮,
+// 不能永久停在第一条上 —— 那会让所有会话的事件都不再投递。
+func TestRelayStopsPassOnStuckDeliver(t *testing.T) {
+	mk := func(id int64) conv.OutboxRow {
+		evt := &convv1.ConvEvent{
+			Type:   convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED,
+			ConvId: "g:stuck", ActorUid: 1, TargetUid: 2,
+		}
+		return conv.OutboxRow{ID: id, ConvID: "g:stuck", Payload: eventPayload(t, evt)}
+	}
+	ob := newFakeOutbox(mk(31), mk(32))
+	d := &stuckDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store:          ob,
+		Deliver:        d,
+		Interval:       1,
+		DeliverTimeout: 30 * time.Millisecond,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	start := time.Now()
+	n := r.DrainOnce(context.Background())
+	elapsed := time.Since(start)
+
+	if n != 1 {
+		t.Fatalf("drained %d, want 1 (stop after first stuck delivery)", n)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DrainOnce took %s, deliver timeout did not apply", elapsed)
+	}
+	if _, ok := ob.sent[31]; ok {
+		t.Fatal("stuck delivery was marked sent")
+	}
+	if _, ok := ob.failed[31]; !ok {
+		t.Fatal("stuck delivery was not recorded as failure")
+	}
+	// 第一条卡住后不该继续试第二条:否则一轮的时间 = 记录数 × 超时。
+	if d.count() != 1 {
+		t.Fatalf("delivery attempted %d times, want 1", d.count())
+	}
+}
+
+// 永久失败(解不开的 payload)不能堵住后面的记录:标记后继续。
+func TestRelayContinuesAfterPermanentFailure(t *testing.T) {
+	evt := &convv1.ConvEvent{
+		Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_LEFT, ConvId: "g:poison", ActorUid: 3, TargetUid: 3,
+	}
+	ob := newFakeOutbox(
+		conv.OutboxRow{ID: 41, ConvID: "g:poison", Payload: []byte{0xff, 0xff}},
+		conv.OutboxRow{ID: 42, ConvID: "g:poison", Payload: eventPayload(t, evt)},
+	)
+	d := &fakeDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if n := r.DrainOnce(context.Background()); n != 2 {
+		t.Fatalf("drained %d, want 2", n)
+	}
+	if _, ok := ob.failed[41]; !ok {
+		t.Fatal("poison row was not recorded as failure")
+	}
+	if _, ok := ob.sent[42]; !ok {
+		t.Fatal("record after poison row was not delivered")
+	}
+	if len(d.calls) != 1 || d.calls[0].Cmid != conv.EventCmid(42) {
+		t.Fatalf("delivered %v, want only evt-42", d.calls)
+	}
+}
+
+// outbox 行已经记下 seq(上一次投递成功、但标记失败)→ 只补标记,不再 produce。
+//
+// 这是 L4 的第一层防御:避免重复 produce 把同一条事件送进 raw;
+// 第二层是 sequencer 的持久去重(跨窗口的重投拿回原 seq)。
+func TestRelaySkipsProduceWhenSeqKnown(t *testing.T) {
+	evt := &convv1.ConvEvent{
+		Type:   convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED,
+		ConvId: "g:known", ActorUid: 1, TargetUid: 2,
+	}
+	ob := newFakeOutbox(conv.OutboxRow{
+		ID: 51, ConvID: "g:known", Payload: eventPayload(t, evt), Seq: 7,
+	})
+	d := &fakeDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("drained %d, want 1", n)
+	}
+	if len(d.calls) != 0 {
+		t.Fatalf("delivered %d times, want 0 (seq already known)", len(d.calls))
+	}
+	if _, ok := ob.sent[51]; !ok {
+		t.Fatal("row with known seq was not marked sent")
+	}
+	if got := ob.sentSeq[51]; got != 7 {
+		t.Fatalf("recorded seq = %d, want 7", got)
+	}
+}
+
+// 首次投递成功时必须把 seq 记到 outbox 行上。
+func TestRelayPersistsAssignedSeq(t *testing.T) {
+	evt := &convv1.ConvEvent{
+		Type:   convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_LEFT,
+		ConvId: "g:persist", ActorUid: 3, TargetUid: 3,
+	}
+	ob := newFakeOutbox(conv.OutboxRow{ID: 52, ConvID: "g:persist", Payload: eventPayload(t, evt)})
+	d := &fakeDeliverer{} // 返回 Seq = 调用序号
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	r.DrainOnce(context.Background())
+	got, ok := ob.sentSeq[52]
+	if !ok || got != 1 {
+		t.Fatalf("persisted seq = %d (ok=%v), want 1", got, ok)
 	}
 }

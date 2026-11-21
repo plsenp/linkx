@@ -393,6 +393,9 @@ type OutboxRow struct {
 	Payload   []byte
 	CreatedTs int64
 	Attempts  int32
+	// Seq 是这条事件投递成功时拿到的会话内 seq;0 表示还没有定序过。
+	// relay 用它跳过重复 produce(见 relay.deliverOne)。
+	Seq int64
 }
 
 // LoadUnsentOutbox 取一批待投递的事件,按 id 升序。
@@ -410,6 +413,7 @@ func (s *Store) LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow,
 			Payload:   r.Payload,
 			CreatedTs: r.CreatedTs,
 			Attempts:  r.Attempts,
+			Seq:       r.Seq,
 		}
 	}
 	return out, nil
@@ -439,9 +443,12 @@ func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch
 	return out, nil
 }
 
-// MarkOutboxSent 标记投递成功。返回 false 表示它已经被别的实例标记过。
-func (s *Store) MarkOutboxSent(ctx context.Context, id int64, sentMS int64) (bool, error) {
-	n, err := s.q.MarkOutboxSent(ctx, convgen.MarkOutboxSentParams{SentTs: sentMS, ID: id})
+// MarkOutboxSent 标记投递成功,并记下拿到 seq。返回 false 表示它已经被别的实例标记过。
+//
+// seq 与 sent_ts 在同一个 UPDATE 里写:重投时如果看到 seq > 0,说明这条事件
+// 已经进过 raw/拿到过序号,不需要再 produce 一次。
+func (s *Store) MarkOutboxSent(ctx context.Context, id int64, sentMS int64, seq int64) (bool, error) {
+	n, err := s.q.MarkOutboxSent(ctx, convgen.MarkOutboxSentParams{SentTs: sentMS, Seq: seq, ID: id})
 	if err != nil {
 		return false, fmt.Errorf("conv: mark outbox sent %d: %w", id, err)
 	}

@@ -4,10 +4,16 @@
 
 package sqlcgen
 
+import (
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
 // 会话的最后分配 seq。会话活跃期删除行会导致 seq 回退,只能在下游确认会话终止后归档
 type ConvSeq struct {
 	ConvID  string
 	LastSeq int64
+	// 上一次写该行的 raw 分区号。NULL=迁移前的旧行;快照 upsert 用它检测「一个 conv 出现两个 writer」
+	Partition pgtype.Int4
 }
 
 type SeqCkpt struct {
@@ -27,4 +33,11 @@ type SeqDedupSeg struct {
 	MaxTs     int64
 	// 32 字节定长条目:key(16) | seq(8) | ts(8),大端;长度必须是 32 的倍数
 	Entries []byte
+}
+
+// kind != "" 记录的持久去重:跨过内存窗口的事件重试仍拿回原 seq
+type SeqEvtDedup struct {
+	Key         []byte
+	Seq         int64
+	AllocatedTs int64
 }

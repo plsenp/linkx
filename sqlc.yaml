@@ -6,6 +6,10 @@ sql:
     # 加进来 sqlc 会解析失败)。新增 migration 时按顺序追加到这里。
     schema:
       - "migrations/0001_init.sql"
+      # conv_seq.partition(0010)只被手写 SQL 使用,加进来是为了让 sqlc 的
+      # schema 与真实库结构保持一致 —— 否则下一个人从 sqlc 读列会读错。
+      - "migrations/0010_conv_seq_partition.sql"
+      - "migrations/0011_seq_evt_dedup.sql"
     queries:
       - "sequencer/adapter/pgstore/queries"
     gen:
@@ -25,6 +29,7 @@ sql:
       - "migrations/0003_conv.sql"
       - "migrations/0004_outbox.sql"
       - "migrations/0005_owner_unique.sql"
+      - "migrations/0012_outbox_seq.sql"
     queries:
       - "conv/queries"
     gen:

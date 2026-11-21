@@ -10,7 +10,7 @@ adapter/pgstore     seq.Store 的 PG 实现;查询在 queries/,sqlc 生成物在
 adapter/natsreply   回复 ingress 的 NATS 适配
 adapter/kafkarun    franz-go 接入:分区归属、Claim 钩子、poller、producer
 migrations/         PG 表结构与分区 seed
-cmd/sequencer       启动入口(尚未实现)
+cmd/sequencer       独立进程入口(形态 B);形态 A 内嵌在 cmd/core
 ```
 
 ## 验证状态
@@ -44,6 +44,10 @@ cmd/sequencer       启动入口(尚未实现)
 | 7 | raw offset 必须连续 | `handleBatch` 的 gap 检查 |
 | 8 | 去重命中规则只依赖记录自身时间戳 | `dedupTable.get`,使重放与首次处理一致 |
 | 9 | 去重窗口覆盖 produce 交付预算 | `Config.setDefaults`:`DedupWindow ≥ 2×DeliveryTimeout` |
+| 10 | 同一个 conv 只由一个分区处理;分区数固定,启动时校验 | `kafkarun.verifyPartitions`;`docs/seq.md` §4/I1 |
+| 11 | 同一个 conv 的 seq 不被两个分区写(分区漂移会被拒绝) | `pgstore.Snapshot` 的 `upsertConvSeq` WHERE 围栏 → `ErrConvSeqConflict` → 放弃分区 |
+| 12 | 等 seq 回复有上限,不能无限阻塞调用方 | `ingress.Config.ReplyTimeout`;relay 侧 `RelayConfig.DeliverTimeout` |
+| 13 | 非用户记录跨内存窗口重投仍拿回原 seq;已定序的 outbox 行不再 produce | `worker.prefetch` + `seq_evt_dedup`(migration 0011);`conv_outbox.seq`(0012)+ `relay.deliverOne` |
 
 ## franz-go 回调顺序(已按源码修正)
 
@@ -72,7 +76,10 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 ## 运维前置
 
 - raw:64 分区,`message.timestamp.type=LogAppendTime`,`cleanup.policy=delete`,保留 ≥72h,`min.insync.replicas=2`。
-- kafka-seq:分区数必须与 raw 相同(64),`min.insync.replicas=2`。分区数不一致时 produce 会失败,worker 会立刻放弃。
+- kafka-seq:分区数必须与 raw 相同(64),`min.insync.replicas=2`。**启动时会校验**(raw/seq 必须相等,
+  配置了 `partition_count` 时还必须等于它),不一致直接拒绝启动,而不是等 produce 失败。
+- 分区数**不允许在线变更**:它决定 conv→分区的映射,变更会产生重复 seq。完整约束与变更姿势见
+  [`docs/seq.md`](../docs/seq.md) 的「运维约束」。
 - 为 `seq_ckpt` 的 raw_offset 设置告警:停滞时间超过 1 分钟、或与 raw 末尾的差超过保留期的一半。
 - 监控:每分区的 raw consumer lag(同时作为 ingress 限流信号)、`Stats().SnapshotFailures`
   与距上次成功快照的时间、`Stats().Duplicates` 比例、`Stats().DedupEntries`、

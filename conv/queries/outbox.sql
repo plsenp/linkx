@@ -13,7 +13,7 @@ RETURNING id;
 -- name: LoadUnsentOutbox :many
 -- relay 的扫描。按 id 升序:同一会话的两次变更可能落在同一毫秒,
 -- id 是唯一能保证写入顺序的值。
-SELECT id, conv_id, kind, payload, created_ts, attempts
+SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
 WHERE sent_ts = 0
 ORDER BY id
@@ -25,7 +25,7 @@ LIMIT sqlc.arg(batch);
 -- 为什么不是只推刚写的那一条:如果上一次的投递失败了(留给 relay 兜底),
 -- 这次只推新的,新事件就会先于旧事件进入时间线。按 id 升序推整批,
 -- 同会话的顺序由 outbox id 保证。
-SELECT id, conv_id, kind, payload, created_ts, attempts
+SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
 WHERE sent_ts = 0 AND conv_id = sqlc.arg(conv_id)
 ORDER BY id
@@ -34,8 +34,10 @@ LIMIT sqlc.arg(batch);
 -- name: MarkOutboxSent :execrows
 -- 带 sent_ts = 0 条件:并发的两个 relay 实例不会互相覆盖时间戳,
 -- 后到的那个返回 0 行,什么也不改。
+--
+-- seq 是投递成功时拿到的会话内序号,记下来之后重投可以跳过 produce。
 UPDATE conv_outbox
-SET sent_ts = sqlc.arg(sent_ts), attempts = attempts + 1, last_error = ''
+SET sent_ts = sqlc.arg(sent_ts), seq = sqlc.arg(seq), attempts = attempts + 1, last_error = ''
 WHERE id = sqlc.arg(id) AND sent_ts = 0;
 
 -- name: MarkOutboxFailed :exec

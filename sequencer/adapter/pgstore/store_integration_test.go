@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	schemaDDL  = "../../../migrations/0001_init.sql"
-	schemaSeed = "../../../migrations/0002_seed_partitions.sql"
+	schemaDDL              = "../../../migrations/0001_init.sql"
+	schemaSeed             = "../../../migrations/0002_seed_partitions.sql"
+	schemaConvSeqPartition = "../../../migrations/0010_conv_seq_partition.sql"
+	schemaEvtDedup         = "../../../migrations/0011_seq_evt_dedup.sql"
 )
 
 func testPool(t *testing.T) *pgxpool.Pool {
@@ -61,7 +63,7 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 			t.Fatalf("exec: %v\n%s", err, sql)
 		}
 	}
-	for _, f := range []string{schemaDDL} {
+	for _, f := range []string{schemaDDL, schemaConvSeqPartition, schemaEvtDedup} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)
@@ -69,7 +71,7 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 		exec(string(b))
 	}
 	// 清空并重置,让用例之间互不影响。
-	exec("TRUNCATE seq_dedup_seg, conv_seq, seq_ckpt")
+	exec("TRUNCATE seq_dedup_seg, conv_seq, seq_ckpt, seq_evt_dedup")
 	b, err := os.ReadFile(schemaSeed)
 	if err != nil {
 		t.Fatalf("read %s: %v", schemaSeed, err)
@@ -230,5 +232,121 @@ func TestStoreDedupSegsWindowFilter(t *testing.T) {
 	}
 	if len(all) != 2 {
 		t.Fatalf("since=0 returned %d segs, want 2", len(all))
+	}
+}
+
+// 同一个 conv 的 seq 只能由一个 raw 分区写。这个用例钉住 0010 的围栏:
+// 另一个分区来写同一个 conv 必须报 ErrConvSeqConflict,而不是静默覆盖。
+func TestStoreSnapshotRejectsConvSeqFromAnotherPartition(t *testing.T) {
+	pool := testPool(t)
+	resetSchema(t, pool)
+	st := New(pool)
+	ctx := context.Background()
+
+	c0, err := st.Claim(ctx, 0)
+	if err != nil {
+		t.Fatalf("claim 0: %v", err)
+	}
+	c1, err := st.Claim(ctx, 1)
+	if err != nil {
+		t.Fatalf("claim 1: %v", err)
+	}
+
+	snap := func(part int32, epoch, rawOff int64, last int64) seq.Snapshot {
+		return seq.Snapshot{
+			Partition: part, Epoch: epoch, RawOffset: rawOff, RawTs: rawOff * 1000,
+			Convs: []seq.ConvSeq{{ID: "g:conflict", Last: last}},
+		}
+	}
+
+	if err := st.Snapshot(ctx, snap(0, c0.Epoch, 1, 1)); err != nil {
+		t.Fatalf("first snapshot: %v", err)
+	}
+
+	// 分区 1 来写同一个 conv:模拟分区映射漂移(改分区数/换 partitioner)。
+	err = st.Snapshot(ctx, snap(1, c1.Epoch, 1, 2))
+	if !errors.Is(err, seq.ErrConvSeqConflict) {
+		t.Fatalf("cross-partition snapshot err = %v, want ErrConvSeqConflict", err)
+	}
+
+	// 冲突事务整体回滚:检查点不能被推进。
+	ck, err := st.Claim(ctx, 1)
+	if err != nil {
+		t.Fatalf("re-claim 1: %v", err)
+	}
+	if ck.RawOffset != 0 {
+		t.Fatalf("partition 1 checkpoint advanced to %d after a rejected snapshot", ck.RawOffset)
+	}
+
+	// 同一分区内 last_seq 回退同样必须被拒绝:那说明本实例的内存状态比库旧。
+	err = st.Snapshot(ctx, snap(0, c0.Epoch, 1, 1))
+	if err != nil {
+		t.Fatalf("same-value snapshot should be idempotent: %v", err)
+	}
+	err = st.Snapshot(ctx, snap(0, c0.Epoch, 2, 0))
+	if !errors.Is(err, seq.ErrConvSeqConflict) {
+		t.Fatalf("regressing snapshot err = %v, want ErrConvSeqConflict", err)
+	}
+}
+
+// 非用户记录的持久去重:写入、批量读回、保留期清理、以及 ON CONFLICT 不复写。
+func TestStoreEventDedupPersistLoadAndPrune(t *testing.T) {
+	pool := testPool(t)
+	resetSchema(t, pool)
+	st := New(pool)
+	ctx := context.Background()
+
+	claim, err := st.Claim(ctx, 0)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	key := seq.EventKey{0x01, 0x02, 0x03}
+	other := seq.EventKey{0x09, 0x08, 0x07}
+	snap := func(rawOff, rawTs, pruneBefore int64, events []seq.EventDedup) seq.Snapshot {
+		return seq.Snapshot{
+			Partition: 0, Epoch: claim.Epoch,
+			RawOffset: rawOff, RawTs: rawTs,
+			EvtPruneBefore: pruneBefore,
+			EventDedup:     events,
+		}
+	}
+
+	if err := st.Snapshot(ctx, snap(1, 1000, 500,
+		[]seq.EventDedup{{Key: key, Seq: 7, Ts: 1000}})); err != nil {
+		t.Fatalf("snapshot 1: %v", err)
+	}
+
+	got, err := st.LoadEventDedup(ctx, []seq.EventKey{key, other})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got[key] != 7 {
+		t.Fatalf("key seq = %d, want 7", got[key])
+	}
+	if _, ok := got[other]; ok {
+		t.Fatal("unknown key returned")
+	}
+
+	// 同一 key 再写一个不同的 seq:ON CONFLICT DO NOTHING,保留最早的值。
+	if err := st.Snapshot(ctx, snap(2, 2000, 2001,
+		[]seq.EventDedup{{Key: key, Seq: 99, Ts: 2000}})); err != nil {
+		t.Fatalf("snapshot 2: %v", err)
+	}
+	got, err = st.LoadEventDedup(ctx, []seq.EventKey{key})
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got[key] != 7 {
+		t.Fatalf("key seq after conflict = %d, want 7 (first wins)", got[key])
+	}
+
+	// prune:第二次快照的 EvtPruneBefore=2001 已经把 1000 的行删掉。
+	got, err = st.LoadEventDedup(ctx, []seq.EventKey{key})
+	if err != nil {
+		t.Fatalf("reload after prune: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("pruned row still visible: %v", got)
 	}
 }

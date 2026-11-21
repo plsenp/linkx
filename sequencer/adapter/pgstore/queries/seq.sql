@@ -43,3 +43,13 @@ ON CONFLICT DO NOTHING;
 -- 删掉整段都早于窗口的条目:max_ts < before 意味着段内所有 ts 都不可能再命中。
 DELETE FROM seq_dedup_seg
 WHERE partition = sqlc.arg(partition) AND max_ts < sqlc.arg(before_ts);
+
+-- name: LoadEventDedup :many
+-- 批量查非用户记录的持久去重键。key 是 sha256(conv,sender,cmid) 前 16 字节,
+-- 与内存去重表同一个推导 —— 命中即返回原 seq,不再分配。
+SELECT key, seq FROM seq_evt_dedup
+WHERE key = ANY(sqlc.arg(keys)::bytea[]);
+
+-- name: PruneEventDedup :execrows
+-- 按保留期清理。保留期必须大于 outbox 的重试地平线,见 migrations/0011。
+DELETE FROM seq_evt_dedup WHERE allocated_ts < sqlc.arg(before_ts);

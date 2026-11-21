@@ -42,7 +42,7 @@ func (q *Queries) InsertOutbox(ctx context.Context, arg InsertOutboxParams) (int
 }
 
 const loadUnsentOutbox = `-- name: LoadUnsentOutbox :many
-SELECT id, conv_id, kind, payload, created_ts, attempts
+SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
 WHERE sent_ts = 0
 ORDER BY id
@@ -56,6 +56,7 @@ type LoadUnsentOutboxRow struct {
 	Payload   []byte
 	CreatedTs int64
 	Attempts  int32
+	Seq       int64
 }
 
 // relay 的扫描。按 id 升序:同一会话的两次变更可能落在同一毫秒,
@@ -76,6 +77,7 @@ func (q *Queries) LoadUnsentOutbox(ctx context.Context, batch int32) ([]LoadUnse
 			&i.Payload,
 			&i.CreatedTs,
 			&i.Attempts,
+			&i.Seq,
 		); err != nil {
 			return nil, err
 		}
@@ -88,7 +90,7 @@ func (q *Queries) LoadUnsentOutbox(ctx context.Context, batch int32) ([]LoadUnse
 }
 
 const loadUnsentOutboxByConv = `-- name: LoadUnsentOutboxByConv :many
-SELECT id, conv_id, kind, payload, created_ts, attempts
+SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
 WHERE sent_ts = 0 AND conv_id = $1
 ORDER BY id
@@ -107,6 +109,7 @@ type LoadUnsentOutboxByConvRow struct {
 	Payload   []byte
 	CreatedTs int64
 	Attempts  int32
+	Seq       int64
 }
 
 // 同步投递用:管理接口在返回前把「这个会话所有未投递的记录」一次推完。
@@ -130,6 +133,7 @@ func (q *Queries) LoadUnsentOutboxByConv(ctx context.Context, arg LoadUnsentOutb
 			&i.Payload,
 			&i.CreatedTs,
 			&i.Attempts,
+			&i.Seq,
 		); err != nil {
 			return nil, err
 		}
@@ -159,19 +163,22 @@ func (q *Queries) MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedPara
 
 const markOutboxSent = `-- name: MarkOutboxSent :execrows
 UPDATE conv_outbox
-SET sent_ts = $1, attempts = attempts + 1, last_error = ''
-WHERE id = $2 AND sent_ts = 0
+SET sent_ts = $1, seq = $2, attempts = attempts + 1, last_error = ''
+WHERE id = $3 AND sent_ts = 0
 `
 
 type MarkOutboxSentParams struct {
 	SentTs int64
+	Seq    int64
 	ID     int64
 }
 
 // 带 sent_ts = 0 条件:并发的两个 relay 实例不会互相覆盖时间戳,
 // 后到的那个返回 0 行,什么也不改。
+//
+// seq 是投递成功时拿到的会话内序号,记下来之后重投可以跳过 produce。
 func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markOutboxSent, arg.SentTs, arg.ID)
+	result, err := q.db.Exec(ctx, markOutboxSent, arg.SentTs, arg.Seq, arg.ID)
 	if err != nil {
 		return 0, err
 	}

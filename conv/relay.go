@@ -29,7 +29,7 @@ type OutboxStore interface {
 	// id 是唯一能保证写入顺序的值,同一会话的两次变更可能落在同一毫秒。
 	LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow, error)
 	LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error)
-	MarkOutboxSent(ctx context.Context, id int64, sentMS int64) (bool, error)
+	MarkOutboxSent(ctx context.Context, id int64, sentMS int64, seq int64) (bool, error)
 	MarkOutboxFailed(ctx context.Context, id int64, reason string) error
 	PruneOutbox(ctx context.Context, beforeMS int64) (int64, error)
 }
@@ -45,7 +45,14 @@ type RelayConfig struct {
 	// Retain 是已投递记录的保留期,默认 24h。至少要覆盖「最慢的一次补投」,
 	// 否则一条长期失败的记录刚成功就被 prune 掉了。
 	Retain time.Duration
-	Logger *slog.Logger
+	// DeliverTimeout 是单条记录投递的上限,默认 3s。
+	//
+	// 它是 relay 的「不死锁」保证:Run 用的是进程级 ctx(没有 deadline),
+	// 如果 Deliverer 卡在等 seq 回复上(sequencer 挂了、NATS 丢了回复),
+	// 没有这个上限,整个 relay 会永久停在这一条上,所有会话的事件都不再投递。
+	// 超时按失败处理(记录留在 outbox,下一轮重试),下一轮从同一条开始。
+	DeliverTimeout time.Duration
+	Logger         *slog.Logger
 }
 
 // Relay 把 outbox 里的事件投递到 raw。
@@ -58,12 +65,13 @@ type RelayConfig struct {
 // sequencer 都只会分配一个 seq。所以「投递成功但标记失败」只会导致
 // 一次多余的重投,不会产生两条消息。
 type Relay struct {
-	st       OutboxStore
-	d        Deliverer
-	interval time.Duration
-	batch    int32
-	retain   time.Duration
-	log      *slog.Logger
+	st             OutboxStore
+	d              Deliverer
+	interval       time.Duration
+	batch          int32
+	retain         time.Duration
+	deliverTimeout time.Duration
+	log            *slog.Logger
 }
 
 func NewRelay(cfg RelayConfig) *Relay {
@@ -76,16 +84,20 @@ func NewRelay(cfg RelayConfig) *Relay {
 	if cfg.Retain <= 0 {
 		cfg.Retain = 24 * time.Hour
 	}
+	if cfg.DeliverTimeout <= 0 {
+		cfg.DeliverTimeout = 3 * time.Second
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Relay{
-		st:       cfg.Store,
-		d:        cfg.Deliver,
-		interval: cfg.Interval,
-		batch:    cfg.Batch,
-		retain:   cfg.Retain,
-		log:      cfg.Logger,
+		st:             cfg.Store,
+		d:              cfg.Deliver,
+		interval:       cfg.Interval,
+		batch:          cfg.Batch,
+		retain:         cfg.Retain,
+		deliverTimeout: cfg.DeliverTimeout,
+		log:            cfg.Logger,
 	}
 }
 
@@ -154,8 +166,13 @@ func (r *Relay) DeliverPending(ctx context.Context, convID string) int {
 		if ctx.Err() != nil {
 			return n
 		}
-		r.deliverOne(ctx, row)
 		n++
+		if r.deliverOne(ctx, row) == deliverStop {
+			// 传输层故障:后面的记录大概率同因,留给下一轮。
+			// 不能在这一轮继续硬试 —— 每条都要等满 DeliverTimeout,
+			// 一个 200 条的批次会变成十分钟。
+			return n
+		}
 	}
 	return n
 }
@@ -180,8 +197,12 @@ func (r *Relay) drain(ctx context.Context, shutdown bool) int {
 			if ctx.Err() != nil {
 				return n
 			}
-			r.deliverOne(ctx, row)
 			n++
+			if r.deliverOne(ctx, row) == deliverStop {
+				// 一条都投不动时不必把整批都试一遍(每条都要等满超时)。
+				// 下一轮从同一条开始,顺序不变。
+				return n
+			}
 		}
 
 		if shutdown || len(rows) < int(r.batch) {
@@ -190,7 +211,21 @@ func (r *Relay) drain(ctx context.Context, shutdown bool) int {
 	}
 }
 
-func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) {
+// deliverOutcome 决定本轮扫描是否继续。
+//
+// 两类失败必须分开处置:
+//   - 永久失败(payload 解不开):重试也不会好,标记后继续下一条,
+//     否则一条坏记录会把整个 outbox 堵死;
+//   - 传输失败(produce/等 seq 超时):后面的记录大概率同因,本轮直接停,
+//     否则每条都要等满 DeliverTimeout,积压时一轮能跑十分钟。
+type deliverOutcome int
+
+const (
+	deliverContinue deliverOutcome = iota // 本条处理完,继续下一条
+	deliverStop                           // 传输层故障,本轮到此为止
+)
+
+func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) deliverOutcome {
 	evt := &convv1.ConvEvent{}
 	if err := proto.Unmarshal(row.Payload, evt); err != nil {
 		// payload 是我们自己刚写进 outbox 的,解不开说明写入逻辑有 bug。
@@ -198,27 +233,56 @@ func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) {
 		r.log.Error("outbox payload undecodable",
 			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts, "err", err)
 		r.fail(ctx, row.ID, err.Error())
-		return
+		return deliverContinue
 	}
 
-	_, err := r.d.Send(ctx, deliver.Outbound{
+	// 已经定序过(投递成功过、但标记 sent 时失败):只需要补一次标记,
+	// 绝不能重新 produce —— 否则同一个 cmid 在持久去重窗口外会拿到第二个 seq。
+	if row.Seq > 0 {
+		if err := r.markSent(ctx, row.ID, row.Seq); err != nil {
+			r.log.Warn("outbox re-mark failed, will retry", "id", row.ID, "seq", row.Seq, "err", err)
+		}
+		return deliverContinue
+	}
+
+	// 单条投递必须有上限:调用方(Relay.Run)传的是进程级 ctx,没有 deadline。
+	// 没有这一层,sequencer 挂掉时 Send 会永远等 seq 回复,整个 relay 停摆。
+	dctx, cancel := context.WithTimeout(ctx, r.deliverTimeout)
+	res, err := r.d.Send(dctx, deliver.Outbound{
 		Kind:   deliver.KindConvEvent,
 		Conv:   row.ConvID,
 		Sender: strconv.FormatInt(evt.GetActorUid(), 10),
 		Cmid:   EventCmid(row.ID),
 		Body:   row.Payload,
 	})
+	cancel()
 	if err != nil {
-		r.log.Warn("outbox delivery failed, will retry",
-			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts, "err", err)
+		// 调用方的 ctx 已取消(关停)不算故障,不刷日志。
+		if ctx.Err() == nil {
+			r.log.Warn("outbox delivery failed, will retry",
+				"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts,
+				"timeout", r.deliverTimeout, "err", err)
+		}
 		r.fail(ctx, row.ID, err.Error())
-		return
+		return deliverStop
 	}
 
-	if _, err := r.st.MarkOutboxSent(ctx, row.ID, time.Now().UnixMilli()); err != nil {
+	// 标记成功用独立 ctx:Send 已经成功,不能因为 dctx 刚好到期就漏标。
+	// 把 seq 一起记下来:下一次重投(如果标记失败)就能跳过 produce。
+	if err := r.markSent(ctx, row.ID, res.Seq); err != nil {
 		// 消息已经进了 raw。标记失败只会让它重投一次,幂等,不是故障。
-		r.log.Warn("outbox mark-sent failed, will redeliver", "id", row.ID, "err", err)
+		r.log.Warn("outbox mark-sent failed, will redeliver", "id", row.ID, "seq", res.Seq, "err", err)
 	}
+	return deliverContinue
+}
+
+// markSent 记投递结果。用独立 ctx:调用方 ctx 可能正好到期(超时就是失败原因),
+// 拿它写库会立刻再失败一次。
+func (r *Relay) markSent(ctx context.Context, id, seq int64) error {
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_, err := r.st.MarkOutboxSent(mctx, id, time.Now().UnixMilli(), seq)
+	return err
 }
 
 func (r *Relay) fail(ctx context.Context, id int64, reason string) {

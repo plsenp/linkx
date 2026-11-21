@@ -196,12 +196,12 @@ func TestOutboxMarkSentRemovesFromQueue(t *testing.T) {
 		t.Fatalf("unsent = %d rows, err=%v; want 1", len(rows), err)
 	}
 
-	changed, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli())
+	changed, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli(), 1)
 	if err != nil || !changed {
 		t.Fatalf("mark sent: changed=%v err=%v", changed, err)
 	}
 	// 再标一次返回 false:并发的另一个 relay 实例不会覆盖时间戳。
-	if changed, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli()); err != nil || changed {
+	if changed, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli(), 1); err != nil || changed {
 		t.Fatalf("second mark: changed=%v err=%v, want false/nil", changed, err)
 	}
 
@@ -232,7 +232,7 @@ func TestOutboxPrune(t *testing.T) {
 		t.Fatalf("unsent = %d, err=%v", len(rows), err)
 	}
 	// 只标第一条。
-	if _, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli()); err != nil {
+	if _, err := h.st.MarkOutboxSent(ctx, rows[0].ID, time.Now().UnixMilli(), 1); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
 

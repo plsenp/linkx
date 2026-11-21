@@ -12,6 +12,16 @@ import (
 // ErrFenced 表示 PG 中该分区的 epoch 已被更新的 owner 推进,本实例必须放弃该分区。
 var ErrFenced = errors.New("sequencer: partition fenced by newer epoch")
 
+// ErrConvSeqConflict 表示快照发现同一个会话的 seq 被**另一个分区**写过。
+//
+// 这不该发生:同一个 conv 的 raw 记录只可能落在同一个分区。出现它说明
+// 「一个 conv → 一个分区」这条不变量已被破坏 —— 改了分区数、换了 partitioner、
+// 或有人手工重建了 topic。此时本实例的内存状态与库里的真实状态已经分叉,
+// 继续跑只会产生第二套 seq(重复 seq = 消息身份冲突,下游去重会静默吞掉一条)。
+//
+// 所以它和 ErrFenced 同一档:不是可重试的 PG 抖动,而是必须放弃分区的致命错误。
+var ErrConvSeqConflict = errors.New("sequencer: conv_seq written by another partition")
+
 // 记录头约定。raw 与 kafka-seq 的消费方(ingress / store / push)共用这些常量。
 const (
 	HdrSender      = "sender"  // raw:发送者 uid
@@ -86,6 +96,22 @@ type ConvSeq struct {
 	Last int64
 }
 
+// EventKey 是非用户记录(kind != "")的持久去重键:sha256(conv,sender,cmid) 前 16 字节。
+//
+// 与内存去重表用同一个推导,所以「内存窗口」和「持久映射」不会出现两套键。
+type EventKey [16]byte
+
+// EventDedup 是一条「已分配过 seq 的非用户记录」的持久映射。
+//
+// 它解决的是 outbox 的无界重试:内存去重只保留一个时间窗(默认 5 分钟),
+// 而一条投递成功但没被标记 sent 的事件可能几分钟后才重投;没有这张表,
+// 重投会拿到第二个 seq,时间线里出现两条同样的事件。
+type EventDedup struct {
+	Key EventKey
+	Seq int64
+	Ts  int64 // 分配时的时间包络,用于按保留期清理
+}
+
 // Snapshot 是一个一致的检查点:它描述 RawOffset 处的完整状态,
 // 并且 RawOffset 之前的所有输出都已经被 kafka-seq 确认。
 type Snapshot struct {
@@ -97,6 +123,11 @@ type Snapshot struct {
 	DedupSeg    []byte    // 自上次快照以来新增的去重条目(编码后),可空
 	DedupMaxTs  int64
 	PruneBefore int64 // 可以删除 max_ts 小于该值的旧去重段
+
+	// EventDedup 是自上次快照以来新分配 seq 的非用户记录,写入持久去重表。
+	EventDedup []EventDedup
+	// EvtPruneBefore 是持久去重表的保留期下界:allocated_ts 小于它的行可以删。
+	EvtPruneBefore int64
 }
 
 type Store interface {
@@ -106,6 +137,8 @@ type Store interface {
 	LoadConvSeq(ctx context.Context, ids []string) (map[string]int64, error)
 	// LoadDedupSegs 返回 max_ts >= sinceTs 的去重段,按 end_offset 升序。
 	LoadDedupSegs(ctx context.Context, partition int32, sinceTs int64) ([][]byte, error)
+	// LoadEventDedup 批量查非用户记录的持久去重键;缺失的键不在结果里。
+	LoadEventDedup(ctx context.Context, keys []EventKey) (map[EventKey]int64, error)
 	// Snapshot 在一个事务内:CAS 推进检查点(epoch 不符返回 ErrFenced)、
 	// upsert conv_seq、写入去重段、清理旧段。
 	Snapshot(ctx context.Context, s Snapshot) error

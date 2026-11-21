@@ -36,16 +36,23 @@ type Config struct {
 	// ProduceTimeout 是单条记录从发出到 broker 确认的上限。
 	// 与 sequencer 的 DeliveryTimeout 无关:那是 sequencer 写 kafka-seq 的预算。
 	ProduceTimeout time.Duration
-	Logger         *slog.Logger
+	// ReplyTimeout 是 produce 成功后**等 sequencer 回复 seq** 的上限,默认 5s。
+	//
+	// 没有它时,Send 只等调用方的 ctx:relay 这类用进程级 ctx 的调用方会
+	// 永远挂在一个丢失的回复上(sequencer 挂了就是这样),整个 outbox 停摆。
+	// 它是「无法确定是否已分配 seq」的判定时限,不是失败时限 —— 超时后
+	// 调用方应当重发同一个 cmid,命中去重拿回原 seq。
+	ReplyTimeout time.Duration
+	Logger       *slog.Logger
 }
 
 type Ingress struct {
-	prod    *kgo.Client
-	nc      *nats.Conn
-	sub     *nats.Subscription
-	prefix  string
-	timeout time.Duration
-	log     *slog.Logger
+	prod     *kgo.Client
+	nc       *nats.Conn
+	sub      *nats.Subscription
+	prefix   string
+	replyTmo time.Duration
+	log      *slog.Logger
 
 	mu      sync.Mutex
 	waiters map[string]chan deliver.Result
@@ -66,6 +73,9 @@ func New(cfg Config) (*Ingress, error) {
 	}
 	if cfg.ProduceTimeout <= 0 {
 		cfg.ProduceTimeout = 10 * time.Second
+	}
+	if cfg.ReplyTimeout <= 0 {
+		cfg.ReplyTimeout = 5 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -96,12 +106,12 @@ func New(cfg Config) (*Ingress, error) {
 	}
 
 	i := &Ingress{
-		prod:    prod,
-		nc:      nc,
-		prefix:  nats.NewInbox(),
-		timeout: cfg.ProduceTimeout,
-		log:     cfg.Logger,
-		waiters: make(map[string]chan deliver.Result),
+		prod:     prod,
+		nc:       nc,
+		prefix:   nats.NewInbox(),
+		replyTmo: cfg.ReplyTimeout,
+		log:      cfg.Logger,
+		waiters:  make(map[string]chan deliver.Result),
 	}
 	// 通配订阅:所有回复都形如 <prefix>.<id>。
 	sub, err := nc.Subscribe(i.prefix+".*", i.onReply)
@@ -153,6 +163,32 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 		return deliver.Result{}, fmt.Errorf("ingress: produce: %w", err)
 	}
 
+	// produce 与等回复分开计时:produce 有 broker 的 RecordDeliveryTimeout,
+	// 而等回复必须有自己的上限 —— 记录可能已经进了 raw,但 sequencer 挂了/
+	// NATS 丢了回复,此时不能无限等下去(否则一个丢回复就永久阻塞调用方)。
+	rctx, cancel := context.WithTimeout(ctx, i.replyTmo)
+	defer cancel()
+	r, err := i.awaitReply(rctx, ch)
+	if err != nil {
+		// 区分「调用方取消」与「等回复超时」:前者是关停/调用方放弃,
+		// 后者是要让调用方知道「消息可能已进 raw,重发要带同一个 cmid」。
+		if ctx.Err() != nil {
+			return deliver.Result{}, ctx.Err()
+		}
+		return deliver.Result{}, fmt.Errorf("%w (reply timeout %s): %v", ErrReplyTimeout, i.replyTmo, err)
+	}
+	return r, nil
+}
+
+// ErrReplyTimeout 表示 produce 成功了,但在 ReplyTimeout 内没有等到 seq 回复。
+//
+// 它**不表示发送失败**:记录可能已经在 raw 里、甚至已经拿到 seq,只是回复
+// 没回来。调用方必须重发同一个 cmid —— sequencer 按 cmid 去重,重发不会
+// 产生第二条消息。
+var ErrReplyTimeout = errors.New("ingress: seq reply timeout")
+
+// awaitReply 只做等待,便于在没有 Kafka/NATS 的单测里钉住超时行为。
+func (i *Ingress) awaitReply(ctx context.Context, ch <-chan deliver.Result) (deliver.Result, error) {
 	select {
 	case r := <-ch:
 		return r, nil

@@ -86,6 +86,7 @@ func run(path string) error {
 		InstanceID:     cfg.InstanceID,
 		RawTopic:       cfg.RawTopic,
 		SeqTopic:       cfg.SeqTopic,
+		Partitions:     cfg.PartitionCount,
 		SessionTimeout: cfg.SessionTimeout.Std(),
 		Worker: seq.Config{
 			DedupWindow:      cfg.Sequencer.DedupWindow.Std(),
@@ -94,6 +95,7 @@ func run(path string) error {
 			PersistTimeout:   cfg.Sequencer.PersistTimeout.Std(),
 			MaxConvs:         cfg.Sequencer.MaxConvs,
 			QueueBatches:     cfg.Sequencer.QueueBatches,
+			EventDedupRetain: cfg.Sequencer.EventDedupRetain.Std(),
 			Logger:           log,
 		},
 	}, pgstore.New(pool), natsreply.New(nc), log)
@@ -160,6 +162,9 @@ type config struct {
 	SeqTopic      string   `json:"seq_topic"`
 	ConsumerGroup string   `json:"consumer_group"`
 	InstanceID    string   `json:"instance_id"`
+	// PartitionCount 是 raw/kafka-seq 的分区数,必须与 topic 实际分区数、
+	// migrations/0002_seed_partitions.sql 的 seed 行数一致。启动时校验。
+	PartitionCount int `json:"partition_count"`
 
 	SessionTimeout  appconfig.Duration `json:"session_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
@@ -172,6 +177,10 @@ type config struct {
 		PersistTimeout   appconfig.Duration `json:"persist_timeout"`
 		MaxConvs         int                `json:"max_convs"`
 		QueueBatches     int                `json:"queue_batches"`
+		// EventDedupRetain 是事件持久去重表的保留期,默认 7 天。
+		// 必须大于 outbox 的重试地平线(默认 24h),否则积压超过保留期的事件
+		// 重投会拿到第二个 seq。配合 seq_evt_dedup 表使用。
+		EventDedupRetain appconfig.Duration `json:"event_dedup_retain"`
 	} `json:"sequencer"`
 }
 
@@ -187,6 +196,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.ConsumerGroup == "" {
 		c.ConsumerGroup = "linkx-sequencer"
+	}
+	if c.PartitionCount <= 0 {
+		c.PartitionCount = 64
 	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)
@@ -211,6 +223,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.Sequencer.QueueBatches <= 0 {
 		c.Sequencer.QueueBatches = 256
+	}
+	if c.Sequencer.EventDedupRetain <= 0 {
+		c.Sequencer.EventDedupRetain = appconfig.Duration(7 * 24 * time.Hour)
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

@@ -22,6 +22,14 @@ type Config struct {
 	PersistTimeout   time.Duration // 单次 PG 快照事务时限,默认 15s
 	MaxConvs         int           // 内存中会话状态上限,默认 1<<20
 	QueueBatches     int           // poller 到 worker 的队列容量(批数),默认 256
+	// EventDedupRetain 是非用户记录持久去重表的保留期,默认 7 天。
+	//
+	// 它必须大于 outbox 的重试地平线(conv_outbox 的 Retain 默认 24h):
+	// 一条投递成功但没标记 sent 的事件,重投可能发生在数小时之后;超过保留期
+	// 才重投时,持久去重已删,仍可能拿到第二个 seq。这是运维事故(attempts
+	// 长期不归零),不是设计允许的常态。
+	EventDedupRetain time.Duration
+
 	// DeliveryTimeout 是 produce 的交付上限(kgo.RecordDeliveryTimeout),默认 30s。
 	//
 	// 它约束 DedupWindow 的下界:未 ack 的去重条目一旦被窗口淘汰,onAck 里的
@@ -46,6 +54,9 @@ func (c *Config) setDefaults() {
 			"configured", c.DedupWindow, "raised_to", min, "delivery_timeout", c.DeliveryTimeout)
 		c.DedupWindow = min
 	}
+	if c.EventDedupRetain <= 0 {
+		c.EventDedupRetain = 7 * 24 * time.Hour
+	}
 	if c.SnapshotInterval <= 0 {
 		c.SnapshotInterval = 4 * time.Second
 	}
@@ -69,6 +80,9 @@ type Stats struct {
 	Invalid          int64
 	Snapshots        int64
 	SnapshotFailures int64
+	// EventDedupErrors 是持久去重表查询失败次数。
+	// 大于 0 说明某批次退化为「只靠内存窗口」,跨窗口重投可能重复分配 seq —— 需要告警。
+	EventDedupErrors int64
 	DedupEntries     int // 去重表当前条目数,正常应在窗口内的消息量级
 	Inflight         int // 已 emit 但未被 kafka-seq 确认的记录数
 }
@@ -84,6 +98,7 @@ type pendingSnap struct {
 	offset  int64
 	convs   []*conv
 	entries []dedupEntry
+	events  []EventDedup
 }
 
 type persistResult struct {
@@ -104,14 +119,15 @@ type pendingKey struct {
 // Worker 负责一个 raw 分区。Run 内部是单 goroutine,会话状态无需加锁;
 // 只有 dedup 表、pending 与失败状态会被 produce 回调并发访问,由 mu 保护。
 type Worker struct {
-	cfg      Config
-	log      *slog.Logger
-	st       Store
-	sink     Sink
-	rep      Replier
-	claim    Claim
-	windowMs int64
-	in       chan []RawRecord
+	cfg       Config
+	log       *slog.Logger
+	st        Store
+	sink      Sink
+	rep       Replier
+	claim     Claim
+	windowMs  int64
+	evtRetain int64
+	in        chan []RawRecord
 
 	// ---- 仅 Run goroutine 访问 ----
 	nextOff      int64 // 下一条待处理的 raw offset
@@ -122,9 +138,13 @@ type Worker struct {
 	convs        map[string]*conv
 	dirty        []*conv
 	dedupNew     []dedupEntry // 自上次快照以来新增的去重条目
-	kbuf         []byte
-	missSet      map[string]struct{}
-	persistDone  chan persistResult
+	eventNew     []EventDedup // 自上次快照以来新分配 seq 的非用户记录
+	// evtSeqs 是本批次的持久去重命中表,由 prefetch 填充、每批重建。
+	// 只保留一个批次,避免为「7 天保留期」在内存里留全量映射。
+	evtSeqs     map[EventKey]int64
+	kbuf        []byte
+	missSet     map[string]struct{}
+	persistDone chan persistResult
 
 	// ---- 受 mu 保护 ----
 	mu        sync.Mutex
@@ -138,6 +158,7 @@ type Worker struct {
 	skipFinal                                        atomic.Bool
 	failing                                          atomic.Bool // failErr 已设置,供批内逐条短路
 	processed, duplicates, invalid, snaps, snapFails atomic.Int64
+	evtDedupErrs                                     atomic.Int64
 }
 
 func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worker {
@@ -150,6 +171,7 @@ func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worke
 		rep:          rep,
 		claim:        claim,
 		windowMs:     cfg.DedupWindow.Milliseconds(),
+		evtRetain:    cfg.EventDedupRetain.Milliseconds(),
 		in:           make(chan []RawRecord, cfg.QueueBatches),
 		nextOff:      claim.RawOffset,
 		nextTs:       claim.RawTs,
@@ -159,6 +181,7 @@ func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worke
 		missSet:      make(map[string]struct{}),
 		persistDone:  make(chan persistResult, 1),
 		dedup:        newDedupTable(),
+		evtSeqs:      make(map[EventKey]int64),
 		pending:      make(map[pendingKey][]string),
 		failCh:       make(chan struct{}, 1),
 	}
@@ -183,6 +206,7 @@ func (w *Worker) Stats() Stats {
 		Invalid:          w.invalid.Load(),
 		Snapshots:        w.snaps.Load(),
 		SnapshotFailures: w.snapFails.Load(),
+		EventDedupErrors: w.evtDedupErrs.Load(),
 		DedupEntries:     dedupEntries,
 		Inflight:         inflight,
 	}
@@ -229,7 +253,10 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 func (w *Worker) exit(ctx context.Context, err error) error {
-	if ctx.Err() != nil && !errors.Is(err, ErrFenced) {
+	// ErrFenced / ErrConvSeqConflict 是「本实例已不是可信写者」,即使进程正在
+	// 关停也要把错误透出去:它们说明状态已经分叉,静默退出会让下一次启动
+	// 从错误的状态继续。
+	if ctx.Err() != nil && !errors.Is(err, ErrFenced) && !errors.Is(err, ErrConvSeqConflict) {
 		w.shutdown()
 		return nil
 	}
@@ -302,8 +329,16 @@ func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 	return nil
 }
 
-// prefetch 把批内缓存未命中的会话用一次查询加载进来,避免热路径逐条查 PG。
-// 缓存未命中的会话一定是"干净且已持久化"的,所以 PG 里的值就是最新值。
+// prefetch 在批开始前做两件事:
+//
+//  1. 把批内缓存未命中的会话一次查回来,避免热路径逐条查 PG(缓存未命中的
+//     会话一定是"干净且已持久化"的,所以 PG 里的值就是最新值);
+//  2. 把批内**非用户记录**(kind != "")的持久去重键一次查回来。
+//
+// 第 2 步是 outbox 无界重试的正确性依赖:内存去重只保留一个窗口,而一条
+// 「投递成功但没标记 sent」的事件可能几分钟后才重投。把命中表限制在**单个批次**
+// 内,是为了不必为 7 天保留期在内存里留全量映射,同时保持每批一次查询。
+// 纯用户消息批次(kind 全为空)不会多打这一次 PG。
 func (w *Worker) prefetch(ctx context.Context, batch []RawRecord) error {
 	var miss []string
 	for i := range batch {
@@ -320,16 +355,46 @@ func (w *Worker) prefetch(ctx context.Context, batch []RawRecord) error {
 		w.missSet[id] = struct{}{}
 		miss = append(miss, id)
 	}
-	if len(miss) == 0 {
-		return nil
+	if len(miss) > 0 {
+		clear(w.missSet)
+		got, err := w.st.LoadConvSeq(ctx, miss)
+		if err != nil {
+			return fmt.Errorf("load conv seq: %w", err)
+		}
+		for _, id := range miss {
+			w.convs[id] = &conv{id: id, last: got[id]} // 不存在即 0
+		}
 	}
-	clear(w.missSet)
-	got, err := w.st.LoadConvSeq(ctx, miss)
-	if err != nil {
-		return fmt.Errorf("load conv seq: %w", err)
+
+	// 持久去重:只查本批的非用户记录。
+	clear(w.evtSeqs)
+	var (
+		evtKeys []EventKey
+		kbuf    []byte
+	)
+	for i := range batch {
+		r := &batch[i]
+		if r.Kind == "" || r.Conv == "" || r.Sender == "" || r.ClientMsgID == "" {
+			continue
+		}
+		k, next := makeKey(kbuf[:0], r.Conv, r.Sender, r.ClientMsgID)
+		kbuf = next
+		evtKeys = append(evtKeys, EventKey(k))
 	}
-	for _, id := range miss {
-		w.convs[id] = &conv{id: id, last: got[id]} // 不存在即 0
+	if len(evtKeys) > 0 {
+		got, err := w.st.LoadEventDedup(ctx, evtKeys)
+		if err != nil {
+			// 降级而不是放弃分区:去重查询失败只会让「跨窗口的重投」拿到第二个
+			// seq(可观测的重复事件),而把整个分区停掉会让写路径在 PG 抖动时
+			// 整体不可用 —— 两者代价不对称。计数 + Error 日志,由告警兜底。
+			w.evtDedupErrs.Add(1)
+			w.log.Error("event dedup load failed, falling back to in-memory window",
+				"partition", w.cfg.Partition, "events", len(evtKeys), "err", err)
+			return nil
+		}
+		for k, seq := range got {
+			w.evtSeqs[k] = seq
+		}
 	}
 	return nil
 }
@@ -362,6 +427,17 @@ func (w *Worker) process(r *RawRecord) error {
 		w.rep.Reply(r.Reply, Reply{Status: StatusOK, Seq: v.seq, Duplicate: true})
 		return nil
 	}
+	// 内存窗口已经过期,但非用户记录还有持久去重:outbox 的重投可能发生在
+	// 数分钟/数小时之后,命中就返回原 seq,绝不分配第二个。
+	if r.Kind != "" {
+		if seq, ok := w.evtSeqs[EventKey(k)]; ok {
+			w.mu.Unlock()
+			w.duplicates.Add(1)
+			w.rep.Reply(r.Reply, Reply{Status: StatusOK, Seq: seq, Duplicate: true})
+			return nil
+		}
+	}
+
 	c := w.convs[r.Conv]
 	if c == nil {
 		w.mu.Unlock()
@@ -378,6 +454,12 @@ func (w *Worker) process(r *RawRecord) error {
 	w.mu.Unlock()
 
 	w.dedupNew = append(w.dedupNew, dedupEntry{Key: k, Seq: seq, Ts: ts})
+	if r.Kind != "" {
+		// 记到本批命中表(同批里再出现同一 cmid 直接复用)并挂到快照上。
+		ek := EventKey(k)
+		w.evtSeqs[ek] = seq
+		w.eventNew = append(w.eventNew, EventDedup{Key: ek, Seq: seq, Ts: ts})
+	}
 	w.processed.Add(1)
 
 	reply := r.Reply
@@ -487,17 +569,20 @@ func (w *Worker) buildSnapshot() (Snapshot, *pendingSnap) {
 		c.dirty = false
 		c.inflight = true
 	}
-	p := &pendingSnap{offset: w.nextOff, convs: w.dirty, entries: w.dedupNew}
+	p := &pendingSnap{offset: w.nextOff, convs: w.dirty, entries: w.dedupNew, events: w.eventNew}
 	w.dirty = nil
 	w.dedupNew = nil
+	w.eventNew = nil
 
 	s := Snapshot{
-		Partition:   w.cfg.Partition,
-		Epoch:       w.claim.Epoch,
-		RawOffset:   w.nextOff,
-		RawTs:       w.nextTs,
-		Convs:       convs,
-		PruneBefore: w.nextTs - w.windowMs,
+		Partition:      w.cfg.Partition,
+		Epoch:          w.claim.Epoch,
+		RawOffset:      w.nextOff,
+		RawTs:          w.nextTs,
+		Convs:          convs,
+		PruneBefore:    w.nextTs - w.windowMs,
+		EventDedup:     p.events,
+		EvtPruneBefore: w.nextTs - w.evtRetain,
 	}
 	if n := len(p.entries); n > 0 {
 		s.DedupSeg = encodeEntries(p.entries)
@@ -516,7 +601,9 @@ func (w *Worker) onPersisted(res persistResult) error {
 		w.snaps.Add(1)
 		return nil
 	}
-	if errors.Is(res.err, ErrFenced) {
+	if errors.Is(res.err, ErrFenced) || errors.Is(res.err, ErrConvSeqConflict) {
+		// 两种都是「本实例不再是可信写者」:epoch 被推进,或者同一个 conv 的
+		// seq 已被别的分区写过。重试没有意义,必须放弃分区。
 		return res.err
 	}
 	// 普通失败(PG 抖动):状态放回待持久化队列,下个 tick 重试。
@@ -531,6 +618,7 @@ func (w *Worker) onPersisted(res persistResult) error {
 		}
 	}
 	w.dedupNew = append(res.p.entries, w.dedupNew...)
+	w.eventNew = append(res.p.events, w.eventNew...)
 	w.snapOff = w.committedOff
 	return nil
 }
@@ -562,7 +650,14 @@ func (w *Worker) shutdown() {
 	}
 	snap, _ := w.buildSnapshot()
 	if err := w.st.Snapshot(ctx, snap); err != nil {
-		w.log.Warn("final snapshot failed", "err", err)
+		// 最终快照失败通常是可接受的(PG 抖动/关停超时):下一任 owner 从旧
+		// 检查点重放即可。但围栏类失败不能按「可接受」处理 —— 它说明本实例
+		// 的状态已经和库分叉,必须留下能定位的错误日志。
+		if errors.Is(err, ErrFenced) || errors.Is(err, ErrConvSeqConflict) {
+			w.log.Error("final snapshot fenced, state diverged from PG", "err", err)
+		} else {
+			w.log.Warn("final snapshot failed", "err", err)
+		}
 		return
 	}
 	w.log.Info("final snapshot committed", "offset", snap.RawOffset)

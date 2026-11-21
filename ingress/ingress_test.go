@@ -1,6 +1,8 @@
 package ingress
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -67,5 +69,33 @@ func TestOnReplyIgnoresLateOrUnknown(t *testing.T) {
 	case r := <-ch:
 		t.Fatalf("malformed reply must not be dispatched, got %+v", r)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// awaitReply 必须有上限:produce 成功了但没有 seq 回复时,Send 不能无限等。
+// 用直接构造的 Ingress 测,不需要 Kafka/NATS。
+func TestAwaitReplyTimesOut(t *testing.T) {
+	i := testIngress()
+	ch := make(chan deliver.Result) // 永远不会有人写
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := i.awaitReply(ctx, ch); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("awaitReply err = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("awaitReply took %s, timeout did not apply", elapsed)
+	}
+}
+
+func TestAwaitReplyReturnsResult(t *testing.T) {
+	i := testIngress()
+	ch := make(chan deliver.Result, 1)
+	ch <- deliver.Result{Seq: 42}
+
+	r, err := i.awaitReply(context.Background(), ch)
+	if err != nil || r.Seq != 42 {
+		t.Fatalf("awaitReply = %+v, %v; want seq 42", r, err)
 	}
 }

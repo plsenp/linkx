@@ -97,16 +97,21 @@ SELECT conv_id, last_seq FROM conv_seq
 WHERE conv_id = ANY($1::text[])
 `
 
+type LoadConvSeqRow struct {
+	ConvID  string
+	LastSeq int64
+}
+
 // 只返回已存在的会话;不存在的会话由调用方视为 0。
-func (q *Queries) LoadConvSeq(ctx context.Context, ids []string) ([]ConvSeq, error) {
+func (q *Queries) LoadConvSeq(ctx context.Context, ids []string) ([]LoadConvSeqRow, error) {
 	rows, err := q.db.Query(ctx, loadConvSeq, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ConvSeq{}
+	items := []LoadConvSeqRow{}
 	for rows.Next() {
-		var i ConvSeq
+		var i LoadConvSeqRow
 		if err := rows.Scan(&i.ConvID, &i.LastSeq); err != nil {
 			return nil, err
 		}
@@ -150,6 +155,38 @@ func (q *Queries) LoadDedupSegs(ctx context.Context, arg LoadDedupSegsParams) ([
 	return items, nil
 }
 
+const loadEventDedup = `-- name: LoadEventDedup :many
+SELECT key, seq FROM seq_evt_dedup
+WHERE key = ANY($1::bytea[])
+`
+
+type LoadEventDedupRow struct {
+	Key []byte
+	Seq int64
+}
+
+// 批量查非用户记录的持久去重键。key 是 sha256(conv,sender,cmid) 前 16 字节,
+// 与内存去重表同一个推导 —— 命中即返回原 seq,不再分配。
+func (q *Queries) LoadEventDedup(ctx context.Context, keys [][]byte) ([]LoadEventDedupRow, error) {
+	rows, err := q.db.Query(ctx, loadEventDedup, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LoadEventDedupRow{}
+	for rows.Next() {
+		var i LoadEventDedupRow
+		if err := rows.Scan(&i.Key, &i.Seq); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneDedupSegs = `-- name: PruneDedupSegs :exec
 DELETE FROM seq_dedup_seg
 WHERE partition = $1 AND max_ts < $2
@@ -164,4 +201,17 @@ type PruneDedupSegsParams struct {
 func (q *Queries) PruneDedupSegs(ctx context.Context, arg PruneDedupSegsParams) error {
 	_, err := q.db.Exec(ctx, pruneDedupSegs, arg.Partition, arg.BeforeTs)
 	return err
+}
+
+const pruneEventDedup = `-- name: PruneEventDedup :execrows
+DELETE FROM seq_evt_dedup WHERE allocated_ts < $1
+`
+
+// 按保留期清理。保留期必须大于 outbox 的重试地平线,见 migrations/0011。
+func (q *Queries) PruneEventDedup(ctx context.Context, beforeTs int64) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneEventDedup, beforeTs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

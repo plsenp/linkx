@@ -34,6 +34,7 @@ var schemaFiles = []string{
 	"../migrations/0003_conv.sql",
 	"../migrations/0004_outbox.sql",
 	"../migrations/0005_owner_unique.sql",
+	"../migrations/0012_outbox_seq.sql",
 }
 
 func testPool(t *testing.T) *pgxpool.Pool {

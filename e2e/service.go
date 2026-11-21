@@ -10,9 +10,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/plsenp/linkx/deliver"
-	"github.com/plsenp/linkx/ingressclient"
 	"github.com/plsenp/linkx/internal/caller"
+	"github.com/plsenp/linkx/internal/clients/ingressclient"
+	"github.com/plsenp/linkx/internal/deliver"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"

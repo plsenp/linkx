@@ -24,9 +24,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/plsenp/linkx/archive"
-	"github.com/plsenp/linkx/conv"
+	"github.com/plsenp/linkx/internal/archive"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/internal/conv"
 )
 
 func main() {

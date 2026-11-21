@@ -25,12 +25,12 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/redis/rueidis"
 
-	"github.com/plsenp/linkx/conv"
 	"github.com/plsenp/linkx/internal/caller"
+	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/presence"
-	"github.com/plsenp/linkx/pushclient"
-	"github.com/plsenp/linkx/pusher"
+	"github.com/plsenp/linkx/internal/conv"
+	"github.com/plsenp/linkx/internal/presence"
+	"github.com/plsenp/linkx/internal/pusher"
 )
 
 func main() {

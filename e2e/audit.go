@@ -11,9 +11,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/plsenp/linkx/bizevent"
+	"github.com/plsenp/linkx/internal/bizevent"
+	"github.com/plsenp/linkx/internal/seqmsg"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
-	"github.com/plsenp/linkx/seqmsg"
 )
 
 // auditBrokers 是宿主侧的 kafka 地址。

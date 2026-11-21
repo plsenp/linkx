@@ -11,11 +11,11 @@ sql:
       - "migrations/0010_conv_seq_partition.sql"
       - "migrations/0011_seq_evt_dedup.sql"
     queries:
-      - "sequencer/adapter/pgstore/queries"
+      - "internal/sequencer/adapter/pgstore/queries"
     gen:
       go:
         package: "sqlcgen"
-        out: "sequencer/adapter/pgstore/sqlcgen"
+        out: "internal/sequencer/adapter/pgstore/sqlcgen"
         sql_package: "pgx/v5"
         # :many 返回空 slice 而不是 nil,调用方不用再判空。
         emit_empty_slices: true
@@ -31,11 +31,11 @@ sql:
       - "migrations/0005_owner_unique.sql"
       - "migrations/0012_outbox_seq.sql"
     queries:
-      - "conv/queries"
+      - "internal/conv/queries"
     gen:
       go:
         package: "convgen"
-        out: "conv/convgen"
+        out: "internal/conv/convgen"
         sql_package: "pgx/v5"
         emit_empty_slices: true
         emit_pointers_for_null_types: false
@@ -46,11 +46,11 @@ sql:
     schema:
       - "migrations/0006_msg.sql"
     queries:
-      - "store/queries"
+      - "internal/store/queries"
     gen:
       go:
         package: "msgstore"
-        out: "store/msgstore"
+        out: "internal/store/msgstore"
         sql_package: "pgx/v5"
         emit_empty_slices: true
         emit_pointers_for_null_types: false
@@ -63,11 +63,11 @@ sql:
       - "migrations/0003_conv.sql"
       - "migrations/0009_read.sql"
     queries:
-      - "read/queries"
+      - "internal/read/queries"
     gen:
       go:
         package: "readgen"
-        out: "read/readgen"
+        out: "internal/read/readgen"
         sql_package: "pgx/v5"
         emit_empty_slices: true
         emit_pointers_for_null_types: false

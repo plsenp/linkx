@@ -1,0 +1,364 @@
+package wire
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	"google.golang.org/grpc"
+
+	"github.com/plsenp/linkx/internal/admin"
+	"github.com/plsenp/linkx/internal/app"
+	"github.com/plsenp/linkx/internal/archive"
+	"github.com/plsenp/linkx/internal/caller"
+	"github.com/plsenp/linkx/internal/conv"
+	"github.com/plsenp/linkx/internal/history"
+	"github.com/plsenp/linkx/internal/ingress"
+	"github.com/plsenp/linkx/internal/read"
+	"github.com/plsenp/linkx/internal/store"
+	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
+	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
+)
+
+// EntryConfig 是入口进程(core / ingress)的**运行期**装配参数。
+// JSON 配置形状见 EntrySettings;这里只放已解析好的值,便于测试与复用。
+type EntryConfig struct {
+	// Listen 是用户 RPC 的 gRPC 监听地址。
+	Listen  string
+	Admin   Admin
+	NATSURL string
+	Kafka   Kafka
+
+	Callers caller.Settings
+	// Validation 是成员/封禁校验开关。内容校验始终开启,不受它控制。
+	Validation Validation
+
+	SendTimeout       time.Duration
+	OutboxInterval    time.Duration
+	EventSyncTimeout  time.Duration
+	RevokeWindow      time.Duration
+	AdminRevokeWindow time.Duration
+
+	ObjectStore archive.S3Config
+	ColdHTTP    ColdHTTP
+
+	// Receipts 是可选的 NATS 连接:调用方已有连接就传进来复用,
+	// 为 nil 时 Entry 自建一条并负责关闭。
+	Receipts *nats.Conn
+}
+
+// Entry 是一组「入口服务」的装配结果:IngressService / ConvService /
+// HistoryService / ReadService / AdminService / 冷读下载,以及它们共享的
+// conv 状态、消息表与 outbox relay。
+//
+// 它不拥有进程生命周期:谁创建谁调 Close,启动/等待关停由 cmd 用 app.Group
+// 完成 —— 这样 cmd 还能把自己的额外子系统(sequencer/store/pusher)挂在同一
+// 个关停序列里。
+type Entry struct {
+	log *slog.Logger
+
+	ing       *ingress.Ingress
+	relay     *conv.Relay
+	convStore *conv.Store
+	msgStore  *store.Store
+
+	lis      net.Listener
+	gs       *grpc.Server
+	adminLis net.Listener
+	adminGS  *grpc.Server
+
+	coldHTTP *http.Server
+
+	receiptConn *nats.Conn
+	ownReceipts bool
+}
+
+// NewEntry 装配入口服务。ctx 只用于冷读对象存储客户端的初始化。
+//
+// 装配顺序即依赖顺序:先 ingress(校验/投递都要它),再 conv/msg store,
+// 再校验规则与 relay(ConvService 依赖 relay 做同步投递),最后才是各 gRPC
+// 服务与可选的管理/冷读端口。
+func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slog.Logger) (_ *Entry, err error) {
+	e := &Entry{log: log}
+	defer func() {
+		if err != nil {
+			_ = e.Close()
+		}
+	}()
+
+	// ---- ingress:写 raw + 等 seq。Kafka 与 NATS 连接在这里建立, ----
+	// ---- IngressService、ConvService 的 relay 共用这一个实例。    ----
+	e.ing, err = ingress.New(ingress.Config{
+		Brokers: cfg.Kafka.Brokers,
+		Topic:   cfg.Kafka.RawTopic,
+		NATSURL: cfg.NATSURL,
+		Logger:  log,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// 校验读的状态与 ConvService 写的状态是同一个 Store —— 这不是巧合,
+	// 是「每份状态只有一个写入方」的落地方式。
+	e.convStore = conv.NewStore(pool)
+	// 消息表:历史查询与「撤回哪一条」的判定都读它,同一个池。
+	e.msgStore = store.New(pool)
+
+	// 内容校验始终开着:它不查库、不看会话状态,只判「正文本身合不合规」。
+	// 成员与封禁校验跟着 validation 开关走 —— 那个开关的语义是「信任调用方」,
+	// 只在本地联调时用。
+	validator := ingress.Validator(ingress.Chain{&ingress.ContentRules{}})
+	var revokePolicy ingress.RevokePolicy
+	if cfg.Validation.On() {
+		validator = ingress.Chain{
+			ingress.NewRules(ingress.RulesConfig{Status: e.convStore}),
+			&ingress.ContentRules{},
+		}
+		revokePolicy = ingress.NewRevokeRules(ingress.RevokeRulesConfig{
+			Targets: e.msgStore,
+			Window:  cfg.RevokeWindow,
+		})
+	} else {
+		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
+		log.Warn("成员校验已关闭:所有消息跳过成员与封禁检查(内容校验仍生效)")
+		log.Warn("撤回校验已关闭:任何人都能撤回任何人的消息(仅本地联调)")
+	}
+
+	// ---- gRPC:对网关与业务后端的入口面 ----
+	e.lis, err = net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", cfg.Listen, err)
+	}
+	e.gs = grpc.NewServer(cfg.Callers.ServerOptions()...)
+
+	// 后台撤回的判定。它不跟 validation 开关走:那个开关的语义是
+	// 「信任调用方」,而后台撤回本来就只有被令牌认证为管理端的调用方
+	// 才够得着 —— 两道门是独立的。
+	adminRevoke := ingress.AdminRevokePolicy(ingress.NewAdminRevokeRules(ingress.AdminRevokeRulesConfig{
+		Targets: e.msgStore,
+		Window:  cfg.AdminRevokeWindow,
+	}))
+
+	ingressv1.RegisterIngressServiceServer(e.gs, ingress.NewService(ingress.ServiceConfig{
+		Deliverer:         e.ing,
+		Validator:         validator,
+		RevokePolicy:      revokePolicy,
+		AdminRevokePolicy: adminRevoke,
+		SendTimeout:       cfg.SendTimeout,
+		Logger:            log,
+	}))
+
+	// ---- outbox relay:把状态变更事件投到 raw ----
+	//
+	// 先于 ConvService 构造:管理接口在返回前要用它把事件同步推进 raw,
+	// 否则「加人」的响应会先于「X 加入群聊」出现在时间线上。
+	e.relay = conv.NewRelay(conv.RelayConfig{
+		Store:    e.convStore,
+		Deliver:  e.ing,
+		Interval: cfg.OutboxInterval,
+		Logger:   log,
+	})
+	convv1.RegisterConvServiceServer(e.gs, conv.NewService(conv.ServiceConfig{
+		Store:       e.convStore,
+		Pusher:      e.relay,
+		SyncTimeout: cfg.EventSyncTimeout,
+		Logger:      log,
+	}))
+
+	// ---- 历史与冷读 ----
+	//
+	// 与 store 消费者解耦:消费者可能被关掉(形态 B 里 store 独立部署),
+	// 而历史查询读的是同一张表,不依赖那个消费者在不在跑。
+	//
+	// 对象存储没配就不装配冷读:List 的 older 恒为 NONE,导出 RPC 返回
+	// Unimplemented —— 「没有冷数据」和「读不了冷数据」对客户端是同一件事。
+	var (
+		coldIndex  history.Cold
+		coldExport history.Exports
+		download   *history.Download
+	)
+	if cfg.ObjectStore.Endpoint != "" {
+		blob, err := archive.NewS3(ctx, cfg.ObjectStore)
+		if err != nil {
+			return nil, err
+		}
+		tasks := archive.NewTasks(pool, archive.TasksConfig{})
+		coldIndex = archive.NewIndex(pool)
+		coldExport = tasks
+		download, err = history.NewDownload(history.DownloadConfig{
+			Tasks: tasks, Blob: blob, Access: e.convStore, Logger: log,
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		log.Warn("object_store 未配置:历史查询只覆盖热窗口,更早的部分不可读")
+	}
+
+	histSvc, err := history.New(history.Config{
+		Loader:  e.msgStore,
+		Access:  e.convStore,
+		Exports: coldExport,
+		Cold:    coldIndex,
+		Logger:  log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	historyv1.RegisterHistoryServiceServer(e.gs, histSvc)
+
+	// ---- 已读位置 ----
+	//
+	// MarkRead 落库后经 NATS 发一条回执事件(单聊),由 pusher 推给对方。
+	// 发布连接与 raw 回复的连接分开:前者是业务事件流,后者是请求应答通道,
+	// 生命周期与重连策略没有理由绑在一起。调用方已有连接时复用,没有就自建。
+	if cfg.Receipts != nil {
+		e.receiptConn = cfg.Receipts
+	} else {
+		e.receiptConn, err = app.ConnectNATS(cfg.NATSURL, "linkx-receipts")
+		if err != nil {
+			return nil, fmt.Errorf("nats(receipts): %w", err)
+		}
+		e.ownReceipts = true
+	}
+	readSvc, err := read.New(read.Config{
+		Store:    read.NewStore(pool),
+		Access:   e.convStore,
+		Receipts: read.NewNATSPublisher(e.receiptConn, "", log),
+		Logger:   log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	readv1.RegisterReadServiceServer(e.gs, readSvc)
+
+	// ---- 管理查询:独立端口,显式配置才启动 ----
+	if cfg.Admin.Enabled() {
+		e.adminLis, err = net.Listen("tcp", cfg.Admin.Listen)
+		if err != nil {
+			return nil, fmt.Errorf("listen admin %s: %w", cfg.Admin.Listen, err)
+		}
+		e.adminGS = admin.NewServer(pool, cfg.Admin.Token, log)
+		log.Info("admin service listening", "addr", cfg.Admin.Listen,
+			"token", map[bool]string{true: "set", false: "EMPTY (all requests refused)"}[cfg.Admin.Token != ""])
+	}
+
+	// ---- 冷数据下载 ----
+	//
+	// 独立端口而不是挂在 gRPC 上:导出对象是几 MB 的 gzip,长连接的帧上限是 64KB。
+	if download != nil && cfg.ColdHTTP.Addr != "" {
+		e.coldHTTP = &http.Server{
+			Addr:              cfg.ColdHTTP.Addr,
+			Handler:           download.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			// 写超时不设:导出对象可能有几 MB,慢网络下固定超时会截断传输。
+			// 真正的上限由请求的 context 控制。
+		}
+	}
+	return e, nil
+}
+
+// ConvStore 是会话状态存储。内嵌 pusher 的 cmd/core 需要它算收件人。
+func (e *Entry) ConvStore() *conv.Store { return e.convStore }
+
+// MsgStore 是消息表。内嵌 store 消费者的 cmd/core 需要它落库。
+func (e *Entry) MsgStore() *store.Store { return e.msgStore }
+
+// GRPCServer 返回用户 RPC 的 server(关停时需要它)。
+func (e *Entry) GRPCServer() *grpc.Server { return e.gs }
+
+// HasAdmin 表示是否配置了管理查询端口。
+func (e *Entry) HasAdmin() bool { return e.adminGS != nil }
+
+// AdminServer 返回管理查询 server;未启用时为 nil。
+func (e *Entry) AdminServer() *grpc.Server { return e.adminGS }
+
+// HasColdHTTP 表示是否配置了冷数据下载端口。
+func (e *Entry) HasColdHTTP() bool { return e.coldHTTP != nil }
+
+// ServeGRPC 阻塞到 gRPC server 停止。正常停止返回 nil。
+func (e *Entry) ServeGRPC() error { return serveGRPC(e.lis, e.gs) }
+
+// ServeAdmin 阻塞到管理 server 停止;未启用时立即返回 nil。
+func (e *Entry) ServeAdmin() error {
+	if e.adminGS == nil {
+		return nil
+	}
+	return serveGRPC(e.adminLis, e.adminGS)
+}
+
+// ServeColdHTTP 阻塞到冷读 HTTP 端口停止。未配置时立即返回 nil。
+func (e *Entry) ServeColdHTTP() error {
+	if e.coldHTTP == nil {
+		return nil
+	}
+	e.log.Info("cold download listening", "addr", e.coldHTTP.Addr)
+	if err := e.coldHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// ShutdownColdHTTP 停止冷读 HTTP 端口并等在途下载完成。
+//
+// 必须在 WaitRest **之前**调用:http.Server 不会因为进程 ctx 取消而自己退出,
+// 它停在 ListenAndServe 里;而它又被 app.Group 登记为子系统。如果关停顺序是
+// 「先等所有子系统退出、最后 Close」,就变成环等 —— 等一个只有 Close 才会
+// 停掉的子系统。这个顺序问题单测发现不了,只有真跑一次关停才暴露。
+func (e *Entry) ShutdownColdHTTP(ctx context.Context) error {
+	if e.coldHTTP == nil {
+		return nil
+	}
+	return e.coldHTTP.Shutdown(ctx)
+}
+
+// RelayRun 跑 outbox relay。
+func (e *Entry) RelayRun(ctx context.Context) error { return e.relay.Run(ctx) }
+
+// Close 释放 Entry 持有的资源:冷读 HTTP、ingress 的 Kafka/NATS、自建的
+// 回执连接。幂等,并由 cmd 在关停末尾调用(也可以在装配失败时安全调用)。
+func (e *Entry) Close() error {
+	if e.coldHTTP != nil {
+		// 正常路径上 cmd 已经调用过 ShutdownColdHTTP;这里是兜底
+		// (装配失败/提前返回)。http.Server.Shutdown 可以重复调用。
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = e.coldHTTP.Shutdown(ctx)
+		cancel()
+	}
+	if e.lis != nil {
+		_ = e.lis.Close()
+		e.lis = nil
+	}
+	if e.adminLis != nil {
+		_ = e.adminLis.Close()
+		e.adminLis = nil
+	}
+	if e.ing != nil {
+		e.ing.Close()
+		e.ing = nil
+	}
+	if e.ownReceipts && e.receiptConn != nil {
+		e.receiptConn.Close()
+		e.receiptConn = nil
+	}
+	return nil
+}
+
+// serveGRPC 把「GracefulStop 之后 Serve 的返回值」归一到 nil。
+func serveGRPC(lis net.Listener, gs *grpc.Server) error {
+	if gs == nil || lis == nil {
+		return nil
+	}
+	if err := gs.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return err
+	}
+	return nil
+}

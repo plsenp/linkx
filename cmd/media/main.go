@@ -21,10 +21,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/plsenp/linkx/archive"
-	"github.com/plsenp/linkx/authclient"
+	"github.com/plsenp/linkx/internal/archive"
+	"github.com/plsenp/linkx/internal/clients/authclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/media"
+	"github.com/plsenp/linkx/internal/media"
 )
 
 func main() {

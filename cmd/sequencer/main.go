@@ -12,6 +12,9 @@
 // 任何 worker 放弃分区都意味着本实例的内存状态不可信,进程必须退出
 // (fail-fast)。OnFatal 把错误送进 fatalCh,主循环按致命错误收尾 ——
 // 与 cmd/core 的处理一致。
+//
+// 配置形状与装配(kafka 字段、sequencer 调参、runner 构造)来自
+// internal/wire,与 cmd/core 的内嵌 sequencer 共用同一份,避免两处漂移。
 package main
 
 import (
@@ -21,18 +24,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
-
+	"github.com/plsenp/linkx/internal/app"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	seq "github.com/plsenp/linkx/sequencer"
-	"github.com/plsenp/linkx/sequencer/adapter/kafkarun"
-	"github.com/plsenp/linkx/sequencer/adapter/natsreply"
-	"github.com/plsenp/linkx/sequencer/adapter/pgstore"
+	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
+	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
+	"github.com/plsenp/linkx/internal/wire"
 )
 
 func main() {
@@ -53,52 +51,27 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
+	log := app.NewLogger(cfg.LogLevel)
 
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	// ---- PG:检查点、会话 seq、去重段 ----
-	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
 	if err != nil {
-		return fmt.Errorf("pg: %w", err)
+		return err
 	}
 	defer pool.Close()
-	if err := pool.Ping(rootCtx); err != nil {
-		return fmt.Errorf("pg ping: %w", err)
-	}
 
 	// ---- NATS:把 seq 回给 ingress 进程 ----
-	nc, err := nats.Connect(cfg.NATSURL,
-		nats.Name("linkx-sequencer"),
-		nats.MaxReconnects(-1),
-		nats.ReconnectWait(time.Second),
-	)
+	nc, err := app.ConnectNATS(cfg.NATSURL, "linkx-sequencer")
 	if err != nil {
-		return fmt.Errorf("nats: %w", err)
+		return err
 	}
 	defer nc.Close()
 
-	runner, err := kafkarun.NewRunner(kafkarun.Config{
-		Brokers:        cfg.KafkaBrokers,
-		Group:          cfg.ConsumerGroup,
-		InstanceID:     cfg.InstanceID,
-		RawTopic:       cfg.RawTopic,
-		SeqTopic:       cfg.SeqTopic,
-		Partitions:     cfg.PartitionCount,
-		SessionTimeout: cfg.SessionTimeout.Std(),
-		Worker: seq.Config{
-			DedupWindow:      cfg.Sequencer.DedupWindow.Std(),
-			SnapshotInterval: cfg.Sequencer.SnapshotInterval.Std(),
-			ShutdownTimeout:  cfg.Sequencer.ShutdownTimeout.Std(),
-			PersistTimeout:   cfg.Sequencer.PersistTimeout.Std(),
-			MaxConvs:         cfg.Sequencer.MaxConvs,
-			QueueBatches:     cfg.Sequencer.QueueBatches,
-			EventDedupRetain: cfg.Sequencer.EventDedupRetain.Std(),
-			Logger:           log,
-		},
-	}, pgstore.New(pool), natsreply.New(nc), log)
+	runner, err := wire.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
+		pgstore.New(pool), natsreply.New(nc), log)
 	if err != nil {
 		return err
 	}
@@ -113,27 +86,26 @@ func run(path string) error {
 		}
 	}
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- runner.Run(rootCtx) }()
+	g := app.NewGroup(1)
+	g.Go("sequencer", func() error { return runner.Run(rootCtx) })
 
 	log.Info("sequencer started",
-		"raw", cfg.RawTopic, "seq", cfg.SeqTopic,
-		"group", cfg.ConsumerGroup, "instance", cfg.InstanceID)
+		"raw", cfg.Kafka.RawTopic, "seq", cfg.Kafka.SeqTopic,
+		"group", cfg.Kafka.ConsumerGroup, "instance", cfg.Kafka.InstanceID)
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := app.NotifySignals()
 	defer stop()
 
 	var runErr error
-	select {
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			runErr = err
-		}
-	case err := <-fatalCh:
-		runErr = fmt.Errorf("sequencer abandoned a partition: %w", err)
-		log.Error("fatal sequencer error, shutting down", "err", err)
-	case <-sigCtx.Done():
+	r, ok := g.WaitFirst(sigCtx, fatalCh)
+	switch {
+	case !ok:
 		log.Info("signal received, draining")
+	case r.Name == app.FatalName:
+		runErr = fmt.Errorf("sequencer abandoned a partition: %w", r.Err)
+		log.Error("fatal sequencer error, shutting down", "err", r.Err)
+	case !app.IsShutdownErr(r.Err):
+		runErr = fmt.Errorf("sequencer exited: %w", r.Err)
 	}
 
 	// Close 先停各 worker(producer 完成在途 ack、做最终快照),再关 consumer
@@ -142,9 +114,12 @@ func run(path string) error {
 
 	// 等 Run 的 goroutine 退出,日志顺序才对,也不会留下仍在跑的 poll。
 	cancel()
-	select {
-	case <-errCh:
-	case <-time.After(cfg.ShutdownTimeout.Std()):
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
+	defer scancel()
+	if err := g.WaitRest(shutdownCtx); runErr == nil && err != nil {
+		runErr = err
+	}
+	if g.Pending() > 0 {
 		log.Warn("runner did not stop in time")
 	}
 
@@ -155,50 +130,23 @@ func run(path string) error {
 // ---- 配置 ----
 
 type config struct {
-	PGDSN         string   `json:"pg_dsn"`
-	NATSURL       string   `json:"nats_url"`
-	KafkaBrokers  []string `json:"kafka_brokers"`
-	RawTopic      string   `json:"raw_topic"`
-	SeqTopic      string   `json:"seq_topic"`
-	ConsumerGroup string   `json:"consumer_group"`
-	InstanceID    string   `json:"instance_id"`
-	// PartitionCount 是 raw/kafka-seq 的分区数,必须与 topic 实际分区数、
-	// migrations/0002_seed_partitions.sql 的 seed 行数一致。启动时校验。
-	PartitionCount int `json:"partition_count"`
+	// Kafka 的字段平铺在顶层(kafka_brokers / raw_topic / ...),与旧格式一致。
+	wire.Kafka
+
+	PGDSN    string `json:"pg_dsn"`
+	NATSURL  string `json:"nats_url"`
+	LogLevel string `json:"log_level"`
 
 	SessionTimeout  appconfig.Duration `json:"session_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
-	LogLevel        string             `json:"log_level"`
 
-	Sequencer struct {
-		DedupWindow      appconfig.Duration `json:"dedup_window"`
-		SnapshotInterval appconfig.Duration `json:"snapshot_interval"`
-		ShutdownTimeout  appconfig.Duration `json:"shutdown_timeout"`
-		PersistTimeout   appconfig.Duration `json:"persist_timeout"`
-		MaxConvs         int                `json:"max_convs"`
-		QueueBatches     int                `json:"queue_batches"`
-		// EventDedupRetain 是事件持久去重表的保留期,默认 7 天。
-		// 必须大于 outbox 的重试地平线(默认 24h),否则积压超过保留期的事件
-		// 重投会拿到第二个 seq。配合 seq_evt_dedup 表使用。
-		EventDedupRetain appconfig.Duration `json:"event_dedup_retain"`
-	} `json:"sequencer"`
+	// Sequencer 调参块;与 cmd/core 共用同一份默认值。
+	Sequencer wire.SequencerTuning `json:"sequencer"`
 }
 
 func (c *config) setDefaults() error {
 	if c.NATSURL == "" {
 		c.NATSURL = "nats://127.0.0.1:4222"
-	}
-	if c.RawTopic == "" {
-		c.RawTopic = "raw"
-	}
-	if c.SeqTopic == "" {
-		c.SeqTopic = "kafka-seq"
-	}
-	if c.ConsumerGroup == "" {
-		c.ConsumerGroup = "linkx-sequencer"
-	}
-	if c.PartitionCount <= 0 {
-		c.PartitionCount = 64
 	}
 	if c.SessionTimeout <= 0 {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)
@@ -206,40 +154,17 @@ func (c *config) setDefaults() error {
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
 	}
-	if c.Sequencer.DedupWindow <= 0 {
-		c.Sequencer.DedupWindow = appconfig.Duration(5 * time.Minute)
-	}
-	if c.Sequencer.SnapshotInterval <= 0 {
-		c.Sequencer.SnapshotInterval = appconfig.Duration(4 * time.Second)
-	}
-	if c.Sequencer.ShutdownTimeout <= 0 {
-		c.Sequencer.ShutdownTimeout = appconfig.Duration(10 * time.Second)
-	}
-	if c.Sequencer.PersistTimeout <= 0 {
-		c.Sequencer.PersistTimeout = appconfig.Duration(15 * time.Second)
-	}
-	if c.Sequencer.MaxConvs <= 0 {
-		c.Sequencer.MaxConvs = 1 << 20
-	}
-	if c.Sequencer.QueueBatches <= 0 {
-		c.Sequencer.QueueBatches = 256
-	}
-	if c.Sequencer.EventDedupRetain <= 0 {
-		c.Sequencer.EventDedupRetain = appconfig.Duration(7 * 24 * time.Hour)
-	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+	c.Kafka.SetDefaults()
+	c.Sequencer.SetDefaults()
+
 	if c.PGDSN == "" {
 		return errors.New("pg_dsn 不能为空")
 	}
-	if len(c.KafkaBrokers) == 0 {
-		return errors.New("kafka_brokers 不能为空")
-	}
-	if c.InstanceID == "" {
-		// 静态成员 ID:重启后保持分区归属,避免触发 rebalance。
-		// 多实例部署时必须各不相同。
-		return errors.New("instance_id 不能为空")
-	}
-	return nil
+	// PartitionCount 必须与 topic 的实际分区数、migrations/0002 的 seed 行数
+	// 一致 —— 三处不一致都会破坏「一个 conv 只落一个分区」。instance_id 缺失
+	// 则每次重启都触发 rebalance。
+	return c.Kafka.ValidateSequencer()
 }

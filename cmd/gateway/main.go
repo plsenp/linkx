@@ -20,16 +20,16 @@ import (
 	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
-	"github.com/plsenp/linkx/authclient"
-	"github.com/plsenp/linkx/convclient"
-	"github.com/plsenp/linkx/gateway"
-	"github.com/plsenp/linkx/historyclient"
-	"github.com/plsenp/linkx/ingressclient"
 	"github.com/plsenp/linkx/internal/caller"
+	"github.com/plsenp/linkx/internal/clients/authclient"
+	"github.com/plsenp/linkx/internal/clients/convclient"
+	"github.com/plsenp/linkx/internal/clients/historyclient"
+	"github.com/plsenp/linkx/internal/clients/ingressclient"
+	"github.com/plsenp/linkx/internal/clients/readclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/presence"
+	"github.com/plsenp/linkx/internal/gateway"
+	"github.com/plsenp/linkx/internal/presence"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
-	"github.com/plsenp/linkx/readclient"
 )
 
 func main() {

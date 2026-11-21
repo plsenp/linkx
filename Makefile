@@ -15,7 +15,7 @@ proto:
 sqlc:
 	@command -v sqlc >/dev/null || { echo "sqlc not found: https://docs.sqlc.dev/en/latest/overview/install.html"; exit 1; }
 	sqlc generate
-	@echo "generated: $$(find sequencer/adapter/pgstore/sqlcgen -name '*.go' | tr '\n' ' ')"
+	@echo "generated: $$(find internal/sequencer/adapter/pgstore/sqlcgen -name '*.go' | tr '\n' ' ')"
 
 gen: proto sqlc
 
@@ -26,4 +26,4 @@ build:
 	go build ./...
 
 bench:
-	go test -bench . -benchmem -run '^$$' ./gateway/
+	go test -bench . -benchmem -run '^$$' ./internal/gateway/

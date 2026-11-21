@@ -25,7 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "github.com/plsenp/linkx/internal/config"
-	"github.com/plsenp/linkx/store"
+	"github.com/plsenp/linkx/internal/store"
 )
 
 func main() {

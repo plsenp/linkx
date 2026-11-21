@@ -7,9 +7,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/plsenp/linkx/deliver"
-	"github.com/plsenp/linkx/ingressclient"
 	"github.com/plsenp/linkx/internal/caller"
+	"github.com/plsenp/linkx/internal/clients/ingressclient"
+	"github.com/plsenp/linkx/internal/deliver"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"

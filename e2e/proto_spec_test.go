@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
+	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	msgv1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 )
 
@@ -35,6 +36,13 @@ func protoGolden(t *testing.T) map[string]proto.Message {
 		"error":        &gatewayv1.Error{Code: gatewayv1.ErrorCode_ERROR_CODE_TIMEOUT, Msg: "wait seq timeout"},
 		"kick":         &gatewayv1.Kick{Reason: "another device logged in"},
 		"push_text":    &gatewayv1.Push{Conv: "c1", Seq: 12, Body: body, Sender: "42", Ts: 1700000000123},
+		"history_result": &historyv1.ListResponse{
+			Msgs: []*historyv1.Message{
+				{Seq: 2, Sender: 42, Body: body, Ts: 1700000000123},
+				{Seq: 3, Sender: 43, Kind: "conv_event", Body: body, Ts: 1700000000456},
+			},
+			HasMore: true,
+		},
 	}
 }
 
@@ -44,7 +52,7 @@ func TestProtoGoldenGenerate(t *testing.T) {
 		t.Skip("set UPDATE_MESSAGES=1 to regenerate sdk/spec/messages.txt")
 	}
 	msgs := protoGolden(t)
-	names := []string{"auth_request", "auth_ok", "send_request", "send_ack", "error", "kick", "push_text", "ping"}
+	names := []string{"auth_request", "auth_ok", "send_request", "send_ack", "error", "kick", "push_text", "history_result", "ping"}
 	var b strings.Builder
 	b.WriteString("# protobuf 黄金消息:name hex(空字节用 '-')。由 e2e/proto_spec_test.go 生成。\n")
 	for _, name := range names {
@@ -99,7 +107,7 @@ func TestProtoGolden(t *testing.T) {
 		}
 		n++
 	}
-	if n < 8 {
+	if n < 9 {
 		t.Fatalf("only %d messages", n)
 	}
 }

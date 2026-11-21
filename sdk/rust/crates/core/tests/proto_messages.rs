@@ -89,11 +89,18 @@ fn golden_messages_match_go() {
                 assert_eq!(m.kind, "");
                 assert!(!m.body.is_empty());
             }
+            "history_result" => {
+                let m = assert_roundtrip(name, bytes, proto::HistoryResult::decode, |m| m.encode());
+                assert_eq!(m.msgs.len(), 2);
+                assert_eq!(m.msgs[0].seq, 2);
+                assert_eq!(m.msgs[1].kind, "conv_event");
+                assert!(m.has_more);
+            }
             "ping" => assert!(bytes.is_empty(), "ping 是没有 payload 的空字节"),
             other => panic!("unexpected message {other}"),
         }
     }
-    assert_eq!(seen, 8, "messages.txt 少了条目");
+    assert_eq!(seen, 9, "messages.txt 少了条目");
 }
 
 #[test]

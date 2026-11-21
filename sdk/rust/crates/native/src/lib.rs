@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+pub mod proxy;
 pub mod tls;
 
 use linkx_core::wire::{Codec, Frame, WireError};

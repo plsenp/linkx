@@ -8,6 +8,7 @@
 //! `Client` 只在 driver 线程里被 `ffi::execute` 推进,满足内核"单线程状态机"的前提。
 //! 定时器(ScheduleTimer/CancelTimer)暂原样转交宿主,下一步接入。
 
+use std::collections::HashMap;
 use std::sync::mpsc as std_mp;
 use std::time::Duration;
 
@@ -71,10 +72,13 @@ async fn run(
     let mut client = Client::new(client_cfg);
     let mut writer: Option<Writer> = None;
     let mut read_task: Option<tokio::task::JoinHandle<()>> = None;
+    // 定时器:Session 只产出 Schedule/Cancel,真正计时由 driver 里的 tokio task 负责;
+    // 到点后以 TimerFired 回灌(带 generation,过期的会被 Session 丢弃)。
+    let mut timers: HashMap<u32, tokio::task::JoinHandle<()>> = HashMap::new();
     let (self_tx, mut self_rx) = tokio_mp::unbounded_channel::<Request>();
 
     let init = ffi::outcome_to_replies(client.start());
-    apply(init, &mut writer, &mut read_task, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+    apply(init, &mut writer, &mut read_task, &mut timers, &host, port, &net_cfg, &reply_tx, &self_tx).await;
 
     loop {
         let req = tokio::select! {
@@ -82,7 +86,7 @@ async fn run(
             Some(req) = self_rx.recv() => req,
         };
         let replies = ffi::execute(&mut client, req);
-        apply(replies, &mut writer, &mut read_task, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+        apply(replies, &mut writer, &mut read_task, &mut timers, &host, port, &net_cfg, &reply_tx, &self_tx).await;
     }
 }
 
@@ -91,6 +95,7 @@ async fn apply(
     replies: Vec<Reply>,
     writer: &mut Option<Writer>,
     read_task: &mut Option<tokio::task::JoinHandle<()>>,
+    timers: &mut HashMap<u32, tokio::task::JoinHandle<()>>,
     host: &str,
     port: u16,
     net_cfg: &NetworkConfig,
@@ -114,6 +119,9 @@ async fn apply(
                     h.abort();
                 }
                 *writer = None;
+                for (_, h) in timers.drain() {
+                    h.abort();
+                }
                 match net::open(host, port, net_cfg).await {
                     Ok(conn) => {
                         let (r, w) = tokio::io::split(conn);
@@ -135,6 +143,25 @@ async fn apply(
                     h.abort();
                 }
                 *writer = None;
+                for (_, h) in timers.drain() {
+                    h.abort();
+                }
+            }
+            Reply::ScheduleTimer { id, generation, after_ms } => {
+                if let Some(h) = timers.remove(&id) {
+                    h.abort();
+                }
+                let tx = self_tx.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                    let _ = tx.send(Request::TimerFired { id, generation });
+                });
+                timers.insert(id, handle);
+            }
+            Reply::CancelTimer { id, .. } => {
+                if let Some(h) = timers.remove(&id) {
+                    h.abort();
+                }
             }
             other => {
                 let _ = reply_tx.send(other);
@@ -150,6 +177,38 @@ mod tests {
     use linkx_core::wire::{Codec, Frame};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn auth_deadline_fires_and_closes() {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(lis.local_addr().unwrap()).unwrap();
+                let (sock, _) = lis.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                drop(sock);
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        let mut session = linkx_core::session::SessionConfig::default();
+        session.auth_timeout_ms = 100;
+        let cfg = ClientConfig { session, ..ClientConfig::default() };
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        let mut closed = false;
+        for _ in 0..30 {
+            for r in driver.poll() {
+                // CloseSocket 由 driver 内部消化(它是 Session 的动作,不是业务事件);
+                // 宿主看到的是 StateChanged(Disconnected)=1,足以证明定时器触发了失败路径。
+                if matches!(r, Reply::Event(Event::StateChanged { state: 1 })) {
+                    closed = true;
+                }
+            }
+            if closed { break; }
+        }
+        assert!(closed, "认证超时后 driver 应关闭连接并排重连");
+    }
 
     #[tokio::test]
     async fn connects_authenticates_and_reaches_ready() {

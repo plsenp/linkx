@@ -601,11 +601,19 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
   `sdk/spec/messages.txt`;Rust 解码断言字段并 encode 回同一字节;
 - cargo test --workspace 55 项全绿;portability 通过。
 
+### 13.10 里程碑 9:控制协议与 FFI 映射(已完成)
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| 控制协议 schema | `sdk/proto/linkx/sdk/v1/client.proto` + `buf.yaml` | `buf lint` 通过 |
+| 手写 Request/Reply 编解码 | `sdk/rust/crates/core/src/control.rs` | roundtrip 测试;空消息也写 tag+len |
+| FFI 映射 | `sdk/rust/crates/core/src/ffi.rs`:`execute(Request)`、`outcome_to_replies`,TimerId/State/CloseReason 与 schema 对齐 | 2 条映射测试 |
+
 剩余(P2 收尾,按优先级):
-1. `linkx.sdk.v1` 控制协议(Request/Reply)的 Rust 类型与 `post/poll` 两个
-   FFI 函数的字节映射——P2 最后一块大项;
-2. session 场景迁入 JSON 契约用例,凑齐 P2 验收的 21+ 条;
-3. 更新 §9 P2 验收状态并做整体回顾。
+1. StoreCmd(本地消息库通道)与 ClientEvent 未映射分支(RecordRevoked/
+   SendFailed/Error/Fatal/HistoryRequested)→ 扩展 schema 并映射;
+2. 控制消息的 Go 黄金字节对拍;
+3. session 场景迁入 JSON 契约用例,凑齐 P2 验收的 21+ 条并更新 §9。
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

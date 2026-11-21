@@ -53,6 +53,7 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 | `proto/` | 协议定义的唯一来源(protobuf + buf),**公共契约** | 可用 |
 | `internal/app/` | 进程骨架:日志、PG/NATS 连接、信号、子系统记账、gRPC 优雅关停 | 可用 |
 | `internal/wire/` | 装配层:core / ingress 共用的配置形状(`EntrySettings`)与入口服务装配(`NewEntry`) | 可用 |
+| `internal/obs/` | 可观测性:日志(slog + trace_id)、指标(Prometheus)、链路追踪(OTel/OTLP) | 可用 |
 | `internal/gateway/` | 长连接接入:认证、协议、ack、心跳、下行扇出(`GatewayPushService`) | 可用 |
 | `internal/presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
 | `internal/ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
@@ -631,6 +632,8 @@ go test -race ./...
   恢复/围栏/冲突检测、运维约束与演练清单。**动 sequencer 之前必读。**
 - [`docs/oa-integration.md`](docs/oa-integration.md):OA 接入的契约与阶段二改动清单
   (卡片动作上行、卡片状态下行、成员同步)。
+- [`docs/observability.md`](docs/observability.md):日志/指标/链路追踪的配置、
+  指标清单、trace 传播边界与排查手册。
 - [`docs/style.md`](docs/style.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
 - [`docs/sequencer-handover.md`](docs/sequencer-handover.md):定序模块的心智模型、易踩点、运维手册。
 - [`internal/sequencer/README.md`](internal/sequencer/README.md):九条不变量与代码位置对照。

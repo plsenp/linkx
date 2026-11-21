@@ -38,6 +38,7 @@ import (
 
 	"github.com/plsenp/linkx/internal/app"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/wire"
 )
 
@@ -59,10 +60,16 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := app.NewLogger(cfg.LogLevel)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
 	if err != nil {
@@ -72,7 +79,9 @@ func run(path string) error {
 
 	// 校验、会话状态、历史、已读、relay、管理查询、冷读 —— 两个入口进程
 	// 完全相同的装配在 wire 里,这里只需要决定它跑在哪个进程边界。
-	entry, err := wire.NewEntry(rootCtx, cfg.EntrySettings.Runtime(), pool, log)
+	entryCfg := cfg.EntrySettings.Runtime()
+	entryCfg.Obs = rt
+	entry, err := wire.NewEntry(rootCtx, entryCfg, pool, log)
 	if err != nil {
 		return err
 	}
@@ -134,8 +143,19 @@ func run(path string) error {
 // 本进程没有额外配置项。
 type config struct {
 	wire.EntrySettings
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
-	return c.EntrySettings.SetDefaults()
+	if err := c.EntrySettings.SetDefaults(); err != nil {
+		return err
+	}
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	c.Obs.SetDefaults("linkx-ingress")
+	return nil
 }

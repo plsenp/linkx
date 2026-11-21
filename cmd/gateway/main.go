@@ -28,6 +28,7 @@ import (
 	"github.com/plsenp/linkx/internal/clients/readclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/gateway"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
@@ -50,14 +51,23 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
+	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	// 到消息服务的 gRPC 连接。它是长连接复用的,不是每客户端一条。
 	//
 	// IngressService 与 HistoryService 都在 core 上,共用这一条连接 ——
 	// 两条独立的连接只会让 keepalive、重连状态、连接数各维护一份。
-	mc, err := ingressclient.Dial(cfg.CoreAddr, cfg.Auth.DialOptions()...)
+	mc, err := ingressclient.Dial(cfg.CoreAddr, append(cfg.Auth.DialOptions(), rt.DialOptions()...)...)
 	if err != nil {
 		return err
 	}
@@ -66,14 +76,10 @@ func run(path string) error {
 	rc := readclient.NewFromConn(mc.Conn())
 	cc := convclient.NewFromConn(mc.Conn())
 
-	// Serve 用可取消的根 ctx;信号不直接取消它,否则引擎会硬停、跳过优雅排空。
-	rootCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	// 认证先装配:配错(两个都配/都不配/证书文件缺失)是部署时能立刻发现的
 	// 错,没必要先花时间建 gRPC 连接和 Redis 探针,再在一个更远的报错里
 	// 把它盖住。
-	auth, closeAuth, err := setupAuth(&cfg, log)
+	auth, closeAuth, err := setupAuth(&cfg, log, rt.DialOptions())
 	if err != nil {
 		return err
 	}
@@ -120,6 +126,25 @@ func run(path string) error {
 		return err
 	}
 
+	// 业务计数:网关自己统计的认证/发送/失败,采样时读原子计数。
+	mx := rt.Metrics()
+	gst := func(f func() (int64, int64, int64), idx int) func() float64 {
+		return func() float64 {
+			authed, sent, failed := f()
+			switch idx {
+			case 0:
+				return float64(authed)
+			case 1:
+				return float64(sent)
+			default:
+				return float64(failed)
+			}
+		}
+	}
+	mx.CounterFunc("gateway_authed_total", "认证通过的连接/请求数。", gst(srv.Stats, 0))
+	mx.CounterFunc("gateway_sent_total", "成功下发的帧数。", gst(srv.Stats, 1))
+	mx.CounterFunc("gateway_failed_total", "下发失败的帧数。", gst(srv.Stats, 2))
+
 	errCh := make(chan error, 2)
 	go func() { errCh <- srv.Serve(rootCtx) }()
 
@@ -132,7 +157,7 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
-	gs := grpc.NewServer(cfg.Auth.ServerOptions()...)
+	gs := grpc.NewServer(append(rt.ServerOptions(), cfg.Auth.ServerOptions()...)...)
 	gatewayv1.RegisterGatewayPushServiceServer(gs, srv.PushService())
 	go func() {
 		// GracefulStop / Stop 之后 Serve 返回 ErrServerStopped,那不是故障。
@@ -326,6 +351,9 @@ type config struct {
 		// HandshakeTimeout 是单连接握手上限,默认 10s。
 		HandshakeTimeout appconfig.Duration `json:"handshake_timeout"`
 	} `json:"tls"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -366,6 +394,11 @@ func (c *config) setDefaults() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	c.Obs.SetDefaults("linkx-gateway")
 	if c.CoreAddr == "" {
 		return errors.New("core_addr 不能为空")
 	}
@@ -381,7 +414,7 @@ func (c *config) setDefaults() error {
 }
 
 // setupAuth 按配置建立认证能力。返回的 cleanup 在关停时调用。
-func setupAuth(cfg *config, log *slog.Logger) (gateway.Authenticator, func(), error) {
+func setupAuth(cfg *config, log *slog.Logger, dialOpts []grpc.DialOption) (gateway.Authenticator, func(), error) {
 	if cfg.AuthService.Addr == "" {
 		log.Warn("使用静态 token 表:无法吊销、没有过期,只允许用于开发联调")
 		return gateway.StaticTokens(cfg.Tokens), func() {}, nil
@@ -394,7 +427,7 @@ func setupAuth(cfg *config, log *slog.Logger) (gateway.Authenticator, func(), er
 		CacheSize:   cfg.AuthService.CacheSize,
 		MaxInflight: cfg.AuthService.MaxInflight,
 		Logger:      log,
-	}, cfg.Auth.DialOptions()...)
+	}, append(cfg.Auth.DialOptions(), dialOpts...)...)
 	if err != nil {
 		return nil, nil, err
 	}

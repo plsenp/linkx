@@ -20,6 +20,7 @@ import (
 	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/history"
 	"github.com/plsenp/linkx/internal/ingress"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/read"
 	"github.com/plsenp/linkx/internal/store"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
@@ -53,6 +54,10 @@ type EntryConfig struct {
 	// Receipts 是可选的 NATS 连接:调用方已有连接就传进来复用,
 	// 为 nil 时 Entry 自建一条并负责关闭。
 	Receipts *nats.Conn
+
+	// Obs 是可选的观测句柄:非 nil 时给入口 gRPC 与管理端口挂
+	// trace/metrics/错误日志拦截器。
+	Obs *obs.Runtime
 }
 
 // Entry 是一组「入口服务」的装配结果:IngressService / ConvService /
@@ -137,7 +142,9 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", cfg.Listen, err)
 	}
-	e.gs = grpc.NewServer(cfg.Callers.ServerOptions()...)
+	// 观测拦截器放在最外层:先建 span/记指标,鉴权拒绝也会被记录。
+	serverOpts := obs.ServerOptionsFor(cfg.Callers.ServerOptions(), cfg.Obs)
+	e.gs = grpc.NewServer(serverOpts...)
 
 	// 后台撤回的判定。它不跟 validation 开关走:那个开关的语义是
 	// 「信任调用方」,而后台撤回本来就只有被令牌认证为管理端的调用方
@@ -246,7 +253,8 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		if err != nil {
 			return nil, fmt.Errorf("listen admin %s: %w", cfg.Admin.Listen, err)
 		}
-		e.adminGS = admin.NewServer(pool, cfg.Admin.Token, log)
+		e.adminGS = admin.NewServer(pool, cfg.Admin.Token, log,
+			obs.ServerOptionsFor(nil, cfg.Obs)...)
 		log.Info("admin service listening", "addr", cfg.Admin.Listen,
 			"token", map[bool]string{true: "set", false: "EMPTY (all requests refused)"}[cfg.Admin.Token != ""])
 	}

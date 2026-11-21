@@ -25,6 +25,7 @@ import (
 	"github.com/plsenp/linkx/internal/clients/authclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/media"
+	"github.com/plsenp/linkx/internal/obs"
 )
 
 func main() {
@@ -64,6 +65,9 @@ type config struct {
 	MaxInflightPerUID int `json:"max_inflight_per_uid"`
 
 	LogLevel string `json:"log_level"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -93,11 +97,16 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	// 证书先加载:配错是部署时能立刻发现的错(与 gateway 同一立场)。
 	blob, err := archive.NewS3(rootCtx, cfg.ObjectStore)

@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/store"
 )
 
@@ -46,11 +47,16 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
 	if err != nil {
@@ -72,6 +78,15 @@ func run(path string) error {
 		return err
 	}
 	defer cons.Close()
+
+	// 业务计数:用已有 Stats() 回调暴露,不在落库热路径加埋点。
+	mx := rt.Metrics()
+	mx.CounterFunc("store_stored_total", "落库成功的记录数。",
+		func() float64 { return float64(cons.Stats().Stored) })
+	mx.CounterFunc("store_duplicates_total", "主键去重吸收的重复记录数(offset 提交失败/重启的信号)。",
+		func() float64 { return float64(cons.Stats().Duplicates) })
+	mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
+		func() float64 { return float64(cons.Stats().Invalid) })
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- cons.Run(rootCtx) }()
@@ -113,6 +128,9 @@ type config struct {
 	LogLevel      string   `json:"log_level"`
 
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -125,6 +143,12 @@ func (c *config) setDefaults() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	c.Obs.SetDefaults("linkx-store")
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)
 	}

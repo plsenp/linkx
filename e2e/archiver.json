@@ -17,5 +17,10 @@
     "region": "us-east-1",
     "secure": false,
     "prefix": "v1"
+  },
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59708"
+    }
   }
 }

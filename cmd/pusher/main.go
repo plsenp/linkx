@@ -29,6 +29,7 @@ import (
 	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
 )
@@ -51,11 +52,16 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	// ---- PG:群成员 ----
 	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
@@ -88,7 +94,7 @@ func run(path string) error {
 	}
 
 	// ---- 网关连接池 ----
-	pc := pushclient.New(log, cfg.Auth.DialOptions()...)
+	pc := pushclient.New(log, append(cfg.Auth.DialOptions(), rt.DialOptions()...)...)
 	defer pc.Close()
 
 	fan, err := pusher.NewFanout(conv.NewMemberSource(conv.NewStore(pool), cfg.MemberCache.toConv(), log), reader, pc, pusher.Config{
@@ -102,6 +108,18 @@ func run(path string) error {
 	if err != nil {
 		return err
 	}
+
+	// 业务计数:fanout 已有 Stats(),采样时读原子计数即可。
+	pst := func(f func(pusher.Stats) int64) func() float64 {
+		return func() float64 { return float64(f(fan.Stats())) }
+	}
+	mx := rt.Metrics()
+	mx.CounterFunc("pusher_messages_total", "处理的消息数。", pst(func(s pusher.Stats) int64 { return s.Messages }))
+	mx.CounterFunc("pusher_delivered_total", "成功推送的收件人次。", pst(func(s pusher.Stats) int64 { return s.Delivered }))
+	mx.CounterFunc("pusher_failed_total", "推送失败人次。", pst(func(s pusher.Stats) int64 { return s.Failed }))
+	mx.CounterFunc("pusher_offline_total", "收件人不在线的次数。", pst(func(s pusher.Stats) int64 { return s.Offline }))
+	mx.CounterFunc("pusher_no_route_total", "收件人没有可用网关的次数。", pst(func(s pusher.Stats) int64 { return s.NoRoute }))
+	mx.CounterFunc("pusher_dead_total", "超过重试预算被放弃的批次数。", pst(func(s pusher.Stats) int64 { return s.Dead }))
 
 	// ---- NATS:已读回执事件 ----
 	//
@@ -233,6 +251,9 @@ type config struct {
 
 	// Auth 是出站身份:pusher 调网关的 GatewayPushService 时用。
 	Auth caller.Settings `json:"auth"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -251,6 +272,12 @@ func (c *config) setDefaults() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	c.Obs.SetDefaults("linkx-pusher")
 	if c.LookupBatch <= 0 {
 		c.LookupBatch = 500
 	}

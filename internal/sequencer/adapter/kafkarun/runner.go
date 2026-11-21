@@ -464,6 +464,29 @@ func (r *Runner) resumeLoop(ctx context.Context) {
 	}
 }
 
+// Stats 聚合当前在线 worker 的计数。
+//
+// 视角是「当前归属的分区」:分区迁移后新 owner 从自己的检查点继续,
+// 所以这是瞬时视图而不是进程生命周期累计 —— 指标名用 gauge 语义(snapshot
+// 失败用 total 因为它是单调的、只增不减)。
+func (r *Runner) Stats() seq.Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out seq.Stats
+	for _, h := range r.hs {
+		s := h.w.Stats()
+		out.Processed += s.Processed
+		out.Duplicates += s.Duplicates
+		out.Invalid += s.Invalid
+		out.Snapshots += s.Snapshots
+		out.SnapshotFailures += s.SnapshotFailures
+		out.EventDedupErrors += s.EventDedupErrors
+		out.DedupEntries += s.DedupEntries
+		out.Inflight += s.Inflight
+	}
+	return out
+}
+
 // Close 先停 worker(需要 producer 完成在途 ack),再关两个 client。
 func (r *Runner) Close() {
 	r.mu.Lock()

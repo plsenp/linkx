@@ -1,7 +1,9 @@
 {
   "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
   "nats_url": "nats://127.0.0.1:54222",
-  "kafka_brokers": ["127.0.0.1:57909"],
+  "kafka_brokers": [
+    "127.0.0.1:57909"
+  ],
   "raw_topic": "raw",
   "seq_topic": "kafka-seq",
   "consumer_group": "linkx-sequencer",
@@ -16,5 +18,10 @@
     "persist_timeout": "15s",
     "max_convs": 1048576,
     "queue_batches": 256
+  },
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59704"
+    }
   }
 }

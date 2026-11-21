@@ -27,6 +27,7 @@ import (
 	"github.com/plsenp/linkx/internal/archive"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
+	"github.com/plsenp/linkx/internal/obs"
 )
 
 func main() {
@@ -81,6 +82,9 @@ type config struct {
 		Secure    bool   `json:"secure"`
 		Prefix    string `json:"prefix"`
 	} `json:"object_store"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -90,6 +94,11 @@ func (c *config) setDefaults() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	c.Obs.SetDefaults("linkx-archiver")
 	if c.Archive.HotWindow <= 0 {
 		c.Archive.HotWindow = appconfig.Duration(90 * 24 * time.Hour)
 	}
@@ -137,8 +146,13 @@ func run(path string, once bool, mode string) error {
 	if mode == "gc" && !cfg.gcOn() {
 		return errors.New("gc.enabled=false:GC 循环没有启动(只跑一轮用 -once -mode=gc)")
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: appconfig.ParseLevel(cfg.LogLevel)}))
-	slog.SetDefault(log)
+	rt, err := obs.Setup(context.Background(), cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()

@@ -28,6 +28,8 @@ import (
 
 	"github.com/plsenp/linkx/internal/app"
 	appconfig "github.com/plsenp/linkx/internal/config"
+	"github.com/plsenp/linkx/internal/obs"
+	seq "github.com/plsenp/linkx/internal/sequencer"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
 	"github.com/plsenp/linkx/internal/wire"
@@ -51,10 +53,16 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := app.NewLogger(cfg.LogLevel)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	// ---- PG:检查点、会话 seq、去重段 ----
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
@@ -75,6 +83,28 @@ func run(path string) error {
 	if err != nil {
 		return err
 	}
+
+	// sequencer 业务指标(与 cmd/core 内嵌版本一致)。
+	sq := func(f func(seqStats) int64) func() float64 {
+		return func() float64 { return float64(f(runner.Stats())) }
+	}
+	mx := rt.Metrics()
+	mx.CounterFunc("sequencer_processed_total", "已定序的 raw 记录数。",
+		sq(func(s seqStats) int64 { return s.Processed }))
+	mx.CounterFunc("sequencer_duplicates_total", "去重命中的记录数(重发/重投)。",
+		sq(func(s seqStats) int64 { return s.Duplicates }))
+	mx.CounterFunc("sequencer_invalid_total", "畸形记录数(不占 seq)。",
+		sq(func(s seqStats) int64 { return s.Invalid }))
+	mx.CounterFunc("sequencer_snapshots_total", "成功持久化的快照数。",
+		sq(func(s seqStats) int64 { return s.Snapshots }))
+	mx.CounterFunc("sequencer_snapshot_failures_total", "失败的快照数(PG 抖动信号)。",
+		sq(func(s seqStats) int64 { return s.SnapshotFailures }))
+	mx.CounterFunc("sequencer_event_dedup_errors_total", "持久去重查询失败次数。",
+		sq(func(s seqStats) int64 { return s.EventDedupErrors }))
+	mx.GaugeFunc("sequencer_dedup_entries", "内存去重表条目数。",
+		func() float64 { return float64(runner.Stats().DedupEntries) })
+	mx.GaugeFunc("sequencer_inflight", "已 emit 未确认的 kafka-seq 记录数。",
+		func() float64 { return float64(runner.Stats().Inflight) })
 
 	// worker 放弃分区后 Run 不会因此返回(其余分区还在跑),必须靠这个钩子
 	// 把进程带下去。default 分支丢弃后续错误:进程已经在退了,原因记第一条。
@@ -129,6 +159,9 @@ func run(path string) error {
 
 // ---- 配置 ----
 
+// seqStats 是 Runner.Stats() 的返回类型别名,避免在配置区引入 seq 包名。
+type seqStats = seq.Stats
+
 type config struct {
 	// Kafka 的字段平铺在顶层(kafka_brokers / raw_topic / ...),与旧格式一致。
 	wire.Kafka
@@ -142,6 +175,9 @@ type config struct {
 
 	// Sequencer 调参块;与 cmd/core 共用同一份默认值。
 	Sequencer wire.SequencerTuning `json:"sequencer"`
+
+	// Obs 是可观测性配置(日志/指标/trace)。
+	Obs obs.Settings `json:"obs"`
 }
 
 func (c *config) setDefaults() error {
@@ -159,6 +195,14 @@ func (c *config) setDefaults() error {
 	}
 	c.Kafka.SetDefaults()
 	c.Sequencer.SetDefaults()
+
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	if c.Obs.Instance == "" {
+		c.Obs.Instance = c.Kafka.InstanceID
+	}
+	c.Obs.SetDefaults("linkx-sequencer")
 
 	if c.PGDSN == "" {
 		return errors.New("pg_dsn 不能为空")

@@ -15,5 +15,10 @@
   },
   "max_bytes": 1048576,
   "max_inflight_per_uid": 3,
-  "log_level": "info"
+  "log_level": "info",
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59707"
+    }
+  }
 }

@@ -31,8 +31,10 @@ import (
 	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
+	seq "github.com/plsenp/linkx/internal/sequencer"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
 	"github.com/plsenp/linkx/internal/store"
@@ -57,11 +59,18 @@ func run(path string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
-	log := app.NewLogger(cfg.LogLevel)
-
 	// 根 ctx 只由关停流程取消;信号不直接取消它,否则引擎会硬停。
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// 可观测性三件套:日志(带 trace_id)/ 指标端点 / trace provider。
+	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	if err != nil {
+		return err
+	}
+	defer rt.Shutdown()
+	rt.RunHTTP()
+	log := rt.Log()
 
 	// ---- PG:sequencer 的检查点、去重段,以及入口服务的会话/消息 ----
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
@@ -82,6 +91,7 @@ func run(path string) error {
 	// 同一套重连策略,没必要再开一条。
 	entryCfg := cfg.EntrySettings.Runtime()
 	entryCfg.Receipts = nc
+	entryCfg.Obs = rt
 	entry, err := wire.NewEntry(rootCtx, entryCfg, pool, log)
 	if err != nil {
 		return err
@@ -94,6 +104,29 @@ func run(path string) error {
 	if err != nil {
 		return err
 	}
+
+	// sequencer 业务指标:处理量/去重/快照失败/事件去重降级。采样时读
+	// Runner.Stats()(聚合在线 worker 的原子计数),不碰热路径。
+	sq := func(f func(seq.Stats) int64) func() float64 {
+		return func() float64 { return float64(f(runner.Stats())) }
+	}
+	mxs := rt.Metrics()
+	mxs.CounterFunc("sequencer_processed_total", "已定序的 raw 记录数。",
+		sq(func(s seq.Stats) int64 { return s.Processed }))
+	mxs.CounterFunc("sequencer_duplicates_total", "去重命中的记录数(重发/重投)。",
+		sq(func(s seq.Stats) int64 { return s.Duplicates }))
+	mxs.CounterFunc("sequencer_invalid_total", "畸形记录数(不占 seq)。",
+		sq(func(s seq.Stats) int64 { return s.Invalid }))
+	mxs.CounterFunc("sequencer_snapshots_total", "成功持久化的快照数。",
+		sq(func(s seq.Stats) int64 { return s.Snapshots }))
+	mxs.CounterFunc("sequencer_snapshot_failures_total", "失败的快照数(PG 抖动信号)。",
+		sq(func(s seq.Stats) int64 { return s.SnapshotFailures }))
+	mxs.CounterFunc("sequencer_event_dedup_errors_total", "持久去重查询失败次数(>0 表示退化到内存窗口)。",
+		sq(func(s seq.Stats) int64 { return s.EventDedupErrors }))
+	mxs.GaugeFunc("sequencer_dedup_entries", "内存去重表条目数。",
+		func() float64 { return float64(runner.Stats().DedupEntries) })
+	mxs.GaugeFunc("sequencer_inflight", "已 emit 未确认的 kafka-seq 记录数。",
+		func() float64 { return float64(runner.Stats().Inflight) })
 
 	// sequencer 放弃分区后内存状态已不可信,必须让整个进程退出。
 	// 这里不 panic(那会跳过所有收尾),而是走正常关停再返回错误。
@@ -137,6 +170,14 @@ func run(path string) error {
 		}
 		defer cons.Close()
 		g.Go("store", func() error { return cons.Run(rootCtx) })
+
+		mx := rt.Metrics()
+		mx.CounterFunc("store_stored_total", "落库成功的记录数。",
+			func() float64 { return float64(cons.Stats().Stored) })
+		mx.CounterFunc("store_duplicates_total", "主键去重吸收的重复记录数。",
+			func() float64 { return float64(cons.Stats().Duplicates) })
+		mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
+			func() float64 { return float64(cons.Stats().Invalid) })
 	} else {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}
@@ -163,7 +204,7 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
-		pc := pushclient.New(log, cfg.Auth.DialOptions()...)
+		pc := pushclient.New(log, append(cfg.Auth.DialOptions(), rt.DialOptions()...)...)
 		defer pc.Close()
 
 		// 收件人来自 convStore:校验读的状态、ConvService 写的状态、
@@ -184,6 +225,18 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
+		// 业务计数:fanout 已有 Stats(),回调暴露即可(采样时读原子计数)。
+		pst := func(f func(pusher.Stats) int64) func() float64 {
+			return func() float64 { return float64(f(fan.Stats())) }
+		}
+		mx := rt.Metrics()
+		mx.CounterFunc("pusher_messages_total", "处理的消息数。", pst(func(s pusher.Stats) int64 { return s.Messages }))
+		mx.CounterFunc("pusher_delivered_total", "成功推送的收件人次。", pst(func(s pusher.Stats) int64 { return s.Delivered }))
+		mx.CounterFunc("pusher_failed_total", "推送失败人次。", pst(func(s pusher.Stats) int64 { return s.Failed }))
+		mx.CounterFunc("pusher_offline_total", "收件人不在线的次数。", pst(func(s pusher.Stats) int64 { return s.Offline }))
+		mx.CounterFunc("pusher_no_route_total", "收件人没有可用网关的次数。", pst(func(s pusher.Stats) int64 { return s.NoRoute }))
+		mx.CounterFunc("pusher_dead_total", "超过重试预算被放弃的批次数。", pst(func(s pusher.Stats) int64 { return s.Dead }))
+
 		// 已读回执的订阅也在这里:回执的推送路径与消息完全一致
 		// (同一份 fanout、同一份 presence、同一批网关连接)。
 		receiptHub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
@@ -273,6 +326,9 @@ func run(path string) error {
 type config struct {
 	wire.EntrySettings
 
+	// Obs 是可观测性配置(日志/指标/trace),默认全关,逐进程按需打开。
+	Obs obs.Settings `json:"obs"`
+
 	// SessionTimeout 是 sequencer 消费组的会话超时。
 	SessionTimeout appconfig.Duration `json:"session_timeout"`
 
@@ -323,6 +379,15 @@ func (c *config) setDefaults() error {
 		c.SessionTimeout = appconfig.Duration(10 * time.Second)
 	}
 	c.Sequencer.SetDefaults()
+
+	// 老配置里的 log_level / instance_id 继续生效:obs 没显式配置时沿用它们。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	if c.Obs.Instance == "" {
+		c.Obs.Instance = c.InstanceID
+	}
+	c.Obs.SetDefaults("linkx-core")
 
 	if c.Pusher.LookupBatch <= 0 {
 		c.Pusher.LookupBatch = 500

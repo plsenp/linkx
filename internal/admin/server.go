@@ -18,10 +18,10 @@ import (
 // 调用方负责 net.Listen 与 Serve;停机走调用方的统一逻辑。
 // token 传空也允许(拦截器会拒绝所有请求)—— 让「忘了配密钥」
 // 表现为显式的 401 而不是启动失败,进程其他功能不受影响。
-func NewServer(pool *pgxpool.Pool, token string, log *slog.Logger) *grpc.Server {
-	gs := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(TokenUnaryInterceptor(token)),
-	)
+func NewServer(pool *pgxpool.Pool, token string, log *slog.Logger, opts ...grpc.ServerOption) *grpc.Server {
+	// 调用方选项在前(观测拦截器在最外层),令牌校验在最后一道。
+	opts = append(opts, grpc.ChainUnaryInterceptor(TokenUnaryInterceptor(token)))
+	gs := grpc.NewServer(opts...)
 	adminv1.RegisterAdminServiceServer(gs, NewService(NewStore(pool)))
 	log.Info("admin service registered")
 	return gs

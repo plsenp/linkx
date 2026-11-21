@@ -29,5 +29,10 @@
       "name": "pusher",
       "token": "tk-pusher"
     }
+  },
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59706"
+    }
   }
 }

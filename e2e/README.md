@@ -88,6 +88,7 @@ PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则�
 | media HTTP | 8200 |
 | admin gRPC(core/ingress) | 9290 |
 | gateway 推送 gRPC | 9091 |
+| 指标/健康端点 | 59701–59708(按进程,见各 `*.json` 的 `obs.metrics.listen`) |
 
 形态 A 的 core 与形态 B 的 ingress 都监听 9090:gateway 的 `core_addr` 不用改,
 两种形态切换对网关零配置。sequencer / store / pusher 没有监听端口,只消费。

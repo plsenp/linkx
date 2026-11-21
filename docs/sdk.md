@@ -402,8 +402,8 @@ ORDER BY ts DESC LIMIT ?;
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| P0(1.5–2w) | `proto/` 独立 module + `sdk/spec` 黄金帧 + Rust workspace + Go↔Rust wire 对拍 + wasm 体积 spike + SQLite 体积 spike | 字节一致;体积数字出来(wasm/每 ABI) |
-| P1(1w,可并行) | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试) |
+| P0(1.5–2w)✅ | `proto/` 独立 module + `sdk/spec` 黄金帧 + Rust workspace + Go↔Rust wire 对拍 + wasm 体积 spike + SQLite 体积 spike | 字节一致;体积数字出来(wasm/每 ABI)。见 §11 |
+| P1(1w,可并行)✅ | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试)。见 §12 |
 | P2(3–4w) | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿 |
 | P3(3–4w) | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、sync.db;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | 真机/模拟器收发、切网重连、代理 407/502 流程;e2e 8 条 |
 | P4(2–3w) | messages.db:写入/查询/统计/清理/维护 + 撤回合并 + 存储健壮性测试 | 本地查询契约 + 10 万条性能 + 崩溃/磁盘满演练 |
@@ -484,6 +484,36 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 4. `sdk/spec/conformance/` 用例与 runner(P2);
 5. `sdk/go` Server SDK(P1)。
 
+## 12. P1 落地记录(2026-11-21)
+
+目标:让内部服务 / OA 先能接入(Go),不依赖客户端内核进度。
+
+### 12.1 已落地
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| Go Server SDK | `sdk/go`(独立 module `github.com/plsenp/linkx/sdk`) | `GOWORK=off go test ./...` |
+| caller 连接与身份 | `sdk/go/server/client.go`(x-linkx-caller/token,default-deny,拨号即等 Ready) | e2e 契约测试:元数据被 `internal/caller` 接受 |
+| 业务方法 | `SendAsService`、`Revoke`、`CreateConv/AddMember/RemoveMember/DissolveConv`、`HistoryList`、`MarkRead/GetReads/ListDialogs`;其余走生成的 client | 编译 + 契约测试 |
+| 错误分类 | `server.BusinessError`(不重试)vs `server.Retryable`(status codes) | e2e:业务拒绝断言不可重试;Unauthenticated 不可重试 |
+| webhook 验签 | `sdk/go/server/webhook`(HMAC-SHA256 + 时间戳 ±5min + constant-time;CardAction 解析) | 8 组反例(篡改/过期/未来/缺头/错密钥/空密钥 fail-closed) |
+| Admin 内部客户端 | `internal/adminclient`(独立 `x-admin-token`、fail-closed;只给 BFF/运维工具) | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
+| 模块边界 | root `go.mod` 加 `replace .../sdk => ./sdk/go`;sdk 只依赖 proto/grpc | 两种构建模式通过 |
+
+### 12.2 刻意不做
+
+- Server SDK **不包含** AdminService(独立端口/独立令牌,放 `internal/adminclient`);
+- **不提供匿名调用**:Caller 为空时 Dial 直接失败(服务端也是 default-deny);
+- **不封装业务权限判定**:群管理/内容类型由服务端按调用方白名单校验,SDK 只搬运。
+
+### 12.3 验收结论
+
+- OA 侧所需的最小闭环已具备:以 bot 身份发消息(`SendAsService`)+ 接收入口
+  回调(`webhook.Verify/ParseCardAction`);成员同步所需的 `AddMember/RemoveMember`
+  也已封装;
+- 管理后台 BFF 可用 `internal/adminclient` 访问 AdminService,不经过公共 SDK;
+- 下一阶段:客户端 Rust core(P2)与 OA 卡片链路(P6)可以并行推进。
+
 ## 附录:与 v1 的差异
 
 | 项 | v1 | v2 |
@@ -498,4 +528,5 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | FFI | — | `linkx.sdk.v1` Request/Reply(两个字节函数) |
 | 代理 | 未涉及 | HTTP CONNECT + Basic + 平台发现 |
 | 契约测试 | 20 条 × Go/TS 两 runner | 21+ 条 × Rust runner + native/wasm parity + Go 对拍 |
+
 

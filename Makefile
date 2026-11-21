@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability
+.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability sdk-go-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -38,3 +38,7 @@ sdk-test:
 
 sdk-portability:
 	cd sdk/rust && ./scripts/portability.sh
+
+# Go 侧 SDK 是独立 module(proto/sdk 都在 root go.work 之外),必须 GOWORK=off。
+sdk-go-test:
+	cd sdk/go && GOWORK=off go test ./...

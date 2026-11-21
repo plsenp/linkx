@@ -1,7 +1,7 @@
 # 端到端验证
 
 两个部署形态 × 五个中间件(PG / Redis / NATS / Kafka / SeaweedFS),同一个
-断言套件(`bin/e2e`,42 条)。它验的是单元测试覆盖不到的那层:**协议在两端
+断言套件(`bin/e2e`,52 条)。它验的是单元测试覆盖不到的那层:**协议在两端
 解释是否一致、异步链路的时序、配置装配**。
 
 - **形态 A**:core(内嵌 store 消费者与 pusher)+ gateway,两个进程。
@@ -54,7 +54,7 @@ go build -o bin/archiver  ../cmd/archiver
 ./bin/pusher    -config pusher.json     # 推送
 ./bin/gateway   -config gateway.json
 
-# 5. 跑(两种形态都是这 42 条)
+# 5. 跑(两种形态都是这 52 条)
 ./bin/e2e
 ```
 
@@ -102,7 +102,7 @@ PKI 归 `crypto/tls` 自己。要单独重建证书:`./gencert.sh`(已存在则�
 ./bin/archiver -config archiver.json -mode=gc           # 只跑 GC
 ```
 
-标准套件的 42 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
+标准套件的 52 条不需要它。要手工看归档效果,把消息的时间戳挪老再跑一轮:
 
 ```sql
 -- 注意 100*86400*1000 在 PG 里是 integer 运算,会溢出报

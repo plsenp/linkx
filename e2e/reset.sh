@@ -29,9 +29,13 @@ if [ "$1" != "--keep" ]; then
 fi
 
 echo "== 重置 PG =="
+# 表清单要和 migrations/ 保持同步:漏一张表,上一轮的数据会活到下一轮。
+# 这里的 glob 是 migrations/*.sql(不是 000*.sql)—— 后者会漏掉 0010 之后
+# 的迁移(conv_seq.partition、seq_evt_dedup、conv_outbox.seq),表现为
+# 「表结构比代码旧」,报错却出现在业务查询里。
 docker exec -i $PG psql -q -U postgres -d linkx -c \
-  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg, conv_msg_cold_index, conv_msg_cold_floor, conv_msg_cold_export CASCADE"
-for f in "$REPO"/migrations/000*.sql; do
+  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg, seq_evt_dedup, conv_read, conv_msg_cold_index, conv_msg_cold_floor, conv_msg_cold_export CASCADE"
+for f in "$REPO"/migrations/*.sql; do
   docker exec -i $PG psql -q -U postgres -d linkx < "$f"
 done
 

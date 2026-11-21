@@ -588,9 +588,16 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 - 集成测试覆盖完整闭环:push 1 交付 → push 3 触发缺口 → 自动发 HISTORY(锚点=1)
   → 历史页返回 2 → 连续交付 2、3;cargo test --workspace 54 项全绿。
 
+### 13.8 里程碑 7:撤回墓碑解码(已完成)
+
+- `proto::Revoke` 解码(kind=revoke 的 body),Client 在 PUSH 分支解出
+  target_seq 交给 Sync 记墓碑;解不出来只少一个墓碑,不影响交付;
+- 集成测试:push 1 → push kind=revoke seq2(target=1) → 交付 2 且产生
+  `RecordRevoked{target:1,revoke:2}`;cargo test --workspace 55 项全绿。
+
 剩余(P2 收尾):
 - `linkx.sdk.v1` 控制协议(Request/Reply)的 Rust 类型与 FFI 字节映射;
-- Revoke 的 target_seq 解码(墓碑)与 HistoryResult 的 Go 黄金消息对拍;
+- HistoryResult 的 Go 黄金消息对拍;
 - session 场景迁入 JSON 契约用例,凑齐 21+ 条。
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;

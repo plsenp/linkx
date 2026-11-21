@@ -261,10 +261,17 @@ impl Client {
                         cmid: String::new(),
                         payload: push.body,
                     };
-                    // P2 阶段不解 Revoke 的 target_seq(里程碑 6 补);墓碑暂不更新。
+                    // kind=revoke:body 是 msgv1.Revoke,解出被撤回消息的 seq 交给 L3
+                    // 记墓碑;解不出来也不影响交付(只少一个墓碑)。
+                    let revoke_target = record
+                        .kind
+                        .eq(&Kind::Revoke)
+                        .then(|| proto::Revoke::decode(&record.payload).ok())
+                        .flatten()
+                        .map(|r| r.target_seq);
                     let effects = self.sync.on_push(crate::model::Push {
                         record,
-                        revoke_target: None,
+                        revoke_target,
                     });
                     out.push(self.from_effects(effects));
                 }

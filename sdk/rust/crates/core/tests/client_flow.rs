@@ -204,3 +204,20 @@ fn history_result_fills_gap_from_history_request() {
     }).collect();
     assert_eq!(seqs, vec![2, 3]);
 }
+
+#[test]
+fn revoke_body_marks_tombstone() {
+    let mut c = ready_client();
+    c.subscribe("c1");
+    let p1 = linkx_core::proto::Push { conv: "c1".into(), seq: 1, body: vec![], sender: "1".into(), ts: 1, kind: String::new() };
+    c.on_data(&inbound(8, p1.encode()));
+    // 构造 msgv1.Revoke{target_seq:1} 的 body:field1 varint = 0x08 0x01
+    let revoke = linkx_core::proto::Push { seq: 2, kind: "revoke".into(), body: vec![0x08, 0x01], ..p1 };
+    let out = c.on_data(&inbound(8, revoke.encode()));
+    assert!(out.events.iter().any(|e| matches!(
+        e,
+        ClientEvent::RecordRevoked { target_seq: 1, revoke_seq: 2, .. }
+    )));
+    let seqs: Vec<i64> = out.events.iter().filter_map(|e| match e { ClientEvent::Deliver(r) => Some(r.seq), _ => None }).collect();
+    assert_eq!(seqs, vec![2]);
+}

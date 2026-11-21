@@ -282,6 +282,28 @@ impl HistoryRequest {
     }
 }
 
+/// `linkx.msg.v1.Revoke`(kind="revoke" 的 body)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Revoke {
+    pub target_seq: i64,
+    pub target_sender: i64,
+}
+
+impl Revoke {
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 0) => m.target_seq = r.varint()? as i64,
+                (2, 0) => m.target_sender = r.varint()? as i64,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
 /// `linkx.history.v1.Message`(历史页里的一条)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HistoryMessage {

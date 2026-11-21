@@ -22,6 +22,7 @@ const CMD_ERROR: u16 = 7;
 const CMD_PUSH: u16 = 8;
 const CMD_KICK: u16 = 9;
 const CMD_HISTORY: u16 = 10;
+const CMD_HISTORY_RESULT: u16 = 11;
 
 /// 历史方向:FORWARD = 2(见 proto/linkx/history/v1/history.proto)。
 const DIRECTION_FORWARD: i32 = 2;
@@ -99,6 +100,8 @@ pub struct Client {
     codec: Codec,
     inbuf: Vec<u8>,
     conn_seq: u32,
+    /// 在途补拉的 连接内 seq -> conv(历史应答没有 conv 字段,只能按请求关联)。
+    history_inflight: std::collections::HashMap<u32, String>,
 }
 
 impl Client {
@@ -110,6 +113,7 @@ impl Client {
             codec,
             inbuf: Vec::new(),
             conn_seq: 0,
+            history_inflight: std::collections::HashMap::new(),
             cfg,
         }
     }
@@ -274,6 +278,30 @@ impl Client {
                 out.push({ let cmds = self.session.on_kick(); self.session_outcome(cmds) });
                 self.inbuf.clear();
             }
+            CMD_HISTORY_RESULT => {
+                match proto::HistoryResult::decode(&frame.payload) {
+                    Ok(result) => {
+                        if let Some(conv) = self.history_inflight.remove(&frame.seq) {
+                            let records = result
+                                .msgs
+                                .into_iter()
+                                .map(|m| Record {
+                                    conv: conv.clone(),
+                                    seq: m.seq,
+                                    ts: m.ts,
+                                    sender: m.sender,
+                                    kind: Kind::from_wire(&m.kind),
+                                    cmid: String::new(),
+                                    payload: m.body,
+                                })
+                                .collect();
+                            let effects = self.sync.on_history_page(&conv, records, result.has_more);
+                            out.push(self.from_effects(effects));
+                        }
+                    }
+                    Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                }
+            }
             CMD_PONG => {}
             // 未知 Cmd 必须忽略:服务端加命令不应强制客户端升级。
             _ => {}
@@ -346,13 +374,14 @@ impl Client {
                     });
                     let payload = proto::HistoryRequest {
                         uid,
-                        conv,
+                        conv: conv.clone(),
                         direction: DIRECTION_FORWARD,
                         seq: from_seq,
                         limit: limit.min(HISTORY_PAGE_LIMIT as u32) as i32,
                     }
                     .encode();
                     let seq = self.next_conn_seq();
+                    self.history_inflight.insert(seq, conv);
                     out.cmds.push(ClientCmd::SendFrame(self.frame(CMD_HISTORY, seq, payload)));
                 }
                 Effect::HistoryIdle { conv } => {

@@ -169,3 +169,38 @@ fn unknown_cmd_is_ignored() {
     assert!(out.events.is_empty());
     assert_eq!(c.state(), State::Ready);
 }
+
+#[test]
+fn history_result_fills_gap_from_history_request() {
+    let mut c = ready_client();
+    c.subscribe("c1");
+    // 1 已交付;3 是缺口 -> 自动发 HISTORY
+    let p1 = linkx_core::proto::Push { conv: "c1".into(), seq: 1, body: vec![], sender: "1".into(), ts: 1, kind: String::new() };
+    c.on_data(&inbound(8, p1.encode()));
+    let p3 = linkx_core::proto::Push { seq: 3, ..p1 };
+    let out = c.on_data(&inbound(8, p3.encode()));
+    let codec = Codec::gateway();
+    let history = out
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            ClientCmd::SendFrame(bytes) => Some(codec.decode(bytes).unwrap().0),
+            _ => None,
+        })
+        .find(|f| f.cmd == 10)
+        .expect("history frame");
+    assert_eq!(history.seq, 1, "补拉锚点=已交付游标");
+
+    let result = linkx_core::proto::HistoryResult {
+        msgs: vec![linkx_core::proto::HistoryMessage { seq: 2, sender: 1, kind: String::new(), body: vec![], ts: 2 }],
+        has_more: false,
+    };
+    let frame = codec.encode(&Frame::new(11, history.seq, result.encode())).unwrap();
+    let out = c.on_data(&frame);
+    // 历史页填上 2 后,缓存的 3 必须连续交付。
+    let seqs: Vec<i64> = out.events.iter().filter_map(|e| match e {
+        ClientEvent::Deliver(r) => Some(r.seq),
+        _ => None,
+    }).collect();
+    assert_eq!(seqs, vec![2, 3]);
+}

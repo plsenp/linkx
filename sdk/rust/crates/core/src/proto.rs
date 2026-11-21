@@ -282,6 +282,72 @@ impl HistoryRequest {
     }
 }
 
+/// `linkx.history.v1.Message`(历史页里的一条)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryMessage {
+    pub seq: i64,
+    pub sender: i64,
+    pub kind: String,
+    pub body: Vec<u8>,
+    pub ts: i64,
+}
+
+/// `linkx.history.v1.ListResponse` 的客户端关切字段(msgs/has_more)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryResult {
+    pub msgs: Vec<HistoryMessage>,
+    pub has_more: bool,
+}
+
+impl HistoryResult {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for m in &self.msgs {
+            let mut body = Vec::new();
+            put_varint_field(&mut body, 1, m.seq as u64);
+            put_varint_field(&mut body, 2, m.sender as u64);
+            put_string(&mut body, 3, &m.kind);
+            put_bytes(&mut body, 4, &m.body);
+            put_varint_field(&mut body, 5, m.ts as u64);
+            put_bytes(&mut out, 1, &body);
+        }
+        put_varint_field(&mut out, 2, self.has_more as u64);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 2) => {
+                    let raw = r.bytes()?;
+                    m.msgs.push(decode_history_message(raw)?);
+                }
+                (2, 0) => m.has_more = r.varint()? != 0,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn decode_history_message(buf: &[u8]) -> Result<HistoryMessage, ProtoError> {
+    let mut m = HistoryMessage::default();
+    let mut r = Reader::new(buf);
+    while let Some((tag, wt)) = r.tag()? {
+        match (tag, wt) {
+            (1, 0) => m.seq = r.varint()? as i64,
+            (2, 0) => m.sender = r.varint()? as i64,
+            (3, 2) => m.kind = r.string()?,
+            (4, 2) => m.body = r.bytes()?.to_vec(),
+            (5, 0) => m.ts = r.varint()? as i64,
+            _ => r.skip(wt)?,
+        }
+    }
+    Ok(m)
+}
+
 /// `linkx.gateway.v1.Error`(code 保留枚举数值)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Error {

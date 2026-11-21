@@ -581,9 +581,17 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 | 事件与动作 | `ClientEvent`(StateChanged/NeedToken/Deliver/Cursor/SendAcked/SendFailed/Kicked/Fatal/HistoryRequested)与 `ClientCmd`(Session 动作 + SendFrame) | 多帧合并/半帧缓冲/未知 Cmd 忽略/KICK 终态均有测试 |
 | 边界 | 适配层不感知 AUTH/心跳/补拉时机;Revoke 的 target_seq 解码留到里程碑 6 | — |
 
-### 13.7 里程碑 6(下一步)
+### 13.7 里程碑 6:历史补拉闭环(已完成)
 
-- 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),把 ClientEvent/ClientCmd 映射到 FFI 字节协议;
+- `proto::HistoryResult/HistoryMessage` 解码;Client 跟踪在途补拉的连接内 seq→conv,
+  收到 `CMD_HISTORY_RESULT` 后喂给 `Sync::on_history_page`;
+- 集成测试覆盖完整闭环:push 1 交付 → push 3 触发缺口 → 自动发 HISTORY(锚点=1)
+  → 历史页返回 2 → 连续交付 2、3;cargo test --workspace 54 项全绿。
+
+剩余(P2 收尾):
+- `linkx.sdk.v1` 控制协议(Request/Reply)的 Rust 类型与 FFI 字节映射;
+- Revoke 的 target_seq 解码(墓碑)与 HistoryResult 的 Go 黄金消息对拍;
+- session 场景迁入 JSON 契约用例,凑齐 21+ 条。
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+pub mod tls;
+
 use linkx_core::wire::{Codec, Frame, WireError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 

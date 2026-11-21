@@ -77,13 +77,23 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
             seq: record.seq,
         },
         ClientEvent::Cursor { conv, last_seq, max_seq } => Event::Cursor { conv, last_seq, max_seq },
-        ClientEvent::RecordRevoked { .. } => return Vec::new(), // 待 schema 对齐
+        ClientEvent::RecordRevoked {
+            conv,
+            target_seq,
+            revoke_seq,
+        } => Event::Revoked {
+            conv,
+            target_seq,
+            revoke_seq,
+        },
         ClientEvent::SendAcked { cmid, seq, dup } => Event::SendAcked { cmid, seq, dup },
-        ClientEvent::SendFailed { .. } => return Vec::new(),
-        ClientEvent::Error { .. } => return Vec::new(),
+        ClientEvent::SendFailed { cmid, retryable } => Event::SendFailed { cmid, retryable },
+        ClientEvent::Error { code, msg } => Event::Error { code, msg },
         ClientEvent::Kicked { reason } => Event::Kicked { reason },
-        ClientEvent::Fatal { .. } => return Vec::new(),
-        ClientEvent::HistoryRequested { .. } => return Vec::new(),
+        ClientEvent::Fatal { reason } => Event::Fatal { reason },
+        ClientEvent::HistoryRequested { conv, from_seq } => {
+            Event::HistoryRequested { conv, from_seq }
+        }
     };
     vec![Reply::Event(ev)]
 }
@@ -148,6 +158,27 @@ mod tests {
         c.on_connected();
         let replies = execute(&mut c, Request::ProvideToken { token: "tok".into() });
         assert!(replies.iter().any(|r| matches!(r, Reply::Frame { bytes } if !bytes.is_empty())));
+    }
+
+    #[test]
+    fn all_events_map_to_replies() {
+        use crate::client::{ClientEvent, Outcome};
+        let outcome = Outcome {
+            cmds: Vec::new(),
+            events: vec![
+                ClientEvent::RecordRevoked { conv: "c1".into(), target_seq: 1, revoke_seq: 2 },
+                ClientEvent::SendFailed { cmid: "m1".into(), retryable: true },
+                ClientEvent::Error { code: 4, msg: "timeout".into() },
+                ClientEvent::Fatal { reason: "bad proto".into() },
+                ClientEvent::HistoryRequested { conv: "c1".into(), from_seq: 3 },
+            ],
+        };
+        let replies = outcome_to_replies(outcome);
+        assert_eq!(replies.len(), 5);
+        assert!(replies.iter().all(|r| matches!(r, Reply::Event(_))));
+        for reply in replies {
+            assert!(!reply.encode().is_empty());
+        }
     }
 
     #[test]

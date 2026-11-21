@@ -260,7 +260,12 @@ pub enum Event {
     Deliver { conv: String, seq: i64 },
     Cursor { conv: String, last_seq: i64, max_seq: i64 },
     SendAcked { cmid: String, seq: i64, dup: bool },
+    Revoked { conv: String, target_seq: i64, revoke_seq: i64 },
+    SendFailed { cmid: String, retryable: bool },
+    Error { code: i32, msg: String },
     Kicked { reason: String },
+    Fatal { reason: String },
+    HistoryRequested { conv: String, from_seq: i64 },
 }
 
 impl Reply {
@@ -314,9 +319,34 @@ impl Reply {
                         put_uint(&mut ev, 3, *dup as u64);
                         6
                     }
+                    Event::Revoked { conv, target_seq, revoke_seq } => {
+                        put_string(&mut ev, 1, conv);
+                        put_uint(&mut ev, 2, *target_seq as u64);
+                        put_uint(&mut ev, 3, *revoke_seq as u64);
+                        5
+                    }
+                    Event::SendFailed { cmid, retryable } => {
+                        put_string(&mut ev, 1, cmid);
+                        put_uint(&mut ev, 2, *retryable as u64);
+                        7
+                    }
+                    Event::Error { code, msg } => {
+                        put_uint(&mut ev, 1, *code as u64);
+                        put_string(&mut ev, 2, msg);
+                        8
+                    }
                     Event::Kicked { reason } => {
                         put_string(&mut ev, 1, reason);
                         9
+                    }
+                    Event::Fatal { reason } => {
+                        put_string(&mut ev, 1, reason);
+                        10
+                    }
+                    Event::HistoryRequested { conv, from_seq } => {
+                        put_string(&mut ev, 1, conv);
+                        put_uint(&mut ev, 2, *from_seq as u64);
+                        11
                     }
                 };
                 let mut payload = Vec::new();

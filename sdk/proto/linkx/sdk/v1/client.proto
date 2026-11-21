@@ -1,0 +1,177 @@
+syntax = "proto3";
+
+// SDK 控制协议:宿主 ↔ linkx 客户端内核。
+//
+// 方向约定:
+//   Request  宿主 -> 内核(用户操作、socket 事件、定时器、存储回执)
+//   Reply    内核 -> 宿主(要写的帧、要排的定时器、业务事件、存储指令)
+//
+// 内核是 Sans-I/O 的:它不建 socket、不读时钟、不落盘;所有副作用都以
+// Reply 的形式交给宿主执行。宿主只需要一个线程顺序调用 post/poll。
+package linkx.sdk.v1;
+
+option go_package = "github.com/plsenp/linkx/sdk/proto/linkx/sdk/v1;sdkv1";
+
+// ---- 宿主 -> 内核 ----
+
+message Request {
+  oneof req {
+    Connect connect = 1;                   // 启动/切换到某个 profile(地址等由宿主决定)
+    ProvideToken provide_token = 2;        // 回应 NeedToken
+    Send send = 3;                         // 发送一条消息
+    Revoke revoke = 4;                     // 撤回
+    Subscribe subscribe = 5;
+    Unsubscribe unsubscribe = 6;
+    MarkRead mark_read = 7;                // 只更新本地未读口径;服务端上报走 History/Read 帧
+    NetworkChanged network_changed = 8;    // 切网:立即重连
+    Foreground foreground = 9;
+    Background background = 10;
+    SocketData socket_data = 11;           // 从 socket 读到的原始字节(可含多帧/半帧)
+    SocketClosed socket_closed = 12;
+    TimerFired timer_fired = 13;           // 宿主执行 ScheduleTimer 到点回传
+    StoreResult store_result = 14;         // 宿主执行 StoreCmd 的回执
+    Close close = 15;
+  }
+}
+
+message Connect { string device = 1; uint32 proto_version = 2; }
+message ProvideToken { string token = 1; }
+message Send { string conv = 1; string cmid = 2; bytes content = 3; } // content = msgv1.Content 字节
+message Revoke { string conv = 1; string cmid = 2; int64 target_seq = 3; }
+message Subscribe { string conv = 1; }
+message Unsubscribe { string conv = 1; }
+message MarkRead { string conv = 1; int64 seq = 2; }
+message NetworkChanged {}
+message Foreground {}
+message Background {}
+message SocketData { bytes bytes = 1; }
+message SocketClosed { string reason = 1; }
+message TimerFired { TimerId id = 1; uint64 generation = 2; }
+message Close {}
+
+enum TimerId {
+  TIMER_ID_UNSPECIFIED = 0;
+  TIMER_ID_HEARTBEAT = 1;
+  TIMER_ID_AUTH_DEADLINE = 2;
+  TIMER_ID_DEAD_TIMEOUT = 3;
+  TIMER_ID_RECONNECT = 4;
+}
+
+// ---- 内核 -> 宿主 ----
+
+message Reply {
+  oneof reply {
+    Frame frame = 1;                       // 写进 socket 的完整帧(已分帧)
+    OpenSocket open_socket = 2;
+    CloseSocket close_socket = 3;
+    ScheduleTimer schedule_timer = 4;
+    CancelTimer cancel_timer = 5;
+    NeedToken need_token = 6;
+    Event event = 7;                       // 业务事件
+    StoreCmd store_cmd = 8;                // 存储指令(宿主执行后回 StoreResult)
+  }
+}
+
+message Frame { bytes bytes = 1; }
+message OpenSocket {}
+message CloseSocket { CloseReason reason = 1; }
+message ScheduleTimer { TimerId id = 1; uint64 generation = 2; uint64 after_ms = 3; }
+message CancelTimer { TimerId id = 1; uint64 generation = 2; }
+message NeedToken {}
+
+enum CloseReason {
+  CLOSE_REASON_UNSPECIFIED = 0;
+  CLOSE_REASON_RECONNECT = 1;
+  CLOSE_REASON_KICKED = 2;
+  CLOSE_REASON_LIFECYCLE = 3;
+}
+
+message Event {
+  oneof event {
+    StateChanged state_changed = 1;
+    // 2 保留(不要复用编号):NeedToken 走 Reply.need_token,不在 Event 里重复。
+    Record delivered = 3;
+    Cursor cursor = 4;
+    Revoked revoked = 5;
+    SendAcked send_acked = 6;
+    SendFailed send_failed = 7;
+    Error error = 8;
+    Kicked kicked = 9;
+    Fatal fatal = 10;
+    HistoryRequested history_requested = 11;
+  }
+}
+
+message StateChanged { State state = 1; }
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_DISCONNECTED = 1;
+  STATE_CONNECTING = 2;
+  STATE_AUTHENTICATING = 3;
+  STATE_READY = 4;
+  STATE_KICKED = 5;
+  STATE_FATAL = 6;
+}
+// 记录按原样透传:conv/seq/ts 等由 SDK 解出,payload 是业务 protobuf 字节。
+message Record {
+  string conv = 1;
+  int64 seq = 2;
+  int64 ts = 3;
+  int64 sender = 4;
+  string kind = 5;
+  string cmid = 6;
+  bytes payload = 7;
+}
+message Cursor { string conv = 1; int64 last_seq = 2; int64 max_seq = 3; }
+message Revoked { string conv = 1; int64 target_seq = 2; int64 revoke_seq = 3; }
+message SendAcked { string cmid = 1; int64 seq = 2; bool dup = 3; }
+message SendFailed { string cmid = 1; bool retryable = 2; }
+message Error { int32 code = 1; string msg = 2; }
+message Kicked { string reason = 1; }
+message Fatal { string reason = 1; }
+message HistoryRequested { string conv = 1; int64 from_seq = 2; }
+
+// ---- 存储通道(宿主执行后回 StoreResult) ----
+
+message StoreCmd {
+  oneof cmd {
+    PersistCursor persist_cursor = 1;
+    PersistTombstone persist_tombstone = 2;
+    PersistPending persist_pending = 3;
+    RemovePending remove_pending = 4;
+    UpsertMessages upsert_messages = 5;    // native:写本地消息库;Web 回 unsupported
+    QueryMessages query_messages = 6;      // native:本地查询;Web 回 unsupported
+    ClearMessages clear_messages = 7;
+    Stats stats = 8;
+  }
+  uint64 id = 100;                         // 回执关联号
+}
+
+message PersistCursor { string conv = 1; int64 last_seq = 2; int64 max_seq = 3; }
+message PersistTombstone { string conv = 1; int64 target_seq = 2; int64 revoke_seq = 3; }
+message PersistPending { string cmid = 1; string conv = 2; bytes content = 3; }
+message RemovePending { string cmid = 1; }
+message UpsertMessages { string conv = 1; repeated Record records = 2; }
+message QueryMessages {
+  string conv = 1;
+  int64 from_seq = 2;
+  int64 to_seq = 3;
+  int32 limit = 4;
+  string text = 5;                         // 空 = 不过滤;一期子串匹配
+}
+message ClearMessages { string conv = 1; bool all = 2; }
+
+message Stats {}
+
+message StoreResult {
+  uint64 id = 1;
+  bool ok = 2;
+  string error = 3;
+  QueryResult query = 4;
+}
+
+message QueryResult {
+  repeated Record records = 1;
+  bool has_more = 2;
+  int64 oldest_local_seq = 3;
+}

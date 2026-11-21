@@ -13,6 +13,7 @@
 
 pub mod client;
 pub mod control;
+pub mod ffi;
 pub mod model;
 pub mod proto;
 pub mod session;

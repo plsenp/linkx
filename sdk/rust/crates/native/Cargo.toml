@@ -1,0 +1,10 @@
+[package]
+name = "linkx-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "linkx 客户端 native I/O 壳(P3:帧泵/TCP;TLS/代理后续)"
+
+[dependencies]
+linkx-core.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "time", "sync"] }

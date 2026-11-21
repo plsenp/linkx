@@ -5,7 +5,7 @@
 # 用独立 manifest 构建,不进入 workspace,免得把 tokio/rusqlite 拖进默认构建。
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/conformance"]
+members = ["crates/core", "crates/conformance", "crates/native"]
 exclude = ["spikes/*"]
 
 [workspace.package]

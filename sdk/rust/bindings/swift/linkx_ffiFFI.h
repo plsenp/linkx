@@ -266,6 +266,11 @@ void uniffi_linkx_ffi_fn_free_linkxclient(void*_Nonnull ptr, RustCallStatus *_No
 void*_Nonnull uniffi_linkx_ffi_fn_constructor_linkxclient_new(RustBuffer host, uint16_t port, RustBuffer device, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_FN_CONSTRUCTOR_LINKXCLIENT_WITH_NETWORK
+#define UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_FN_CONSTRUCTOR_LINKXCLIENT_WITH_NETWORK
+void*_Nonnull uniffi_linkx_ffi_fn_constructor_linkxclient_with_network(RustBuffer host, uint16_t port, RustBuffer device, RustBuffer network, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_FN_METHOD_LINKXCLIENT_POLL
 #define UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_FN_METHOD_LINKXCLIENT_POLL
 RustBuffer uniffi_linkx_ffi_fn_method_linkxclient_poll(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -583,6 +588,12 @@ uint16_t uniffi_linkx_ffi_checksum_method_linkxclient_post(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_CHECKSUM_CONSTRUCTOR_LINKXCLIENT_NEW
 #define UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_CHECKSUM_CONSTRUCTOR_LINKXCLIENT_NEW
 uint16_t uniffi_linkx_ffi_checksum_constructor_linkxclient_new(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_CHECKSUM_CONSTRUCTOR_LINKXCLIENT_WITH_NETWORK
+#define UNIFFI_FFIDEF_UNIFFI_LINKX_FFI_CHECKSUM_CONSTRUCTOR_LINKXCLIENT_WITH_NETWORK
+uint16_t uniffi_linkx_ffi_checksum_constructor_linkxclient_with_network(void
     
 );
 #endif

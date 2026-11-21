@@ -12,9 +12,51 @@ use std::sync::Arc;
 use linkx_core::control::{Reply, Request};
 use linkx_native::driver::Driver;
 use linkx_native::net::NetworkConfig;
+use linkx_native::proxy::ProxyConfig;
+use linkx_native::tls::TlsConfig;
 use linkx_core::client::ClientConfig;
 
 uniffi::setup_scaffolding!();
+
+/// TLS 配置。`webpki_roots=true` 用内置 Mozilla 根;私有 CA 用 `ca_pem` 追加。
+#[derive(uniffi::Record)]
+pub struct TlsOptions {
+    pub webpki_roots: bool,
+    pub ca_pem: Option<Vec<u8>>,
+}
+
+/// 企业代理配置(HTTP CONNECT + Basic);`no_proxy` 命中时直连。
+#[derive(uniffi::Record)]
+pub struct ProxyOptions {
+    pub url: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub no_proxy: Vec<String>,
+}
+
+/// 网络配置:`tls=None` 表示明文(仅内网联调);`proxy=None` 表示直连。
+#[derive(uniffi::Record)]
+pub struct NetworkOptions {
+    pub tls: Option<TlsOptions>,
+    pub proxy: Option<ProxyOptions>,
+}
+
+impl NetworkOptions {
+    fn into_native(self) -> NetworkConfig {
+        NetworkConfig {
+            tls: self.tls.map(|t| TlsConfig {
+                webpki_roots: t.webpki_roots,
+                ca_pem: t.ca_pem,
+            }),
+            proxy: self.proxy.map(|p| ProxyConfig {
+                proxy_url: p.url,
+                username: p.username,
+                password: p.password,
+                no_proxy: p.no_proxy,
+            }),
+        }
+    }
+}
 
 #[derive(uniffi::Object)]
 pub struct LinkxClient {
@@ -25,15 +67,27 @@ pub struct LinkxClient {
 
 #[uniffi::export]
 impl LinkxClient {
-    /// 建连配置:P3 先只支持直连明文;TLS/代理走后续构造函数重载。
+    /// 直连明文(内网联调/测试);TLS/代理请用 `with_network`。
     #[uniffi::constructor]
     pub fn new(host: String, port: u16, device: String) -> Arc<Self> {
+        Self::with_network(host, port, device, None)
+    }
+
+    /// 带网络配置的构造:可选 TLS(内置根/私有 CA)与企业代理。
+    #[uniffi::constructor]
+    pub fn with_network(
+        host: String,
+        port: u16,
+        device: String,
+        network: Option<NetworkOptions>,
+    ) -> Arc<Self> {
         let cfg = ClientConfig {
             device,
             ..ClientConfig::default()
         };
+        let net = network.map(NetworkOptions::into_native).unwrap_or_default();
         Arc::new(Self {
-            driver: std::sync::Mutex::new(Driver::spawn(host, port, cfg, NetworkConfig::default())),
+            driver: std::sync::Mutex::new(Driver::spawn(host, port, cfg, net)),
         })
     }
 

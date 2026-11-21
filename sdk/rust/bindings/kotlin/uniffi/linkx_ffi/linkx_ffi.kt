@@ -722,6 +722,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -744,6 +746,8 @@ fun uniffi_linkx_ffi_checksum_method_linkxclient_poll(
 fun uniffi_linkx_ffi_checksum_method_linkxclient_post(
 ): Short
 fun uniffi_linkx_ffi_checksum_constructor_linkxclient_new(
+): Short
+fun uniffi_linkx_ffi_checksum_constructor_linkxclient_with_network(
 ): Short
 fun ffi_linkx_ffi_uniffi_contract_version(
 ): Int
@@ -799,6 +803,8 @@ internal interface UniffiLib : Library {
 fun uniffi_linkx_ffi_fn_free_linkxclient(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_linkx_ffi_fn_constructor_linkxclient_new(`host`: RustBuffer.ByValue,`port`: Short,`device`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
+fun uniffi_linkx_ffi_fn_constructor_linkxclient_with_network(`host`: RustBuffer.ByValue,`port`: Short,`device`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_linkx_ffi_fn_method_linkxclient_poll(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -941,7 +947,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_linkx_ffi_checksum_method_linkxclient_post() != 13667.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_linkx_ffi_checksum_constructor_linkxclient_new() != 16250.toShort()) {
+    if (lib.uniffi_linkx_ffi_checksum_constructor_linkxclient_new() != 41385.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_linkx_ffi_checksum_constructor_linkxclient_with_network() != 30808.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1130,6 +1139,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 
     override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
+    override fun lift(value: Byte): Boolean {
+        return value.toInt() != 0
+    }
+
+    override fun read(buf: ByteBuffer): Boolean {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: Boolean): Byte {
+        return if (value) 1.toByte() else 0.toByte()
+    }
+
+    override fun allocationSize(value: Boolean) = 1UL
+
+    override fun write(value: Boolean, buf: ByteBuffer) {
+        buf.put(lower(value))
     }
 }
 
@@ -1342,7 +1374,7 @@ open class LinkxClient: Disposable, AutoCloseable, LinkxClientInterface
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
     }
     /**
-     * 建连配置:P3 先只支持直连明文;TLS/代理走后续构造函数重载。
+     * 直连明文(内网联调/测试);TLS/代理请用 `with_network`。
      */
     constructor(`host`: kotlin.String, `port`: kotlin.UShort, `device`: kotlin.String) :
         this(
@@ -1447,8 +1479,22 @@ open class LinkxClient: Disposable, AutoCloseable, LinkxClientInterface
     
 
     
+    companion object {
+        
+    /**
+     * 带网络配置的构造:可选 TLS(内置根/私有 CA)与企业代理。
+     */ fun `withNetwork`(`host`: kotlin.String, `port`: kotlin.UShort, `device`: kotlin.String, `network`: NetworkOptions?): LinkxClient {
+            return FfiConverterTypeLinkxClient.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_linkx_ffi_fn_constructor_linkxclient_with_network(
+        FfiConverterString.lower(`host`),FfiConverterUShort.lower(`port`),FfiConverterString.lower(`device`),FfiConverterOptionalTypeNetworkOptions.lower(`network`),_status)
+}
+    )
+    }
     
-    companion object
+
+        
+    }
     
 }
 
@@ -1477,6 +1523,307 @@ public object FfiConverterTypeLinkxClient: FfiConverter<LinkxClient, Pointer> {
         // The Rust code always expects pointers written as 8 bytes,
         // and will fail to compile if they don't fit.
         buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+
+/**
+ * 网络配置:`tls=None` 表示明文(仅内网联调);`proxy=None` 表示直连。
+ */
+data class NetworkOptions (
+    var `tls`: TlsOptions?, 
+    var `proxy`: ProxyOptions?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNetworkOptions: FfiConverterRustBuffer<NetworkOptions> {
+    override fun read(buf: ByteBuffer): NetworkOptions {
+        return NetworkOptions(
+            FfiConverterOptionalTypeTlsOptions.read(buf),
+            FfiConverterOptionalTypeProxyOptions.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NetworkOptions) = (
+            FfiConverterOptionalTypeTlsOptions.allocationSize(value.`tls`) +
+            FfiConverterOptionalTypeProxyOptions.allocationSize(value.`proxy`)
+    )
+
+    override fun write(value: NetworkOptions, buf: ByteBuffer) {
+            FfiConverterOptionalTypeTlsOptions.write(value.`tls`, buf)
+            FfiConverterOptionalTypeProxyOptions.write(value.`proxy`, buf)
+    }
+}
+
+
+
+/**
+ * 企业代理配置(HTTP CONNECT + Basic);`no_proxy` 命中时直连。
+ */
+data class ProxyOptions (
+    var `url`: kotlin.String, 
+    var `username`: kotlin.String?, 
+    var `password`: kotlin.String?, 
+    var `noProxy`: List<kotlin.String>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeProxyOptions: FfiConverterRustBuffer<ProxyOptions> {
+    override fun read(buf: ByteBuffer): ProxyOptions {
+        return ProxyOptions(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ProxyOptions) = (
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterOptionalString.allocationSize(value.`username`) +
+            FfiConverterOptionalString.allocationSize(value.`password`) +
+            FfiConverterSequenceString.allocationSize(value.`noProxy`)
+    )
+
+    override fun write(value: ProxyOptions, buf: ByteBuffer) {
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterOptionalString.write(value.`username`, buf)
+            FfiConverterOptionalString.write(value.`password`, buf)
+            FfiConverterSequenceString.write(value.`noProxy`, buf)
+    }
+}
+
+
+
+/**
+ * TLS 配置。`webpki_roots=true` 用内置 Mozilla 根;私有 CA 用 `ca_pem` 追加。
+ */
+data class TlsOptions (
+    var `webpkiRoots`: kotlin.Boolean, 
+    var `caPem`: kotlin.ByteArray?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTlsOptions: FfiConverterRustBuffer<TlsOptions> {
+    override fun read(buf: ByteBuffer): TlsOptions {
+        return TlsOptions(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TlsOptions) = (
+            FfiConverterBoolean.allocationSize(value.`webpkiRoots`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`caPem`)
+    )
+
+    override fun write(value: TlsOptions, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`webpkiRoots`, buf)
+            FfiConverterOptionalByteArray.write(value.`caPem`, buf)
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteArray?> {
+    override fun read(buf: ByteBuffer): kotlin.ByteArray? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterByteArray.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ByteArray?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterByteArray.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ByteArray?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeNetworkOptions: FfiConverterRustBuffer<NetworkOptions?> {
+    override fun read(buf: ByteBuffer): NetworkOptions? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNetworkOptions.read(buf)
+    }
+
+    override fun allocationSize(value: NetworkOptions?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNetworkOptions.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NetworkOptions?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNetworkOptions.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeProxyOptions: FfiConverterRustBuffer<ProxyOptions?> {
+    override fun read(buf: ByteBuffer): ProxyOptions? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeProxyOptions.read(buf)
+    }
+
+    override fun allocationSize(value: ProxyOptions?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeProxyOptions.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ProxyOptions?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeProxyOptions.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeTlsOptions: FfiConverterRustBuffer<TlsOptions?> {
+    override fun read(buf: ByteBuffer): TlsOptions? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeTlsOptions.read(buf)
+    }
+
+    override fun allocationSize(value: TlsOptions?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeTlsOptions.allocationSize(value)
+        }
+    }
+
+    override fun write(value: TlsOptions?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeTlsOptions.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
     }
 }
 

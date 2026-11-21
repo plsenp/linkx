@@ -432,6 +432,30 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterBool : FfiConverter {
+    typealias FfiType = Int8
+    typealias SwiftType = Bool
+
+    public static func lift(_ value: Int8) throws -> Bool {
+        return value != 0
+    }
+
+    public static func lower(_ value: Bool) -> Int8 {
+        return value ? 1 : 0
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Bool, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
@@ -544,7 +568,7 @@ open class LinkxClient: LinkxClientProtocol, @unchecked Sendable {
         return try! rustCall { uniffi_linkx_ffi_fn_clone_linkxclient(self.pointer, $0) }
     }
     /**
-     * 建连配置:P3 先只支持直连明文;TLS/代理走后续构造函数重载。
+     * 直连明文(内网联调/测试);TLS/代理请用 `with_network`。
      */
 public convenience init(host: String, port: UInt16, device: String) {
     let pointer =
@@ -566,6 +590,20 @@ public convenience init(host: String, port: UInt16, device: String) {
         try! rustCall { uniffi_linkx_ffi_fn_free_linkxclient(pointer, $0) }
     }
 
+    
+    /**
+     * 带网络配置的构造:可选 TLS(内置根/私有 CA)与企业代理。
+     */
+public static func withNetwork(host: String, port: UInt16, device: String, network: NetworkOptions?) -> LinkxClient  {
+    return try!  FfiConverterTypeLinkxClient_lift(try! rustCall() {
+    uniffi_linkx_ffi_fn_constructor_linkxclient_with_network(
+        FfiConverterString.lower(host),
+        FfiConverterUInt16.lower(port),
+        FfiConverterString.lower(device),
+        FfiConverterOptionTypeNetworkOptions.lower(network),$0
+    )
+})
+}
     
 
     
@@ -644,6 +682,386 @@ public func FfiConverterTypeLinkxClient_lower(_ value: LinkxClient) -> UnsafeMut
 
 
 
+
+/**
+ * 网络配置:`tls=None` 表示明文(仅内网联调);`proxy=None` 表示直连。
+ */
+public struct NetworkOptions {
+    public var tls: TlsOptions?
+    public var proxy: ProxyOptions?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tls: TlsOptions?, proxy: ProxyOptions?) {
+        self.tls = tls
+        self.proxy = proxy
+    }
+}
+
+#if compiler(>=6)
+extension NetworkOptions: Sendable {}
+#endif
+
+
+extension NetworkOptions: Equatable, Hashable {
+    public static func ==(lhs: NetworkOptions, rhs: NetworkOptions) -> Bool {
+        if lhs.tls != rhs.tls {
+            return false
+        }
+        if lhs.proxy != rhs.proxy {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tls)
+        hasher.combine(proxy)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNetworkOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NetworkOptions {
+        return
+            try NetworkOptions(
+                tls: FfiConverterOptionTypeTlsOptions.read(from: &buf), 
+                proxy: FfiConverterOptionTypeProxyOptions.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NetworkOptions, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeTlsOptions.write(value.tls, into: &buf)
+        FfiConverterOptionTypeProxyOptions.write(value.proxy, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNetworkOptions_lift(_ buf: RustBuffer) throws -> NetworkOptions {
+    return try FfiConverterTypeNetworkOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNetworkOptions_lower(_ value: NetworkOptions) -> RustBuffer {
+    return FfiConverterTypeNetworkOptions.lower(value)
+}
+
+
+/**
+ * 企业代理配置(HTTP CONNECT + Basic);`no_proxy` 命中时直连。
+ */
+public struct ProxyOptions {
+    public var url: String
+    public var username: String?
+    public var password: String?
+    public var noProxy: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(url: String, username: String?, password: String?, noProxy: [String]) {
+        self.url = url
+        self.username = username
+        self.password = password
+        self.noProxy = noProxy
+    }
+}
+
+#if compiler(>=6)
+extension ProxyOptions: Sendable {}
+#endif
+
+
+extension ProxyOptions: Equatable, Hashable {
+    public static func ==(lhs: ProxyOptions, rhs: ProxyOptions) -> Bool {
+        if lhs.url != rhs.url {
+            return false
+        }
+        if lhs.username != rhs.username {
+            return false
+        }
+        if lhs.password != rhs.password {
+            return false
+        }
+        if lhs.noProxy != rhs.noProxy {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+        hasher.combine(username)
+        hasher.combine(password)
+        hasher.combine(noProxy)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeProxyOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProxyOptions {
+        return
+            try ProxyOptions(
+                url: FfiConverterString.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf), 
+                password: FfiConverterOptionString.read(from: &buf), 
+                noProxy: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ProxyOptions, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
+        FfiConverterOptionString.write(value.password, into: &buf)
+        FfiConverterSequenceString.write(value.noProxy, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProxyOptions_lift(_ buf: RustBuffer) throws -> ProxyOptions {
+    return try FfiConverterTypeProxyOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProxyOptions_lower(_ value: ProxyOptions) -> RustBuffer {
+    return FfiConverterTypeProxyOptions.lower(value)
+}
+
+
+/**
+ * TLS 配置。`webpki_roots=true` 用内置 Mozilla 根;私有 CA 用 `ca_pem` 追加。
+ */
+public struct TlsOptions {
+    public var webpkiRoots: Bool
+    public var caPem: Data?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(webpkiRoots: Bool, caPem: Data?) {
+        self.webpkiRoots = webpkiRoots
+        self.caPem = caPem
+    }
+}
+
+#if compiler(>=6)
+extension TlsOptions: Sendable {}
+#endif
+
+
+extension TlsOptions: Equatable, Hashable {
+    public static func ==(lhs: TlsOptions, rhs: TlsOptions) -> Bool {
+        if lhs.webpkiRoots != rhs.webpkiRoots {
+            return false
+        }
+        if lhs.caPem != rhs.caPem {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(webpkiRoots)
+        hasher.combine(caPem)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTlsOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TlsOptions {
+        return
+            try TlsOptions(
+                webpkiRoots: FfiConverterBool.read(from: &buf), 
+                caPem: FfiConverterOptionData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TlsOptions, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.webpkiRoots, into: &buf)
+        FfiConverterOptionData.write(value.caPem, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTlsOptions_lift(_ buf: RustBuffer) throws -> TlsOptions {
+    return try FfiConverterTypeTlsOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTlsOptions_lower(_ value: TlsOptions) -> RustBuffer {
+    return FfiConverterTypeTlsOptions.lower(value)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeNetworkOptions: FfiConverterRustBuffer {
+    typealias SwiftType = NetworkOptions?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNetworkOptions.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNetworkOptions.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeProxyOptions: FfiConverterRustBuffer {
+    typealias SwiftType = ProxyOptions?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeProxyOptions.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeProxyOptions.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTlsOptions: FfiConverterRustBuffer {
+    typealias SwiftType = TlsOptions?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTlsOptions.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTlsOptions.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -702,7 +1120,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_linkx_ffi_checksum_method_linkxclient_post() != 13667) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_linkx_ffi_checksum_constructor_linkxclient_new() != 16250) {
+    if (uniffi_linkx_ffi_checksum_constructor_linkxclient_new() != 41385) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_linkx_ffi_checksum_constructor_linkxclient_with_network() != 30808) {
         return InitializationResult.apiChecksumMismatch
     }
 

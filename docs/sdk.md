@@ -573,9 +573,17 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 | 黄金消息 | `sdk/spec/messages.txt`(由 e2e/proto_spec_test.go 用 Go proto.Marshal 生成) | Go 侧校验 + Rust decode/encode 对拍;8 条消息 + 未知字段前向兼容 |
 | 依赖策略 | core 仍不依赖 prost/protoc(离线与交叉编译友好) | portability 通过 |
 
-### 13.6 里程碑 5(下一步)
+### 13.6 里程碑 5:Client 门面(Session+Sync+wire+proto 闭环)(已完成)
 
-- 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
+| 项 | 位置 | 验证 |
+|---|---|---|
+| Client 门面 | `sdk/rust/crates/core/src/client.rs`:start/connected/token/timer/data/socket_closed/network_changed/background/foreground/subscribe/send;入站帧解码、AUTH/PING/SEND/HISTORY 编码、Push 驱动 L3、缺口自动补拉 | 10 条集成测试 |
+| 事件与动作 | `ClientEvent`(StateChanged/NeedToken/Deliver/Cursor/SendAcked/SendFailed/Kicked/Fatal/HistoryRequested)与 `ClientCmd`(Session 动作 + SendFrame) | 多帧合并/半帧缓冲/未知 Cmd 忽略/KICK 终态均有测试 |
+| 边界 | 适配层不感知 AUTH/心跳/补拉时机;Revoke 的 target_seq 解码留到里程碑 6 | — |
+
+### 13.7 里程碑 6(下一步)
+
+- 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),把 ClientEvent/ClientCmd 映射到 FFI 字节协议;
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

@@ -244,6 +244,44 @@ impl SendAck {
     }
 }
 
+/// `linkx.history.v1.ListRequest`(客户端补拉历史用;字段与协议一致)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryRequest {
+    pub uid: i64,
+    pub conv: String,
+    pub direction: i32,
+    pub seq: i64,
+    pub limit: i32,
+}
+
+impl HistoryRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_varint_field(&mut out, 1, self.uid as u64);
+        put_string(&mut out, 2, &self.conv);
+        put_varint_field(&mut out, 3, self.direction as u64);
+        put_varint_field(&mut out, 4, self.seq as u64);
+        put_varint_field(&mut out, 5, self.limit as u64);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 0) => m.uid = r.varint()? as i64,
+                (2, 2) => m.conv = r.string()?,
+                (3, 0) => m.direction = r.varint()? as i32,
+                (4, 0) => m.seq = r.varint()? as i64,
+                (5, 0) => m.limit = r.varint()? as i32,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
 /// `linkx.gateway.v1.Error`(code 保留枚举数值)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Error {

@@ -11,12 +11,14 @@
 //!
 //! P0 只有 [`wire`](分帧)。
 
+pub mod client;
 pub mod model;
 pub mod proto;
 pub mod session;
 pub mod sync;
 pub mod wire;
 
+pub use client::{Client, ClientCmd, ClientConfig, ClientEvent, Outcome};
 pub use model::{Effect, Kind, PendingSend, Push, Record};
 pub use session::{Cmd, CloseReason, Session, SessionConfig, State, TimerId};
 pub use sync::Sync;

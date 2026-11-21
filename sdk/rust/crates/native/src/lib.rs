@@ -11,6 +11,7 @@ use std::fmt;
 
 pub mod net;
 pub mod proxy;
+pub mod reader;
 pub mod tls;
 
 use linkx_core::wire::{Codec, Frame, WireError};

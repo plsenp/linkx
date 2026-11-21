@@ -229,7 +229,7 @@ func (x *MarkReadResponse) GetState() *ReadState {
 //
 // 主要用途是单聊里显示"对方已读"。群聊不显示已读人数 —— 一条消息在
 // 万人群里可能有一万人读了,那是"每条消息一个 bitmap"级别的成本,而
-// 用户能感知到的信息只有"有人读了"。这个取舍写在 BUSINESS.md。
+// 用户能感知到的信息只有"有人读了"。这个取舍写在 docs/business.md。
 type GetReadsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// uid 是请求者,用于权限校验:你得在这个会话里,才能看别人的已读。

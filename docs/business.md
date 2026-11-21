@@ -45,7 +45,7 @@
 
 这条线画不出来。撤回算核心还是业务？它既是业务功能（用户点得到），又是协议契约（客户端要知道怎么渲染）。已读位置同理。
 
-按「代码在哪」分也不行。`conv/service.go` 里的权限矩阵（`only the owner can change roles`）是业务，但它必须和状态写入同事务，移出去就产生 TOCTOU。
+按「代码在哪」分也不行。`internal/conv/service.go` 里的权限矩阵（`only the owner can change roles`）是业务，但它必须和状态写入同事务，移出去就产生 TOCTOU。
 
 可判定的只有一条：**这个判定/操作，和消息流的定序是什么关系**。
 
@@ -63,7 +63,7 @@
 
 ### 2.1 准入型为什么必须同步
 
-`ingress/service.go` 的注释已经写死了这条：
+`internal/ingress/service.go` 的注释已经写死了这条：
 
 > 校验必须发生在写 raw 之前:一旦分配了 seq 再拒绝,会话流里会留下空洞,
 > 客户端的按 seq 排序会永远等一个不来的序号。
@@ -94,7 +94,7 @@
 | 有序性 | 业务方自己保证不了 | 按 conv 分区，白送 |
 | 发版 | 业务改一行要重发 linkx | 独立部署、独立扩容、任意语言 |
 
-而且基础设施已经就绪：`pusher/consumer.go` 的 `cfg.Group` 与 `cfg.Topic` 都是配置项，topic 默认 `kafka-seq`。业务方起一个新 group id 就拿到全量消息流（`kind=""` 用户消息 + `kind="conv_event"` 会话事件），骨架零改动。
+而且基础设施已经就绪：`internal/pusher/consumer.go` 的 `cfg.Group` 与 `cfg.Topic` 都是配置项，topic 默认 `kafka-seq`。业务方起一个新 group id 就拿到全量消息流（`kind=""` 用户消息 + `kind="conv_event"` 会话事件），骨架零改动。
 
 **唯一的要求是把这件事写成契约**，不能让业务方去猜 group id 命名和格式兼容策略。见第 8 节。
 
@@ -104,16 +104,16 @@
 
 | 接口 | 位置 | 用途 | 实现 | 开关 |
 |---|---|---|---|---|
-| `ingress.Validator` | `ingress/service.go` | 发之前校验 | `ingress.Rules` | `validation.enabled` |
+| `ingress.Validator` | `internal/ingress/service.go` | 发之前校验 | `ingress.Rules` | `validation.enabled` |
 | `ingress.Deliverer` | 同上 | 写 raw 等 seq | `*ingress.Ingress` | — |
-| `history.Access` | `history/service.go` | 读历史权限 | `conv.Store` | — |
+| `history.Access` | `internal/history/service.go` | 读历史权限 | `conv.Store` | — |
 | `history.Cold` | 同上 | 冷区状态 | `archive.Index` | `object_store.endpoint` |
 | `history.Exports` | 同上 | 导出任务 | `archive.Tasks` | 同上 |
-| `history.TaskStore` | `history/download.go` | 下载校验令牌 | `archive.Tasks` | 同上 |
-| `pusher.GroupMembers` | `pusher/pusher.go` | 群成员列表 | `conv.NewMemberSource` | `member_cache` |
-| `presence.Reader` | `presence/presence.go` | 在线查询 | rueidis | — |
-| `pushclient.Client` | `pushclient/client.go` | 推送到网关 | — | — |
-| `deliver.Kind` | `deliver/deliver.go` | 消息种类 | — | — |
+| `history.TaskStore` | `internal/history/download.go` | 下载校验令牌 | `archive.Tasks` | 同上 |
+| `pusher.GroupMembers` | `internal/pusher/pusher.go` | 群成员列表 | `conv.NewMemberSource` | `member_cache` |
+| `presence.Reader` | `internal/presence/presence.go` | 在线查询 | rueidis | — |
+| `pushclient.Client` | `internal/clients/pushclient/client.go` | 推送到网关 | — | — |
+| `deliver.Kind` | `internal/deliver/deliver.go` | 消息种类 | — | — |
 | `conv_outbox` | `migrations/0004` | 状态事件异步投递 | relay | — |
 
 `Validator` 的存在说明这个项目**本来就是按 hook 设计的**，只是没写成原则。
@@ -312,7 +312,7 @@ defer bc.Close()
    不给它一段等待，最主要的用法会随机失败。
 6. **撤回自己也要幂等**。它是一条会占 seq 的记录，超时重发不能产生第二条。
 
-已读位置是另一件事，它不属于消息流（不该占 seq），需要 `dialogs` 那一层，见 `pusher/PUSHING.md` 第 8 节。**建议拆开做**。
+已读位置是另一件事，它不属于消息流（不该占 seq），需要 `dialogs` 那一层，见 `pushing.md` 第 8 节。**建议拆开做**。
 
 编辑比撤回复杂得多：要保留历史版本（否则引用它的消息会失效），且 SDK 要决定「编辑后的消息在列表里排在哪」。**建议先只做撤回。**
 
@@ -690,7 +690,7 @@ P4 只能排在 P1 之后：「只有管理后台能调」这句话，在没有�
    `custom` 并自己承担审核；多一个，骨架就多一份要维护的渲染与审核逻辑。
    注意 `card` 值得单独想 —— 结构化卡片既能被服务端理解（审核得动），又足够
    通用（业务不必为每种卡片加类型），通常是「基础类型的最后一个」。
-2. **`kind` 是开放 string，需要一份注册表。** 现在加一个新 kind 不需要改 store / history / pusher —— 成本极低，但也**没有任何东西会拦住你加错**。半年后没人知道有哪些 kind、各自的 body 是什么格式。~~需要一个 `deliver/kinds.md`~~ → **已补**，见 [`deliver/kinds.md`](deliver/kinds.md)：三个 kind、body 格式、以及「加一个 kind 必须回答的四个问题」。
+2. **`kind` 是开放 string，需要一份注册表。** 现在加一个新 kind 不需要改 store / history / pusher —— 成本极低，但也**没有任何东西会拦住你加错**。半年后没人知道有哪些 kind、各自的 body 是什么格式。~~需要一个 `kinds.md`~~ → **已补**，见 [`kinds.md`](kinds.md)：三个 kind、body 格式、以及「加一个 kind 必须回答的四个问题」。
 3. ~~**bot 发消息走哪条路？**~~ → **已选 ① 单独 RPC `SendAsService`**，而且它同时是通话记录的入口（见 4.5 末尾）。②（bot 接入网关）被否掉的理由不是「麻烦」，而是它答不了一个问题：bot 的长连接挂在网关的 uid 命名空间里，那 bot 就是一个普通用户 —— 可它需要的能力（以任意 uid 写通话记录）恰恰不是普通用户该有的。把两种能力放在同一条认证路径上，迟早要在这条路径上开一个口子。
 4. ~~**撤回的时间窗口上限。**~~ → 已定为配置项 `revoke_window`（默认 2 分钟）。上限不超过热窗口这条边界由 `RevokeRules` 只读热表**物理保证**：查不到行就没法判定。真要放开，先回答导出对象要不要重做。
 5. ~~**编辑是否做。**~~ → **已决定不做（2026-11-19）**，用「撤回 + 重新发送」替代，与微信一致。

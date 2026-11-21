@@ -265,5 +265,5 @@ buffer(上限 `FetchMaxPartitionBytes` = 4MB),只要批次里还有一条记录�
 ## 11. 变更历史
 
 `git log --oneline`。本模块 2026-11-14 做过一轮 review 修复,八个 commit
-的动机都写在 commit message 里;本地 `CHANGELOG.md`(不进 git)有索引。
+的动机都写在 commit message 里;本地 `changelog.md`(不进 git)有索引。
 其中 `pending` 键那条是新发现的缺陷,不是 review 列表里的。

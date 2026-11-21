@@ -331,7 +331,7 @@ if push.seq <= last_seq:       重复 → 丢弃
 ### 6.5 未读数（已实施）
 
 未读数需要 per-(user, conv) 的 `last_read_seq`。**P6 已落地**：`conv_read` 表
-+ `ReadService`（`MarkRead` / `GetReads` / `ListDialogs`），见 `BUSINESS.md` 第 9 节。
++ `ReadService`（`MarkRead` / `GetReads` / `ListDialogs`），见 `business.md` 第 9 节。
 
 推送层与它的关系只有一条：**未读数不随推送下发**。推送是 per-message 的，
 未读数是 per-(conv, uid) 的状态；两者并进同一条消息，乱序/重复/丢包都会让它
@@ -399,7 +399,7 @@ SDK 的游标补拉（第 6 节）是例外：它不属于任何一档，是推�
    但产品上会有多少个万人群、每个多活跃，现在没有数据。**这是决定要不要
    上 Redis Cluster 的唯一输入。**
 3. ~~**`dialogs` 缺失**。~~ → **P6 已实施**：`conv_read` + `ReadService`。
-   会话列表只覆盖群（单聊列表在客户端本地），详见 `BUSINESS.md` 第 9 节。
+   会话列表只覆盖群（单聊列表在客户端本地），详见 `business.md` 第 9 节。
 4. **扇出的 2µs/连接 是估算**。需要一个 e2e 压测：单网关 5000 连接，测 `Broadcast` 墙钟。
 5. **`conv_online` 的热点**。一个大群的读写都落 Redis Cluster 的同一个分片。如果单群频率极高（100 条/秒），该分片会是热点。缓解手段（按 `conv_id` 加盐分片）会让读取变成 N 次，先不做。
 6. **成员数的跨阈值迁移是同步还是异步**。同步做会阻塞入群操作（10 万人要 100–200ms），异步做有窗口期索引不全——但按 5.3 的「缺失即回退」性质，窗口期是安全的。

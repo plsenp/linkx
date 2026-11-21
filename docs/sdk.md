@@ -242,7 +242,7 @@ MaxSeq 无条件推进到 105（它只表示"存在"，不表示"连续"）
 2. **空页不是错误。** store 与 pusher 是并行消费同一个 kafka-seq 的，客户端收到推送时
    那条消息可能还没落库（`e2e/client.go` 的 `historyUntil` 就是在容忍这条性质）。
    所以「拉到了但不够」只退避，不判定失败。
-3. **seq 无空洞是前提。** `PUSHING.md` F2：同一 conv 内 seq 单调且无空洞。所以缺口
+3. **seq 无空洞是前提。** `pushing.md` F2：同一 conv 内 seq 单调且无空洞。所以缺口
    一定能补齐，只是时间问题。如果哪天这个前提变了，这一节要重写。
 
 ### 3.5 打开一个会话
@@ -339,7 +339,7 @@ ack 到达：
 2. **重发用同一个 cmid。** 这是唯一的幂等依据。`dup=true` 对应用而言就是成功，
    seq 是首次分配的值。
 3. **`TIMEOUT` 必须当成「连接要断了」处理。** 网关在等 seq 超时时会先回 `Error` 再
-   关闭连接（`gateway/server.go` 的注释）。SDK 如果只把它当成一次普通错误，会在
+   关闭连接（`internal/gateway/server.go` 的注释）。SDK 如果只把它当成一次普通错误，会在
    一条正在关闭的连接上继续发帧，然后全部写失败。
 4. **未确认队列有上限（默认 1000 条）。** 超了直接拒绝新的 `Send` 并返回明确错误。
    无上限的队列在长时间离线时就是内存泄漏。
@@ -364,7 +364,7 @@ type Tombstones interface {
 }
 ```
 
-四条规则（与 `BUSINESS.md` 5.3 一致，这里只强调实现要点）：
+四条规则（与 `business.md` 5.3 一致，这里只强调实现要点）：
 
 1. 收到 `kind="revoke"`：`Add(target_seq)`，并交付这条撤回记录本身（它占一个 seq）。
 2. 目标不在本地：只记墓碑，之后补到那条消息时再应用。
@@ -378,7 +378,7 @@ type Tombstones interface {
 
 ### 3.9 已读与未读
 
-未读数**不随推送下发**（`PUSHING.md` 6.5 已定）。SDK 算：
+未读数**不随推送下发**（`pushing.md` 6.5 已定）。SDK 算：
 
 ```
 Unread = max(0, MaxSeq - LastReadSeq)
@@ -461,7 +461,7 @@ install_id = 安装时生成的 uuid，本地持久化
 （读数据库、拼图片），心跳就会迟到，然后连接被判死，然后重连，然后更慢。**心跳必须
 和业务路径完全隔离。**
 
-服务端把 `PONG` 放在高优先级写队列（`gateway/server.go` 的 `serverOptions` → `gwx.WithPriority`），
+服务端把 `PONG` 放在高优先级写队列（`internal/gateway/server.go` 的 `serverOptions` → `gwx.WithPriority`），
 所以 PONG 延迟可以直接当 RTT 观测值。
 
 ### 4.3 重连退避
@@ -515,7 +515,7 @@ SDK 与认证服务之间是 HTTP 还是 gRPC、token 是 JWT 还是不透明票
 
 网关的 `std` 引擎用首字节嗅探把 TLS / WS / 裸帧分流到同一个端口（`mux`），所以四种
 URL 指向同一个地址是成立的。**网关现在强制 TLS**：配了证书后 `std.WithTLS` 把
-`tls.NewListener` 包在最外层，明文连接在握手阶段就被关掉（`gateway/README.md`
+`tls.NewListener` 包在最外层，明文连接在握手阶段就被关掉（`internal/gateway/README.md`
 的「TLS」一节）。所以 `tls://` 与 `wss://` 是唯一可用的两种，`tcp://` / `ws://`
 只在没配证书的开发环境里成立。
 

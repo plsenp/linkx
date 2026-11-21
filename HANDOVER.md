@@ -69,21 +69,21 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 
 ## 3. 三十分钟上手路径
 
-按这个顺序读，不要从 `gateway/handler.go` 第一行开始：
+按这个顺序读，不要从 `internal/gateway/handler.go` 第一行开始：
 
 1. **`README.md` 的「协议」和「业务规则」两节**。先知道帧长什么样、校验有哪五条。
 2. **`proto/linkx/gateway/v1/gateway.proto`**（约 200 行）。整个系统的词汇表：
    Cmd、ErrorCode、SendRequest、Push。看完这个再读任何 Go 代码都不迷路。
-3. **`gateway/handler.go`** 的 `OnFrame` → `handleSend` → `handleHistory`。
+3. **`internal/gateway/handler.go`** 的 `OnFrame` → `handleSend` → `handleHistory`。
    只看一个问题：**它把什么交给下游、把什么留在自己这里**。
-4. **`ingress/service.go` 的 `Send`**（校验）和 **`ingress/ingress.go` 的 `Send`**
+4. **`internal/ingress/service.go` 的 `Send`**（校验）和 **`internal/ingress/ingress.go` 的 `Send`**
    （写 raw + 等 seq）。这是全系统唯一一个「完整用例」，其余模块都是它的上游或下游。
-5. **`ingress/rules.go`**。五条规则的顺序有理由，注释里写了。
-6. **`conv/conv.go` + `conv/store.go`**。状态长什么样、谁能写。
-7. **`sequencer/HANDOVER.md`**。定序是唯一一个有独立交接文档的模块，
+5. **`internal/ingress/rules.go`**。五条规则的顺序有理由，注释里写了。
+6. **`internal/conv/conv.go` + `internal/conv/store.go`**。状态长什么样、谁能写。
+7. **`docs/sequencer-handover.md`**。定序是唯一一个有独立交接文档的模块，
    因为它是唯一一个「改错了会静默丢数据」的模块。
-8. **`pusher/pusher.go`** 的 `Deliver`。收件人怎么算，二十行看完。
-9. **`store/store.go`** 的 `Insert` 和 `history/service.go` 的 `List`。
+8. **`internal/pusher/pusher.go`** 的 `Deliver`。收件人怎么算，二十行看完。
+9. **`internal/store/store.go`** 的 `Insert` 和 `internal/history/service.go` 的 `List`。
 
 `seqmsg/`、`deliver/`、`pushclient/`、`ingressclient/`、`historyclient/` 都是
 薄封装，最后扫一眼即可。
@@ -96,7 +96,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 ① 客户端 CMD_SEND
      │  帧头 seq = 客户端自己递增的请求号，与消息 seq 无关
      ▼
-② gateway/handler.go:handleSend
+② internal/gateway/handler.go:handleSend
      │  认证态检查 / payload 上限 / 解析 SendRequest / 填 uid
      ▼
 ③ ingressclient → gRPC IngressService.Send   (core:9090)
@@ -122,7 +122,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
      └─ pusher  (AtEnd)   → 算收件人 → presence.Lookups(uids)
                             → 按网关分组 → GatewayPushService.Push
      ▼
-⑦ gateway/push.go
+⑦ internal/gateway/push.go
      │  Registry.Sessions(uid, device) 收齐本地连接
      │  一次 gwx.Broadcast（按 codec 分组，整组只编码一次）
      ▼
@@ -228,7 +228,7 @@ sequencer 的核心不变量是「输出只依赖 raw 记录」。如果它在�
 `Rules.Check` 再写 raw 的原因。任何「先写进去，后面再拒」的改动都会在会话流里
 留下客户端永远等不到的序号。
 
-→ `ingress/ingress.go`、`sequencer/HANDOVER.md` 第 3 节
+→ `internal/ingress/ingress.go`、`docs/sequencer-handover.md` 第 3 节
 
 ### 7.2 三个消费者必须是三个消费组
 
@@ -246,7 +246,7 @@ store 拿到一半、pusher 拿到另一半，两边都缺数据，而且不报�
 
 把 pusher 改成 `AtStart`，重启一次就会给全网在线用户重发整个 topic 的历史。
 
-→ `store/consumer.go`、`pusher/consumer.go`
+→ `internal/store/consumer.go`、`internal/pusher/consumer.go`
 
 ### 7.4 推送可能早于落库
 
@@ -276,7 +276,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 单测抓不到这个，因为 fake 的 History 直接给一段静态消息，不涉及「翻完之后还能
 不能拿到」——那是网关和客户端两个模块的交互。改这里必须跑 `e2e/`。
 
-→ `gateway/handler.go:clipHistory`
+→ `internal/gateway/handler.go:clipHistory`
 
 ### 7.6 presence 是旁路索引，不是门禁
 
@@ -291,7 +291,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 反过来做（Redis 抖动就拒绝认证）会把一次 Redis 重启放大成全站登录失败。
 
-→ `presence/presence.go`、`STYLE.md` 的「旁路索引坏了要降级」
+→ `internal/presence/presence.go`、`docs/style.md` 的「旁路索引坏了要降级」
 
 ### 7.7 推送按 uid 寻址，不按 sid 直投
 
@@ -301,7 +301,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 按 uid 查 `Registry.Sessions(uid, device)` 拿到的是实时视图，代价是一次分片锁下
 的 map 查找。
 
-→ `gateway/push.go`
+→ `internal/gateway/push.go`
 
 ### 7.8 `conv_event` 的收件人要补 actor 和 target
 
@@ -312,25 +312,25 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 所以 `kind=conv_event` 的消息要把 `actor_uid` 和 `target_uid` 补进收件人。
 这是实现 pusher 时才发现的缺陷。
 
-→ `pusher/pusher.go:recipients`
+→ `internal/pusher/pusher.go:recipients`
 
 ---
 
 ## 8. 改代码的检查清单
 
 - [ ] **改了 `.proto`？** 跑 `make proto`，提交 `.pb.go`（生成物入库），两端都改。
-- [ ] **加了 Kafka header？** 三处一起改：`sequencer/types.go` 常量、写入方
+- [ ] **加了 Kafka header？** 三处一起改：`internal/sequencer/types.go` 常量、写入方
       （`ingress` 或 `conv/relay`）、`seqmsg.Parse`。漏一处不报错，只丢字段。
-- [ ] **改了收件人规则？** `pusher/pusher.go:recipients` + 对应测试。
+- [ ] **改了收件人规则？** `internal/pusher/pusher.go:recipients` + 对应测试。
       「推送不排除发送者」是有意的，别顺手加上。
-- [ ] **改了分页或截断？** `history/service.go` + `gateway/handler.go:clipHistory`，
+- [ ] **改了分页或截断？** `internal/history/service.go` + `internal/gateway/handler.go:clipHistory`，
       两个方向都要想一遍，然后跑 `e2e/`。
 - [ ] **改了在线状态？** 写端是 `cmd/gateway`，读端是 `cmd/pusher`，两端靠
       Redis 的 `key_prefix` / `db` 对齐。改了 key 格式要同时改两边，
       而且**必须同一个库**——不然表现为「推送永远找不到人」，没有报错。
 - [ ] **改了状态语义？** 写入方只能是 `conv.Store`。跨过它直接 UPDATE 会破坏
       「校验读到的 = 变更提交的」。
-- [ ] **动了 sequencer？** 先读 `sequencer/HANDOVER.md` 第 6 节的检查清单。
+- [ ] **动了 sequencer？** 先读 `docs/sequencer-handover.md` 第 6 节的检查清单。
 - [ ] **改了消费逻辑？** 确认消费组没和别的消费者撞上。
 
 ---
@@ -420,7 +420,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 | 项 | 为什么重要 |
 |---|---|
-| **`kafkarun` 的真实调用顺序** | `sequencer/HANDOVER.md` 第 8 节已列，只有编译级验证 |
+| **`kafkarun` 的真实调用顺序** | `docs/sequencer-handover.md` 第 8 节已列，只有编译级验证 |
 | **Kafka / PG 长时间不可用** | 只做了 fake 层的失败注入 |
 
 ---
@@ -436,8 +436,8 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 2. ~~**导出对象与孤儿对象的 GC 还没写**~~ → **已实现**：`archive.Collector`，
    `cmd/archiver -mode=gc`（常驻或 `-once`）。四件事：过期导出产物、过期任务行、
    孤儿对象、悬空索引（索引在、对象没了 → 删行 + 推 floor，让 `older` 变 `EXPIRED`）。
-   设计见 [`store/PARTITIONING.md`](store/PARTITIONING.md) 第 6.1 节。
-3. **大规模群的推送**。设计 v1：[`pusher/PUSHING.md`](pusher/PUSHING.md)。
+   设计见 [`docs/partitioning.md`](docs/partitioning.md) 第 6.1 节。
+3. **大规模群的推送**。设计 v1：[`docs/pushing.md`](docs/pushing.md)。
    **P1（`routes` 并发化）已完成**：一万人群 18.3ms → 8.9ms，默认
    `lookup_concurrency=4`。档 2 以上的索引策略（`conv_online`）**暂缓**——
    2026-11-18 确认群规模上限约 1 万，实测全量查 8.9ms、索引 0.53ms，省下的
@@ -455,11 +455,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 `conv.CachedMembers` + `pusher` 的事件驱动失效。支点是「一个 conv 只落一个
 kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**不需要跨实例
 失效**：处理到 `conv_event` 时丢本地条目，就是「此后的消息重新查库」的
-分界线。TTL(30s) 只是兜底。详见 `conv/membercache.go` 的包注释。
+分界线。TTL(30s) 只是兜底。详见 `internal/conv/membercache.go` 的包注释。
 
 ## 11.2 已完成：`conv_msg` 分区与归档
 
-设计 v3 已全部落地：[`store/PARTITIONING.md`](store/PARTITIONING.md)。
+设计 v3 已全部落地：[`docs/partitioning.md`](docs/partitioning.md)。
 热表 `HASH(conv_id)` 64 分区 + 90 天滑动窗口（月对齐封存）；冷数据进 SeaweedFS
 （minio-go，每会话每月一个对象，保留 5 年从 `ts` 起算）。普通历史只查热表并返回
 `older`（NONE / ARCHIVED / EXPIRED）；冷读是**异步导出**：建任务 → worker 裁剪
@@ -502,12 +502,12 @@ kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**�
 | 文件 | 讲什么 |
 |---|---|
 | `README.md` | 架构、协议、业务规则、已知限制（最完整的一篇） |
-| `STYLE.md` | 代码规范：benchmark / 注释 / 错误 / 生成代码 / 测试 / 状态写入 |
-| `sequencer/HANDOVER.md` | 定序模块的心智模型、五条易踩规则、运维手册 |
-| `sequencer/README.md` | 九条不变量与代码位置对照 |
-| `gateway/README.md` | 客户端协议：命令表、错误码表、拉历史、下行推送 |
+| `docs/style.md` | 代码规范：benchmark / 注释 / 错误 / 生成代码 / 测试 / 状态写入 |
+| `docs/sequencer-handover.md` | 定序模块的心智模型、五条易踩规则、运维手册 |
+| `internal/sequencer/README.md` | 九条不变量与代码位置对照 |
+| `internal/gateway/README.md` | 客户端协议：命令表、错误码表、拉历史、下行推送 |
 | `e2e/README.md` | 怎么起一套完整环境、验的清单、端口表 |
-| `CHANGELOG.md` | 本地文件，不进 git。每次变更一条：日期 / 摘要 / commit |
+| `docs/changelog.md` | 本地文件，不进 git。每次变更一条：日期 / 摘要 / commit |
 
 ---
 

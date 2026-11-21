@@ -33,36 +33,49 @@ gateway ──> Redis(online:<uid>):谁在线、在哪几个网关 → pusher �
 | pusher | core 里(`pusher.enabled`) | `cmd/pusher` |
 | 网关怎么找下游 | `core_addr`(指向 core) | `core_addr`(指向 ingress 服务) |
 
-gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`IngressService`
-两种形态都齐了,装配代码各一份:形态 A 在 `cmd/core`,形态 B 在 `cmd/ingress`
-——同一个装配逻辑,不同的进程边界。
+gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口服务
+(Ingress/Conv/History/Read/Admin)的装配**只有一份**,在 `internal/wire`;
+进程骨架(日志/PG/NATS/信号/子系统记账/优雅关停)在 `internal/app`。
+`cmd/core` 与 `cmd/ingress` 只保留「形态 A / 形态 B」特有的部分
+(是否内嵌 sequencer/store/pusher,以及关停顺序)。
 
 **打包不减中间件**:形态 A 仍然需要 Kafka + PG + NATS + Redis。少的是进程数,
 不是依赖;模块之间仍然走 Kafka 与 NATS,不做内存直连——否则 A 和 B 的行为会分叉。
 
-## 目录
+## 目录与可见性
+
+**对外可见(可以被其他 module import)**:`proto/`(跨语言协议)和未来的 `sdk/`。
+其余全部收在 `internal/` 下 —— OA、客户端等外部使用方只依赖 `proto/`(以及 `sdk/`),
+不会(也不能)依赖服务实现。这个边界由 Go 的 `internal/` 规则在编译期强制。
 
 | 目录 | 内容 | 状态 |
 |---|---|---|
-| `gateway/` | 长连接接入:认证、协议、ack、心跳、下行扇出(`GatewayPushService`) | 可用 |
-| `presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
-| `ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
-| `conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
-| `ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
-| `sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
-| `store/` | 消费 kafka-seq,落进 `conv_msg`;`Load*` 供 `history` 读 | 可用 |
-| `history/` | `HistoryService`:分页 + 成员校验 | 可用 |
-| `historyclient/` | 把 `HistoryService` 包成 `gateway.History` | 可用 |
-| `pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
-| `pushclient/` | 把 `GatewayPushService` 包成 `pusher.Client`(按地址池化连接) | 可用 |
-| `seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
-| `deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
-| `authclient/` | 把认证服务的 Verify 包成 `gateway.Authenticator`(缓存/单飞/限流) | 可用 |
-| `convclient/` | 把 `ConvService` 包成 `gateway.Convs`(与 readclient 同构) | 可用 |
-| `media/` | 媒体上传/下载 HTTP 服务(独立进程,`cmd/media`) | 可用 |
-| `admin/` | 管理查询 AdminService(只读,独立端口,让后台不直连 PG) | 可用 |
-| `proto/` | 协议定义的唯一来源(protobuf + buf) | 可用 |
-| `migrations/` | PG 表结构(sequencer + 会话)与分区 seed | 可用 |
+| `proto/` | 协议定义的唯一来源(protobuf + buf),**公共契约** | 可用 |
+| `internal/app/` | 进程骨架:日志、PG/NATS 连接、信号、子系统记账、gRPC 优雅关停 | 可用 |
+| `internal/wire/` | 装配层:core / ingress 共用的配置形状(`EntrySettings`)与入口服务装配(`NewEntry`) | 可用 |
+| `internal/gateway/` | 长连接接入:认证、协议、ack、心跳、下行扇出(`GatewayPushService`) | 可用 |
+| `internal/presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
+| `internal/ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
+| `internal/conv/` | 会话状态:读写 + `ConvService` + outbox relay | 可用 |
+| `internal/sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
+| `internal/store/` | 消费 kafka-seq,落进 `conv_msg`;`Load*` 供 `history` 读 | 可用 |
+| `internal/history/` | `HistoryService`:分页 + 成员校验 | 可用 |
+| `internal/pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
+| `internal/seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
+| `internal/deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
+| `internal/media/` | 媒体上传/下载 HTTP 服务(独立进程,`cmd/media`) | 可用 |
+| `internal/admin/` | 管理查询 AdminService(只读,独立端口,让后台不直连 PG) | 可用 |
+| `internal/archive/` | 冷数据归档/导出/GC(对象存储) | 可用 |
+| `internal/bizevent/` | 业务事件消费框架(参考实现,供后续业务接入) | 可用 |
+| `internal/clients/ingressclient/` | 把 `IngressService` 包成 `gateway.Sender` | 可用 |
+| `internal/clients/historyclient/` | 把 `HistoryService` 包成 `gateway.History` | 可用 |
+| `internal/clients/pushclient/` | 把 `GatewayPushService` 包成 `pusher.Client`(按地址池化连接) | 可用 |
+| `internal/clients/authclient/` | 把认证服务的 Verify 包成 `gateway.Authenticator`(缓存/单飞/限流) | 可用 |
+| `internal/clients/convclient/` | 把 `ConvService` 包成 `gateway.Convs` | 可用 |
+| `internal/clients/readclient/` | 把 `ReadService` 包成 `gateway.Reads` | 可用 |
+| `internal/caller/` | 服务间调用身份(令牌 + 调用方白名单) | 可用 |
+| `internal/config/` | 配置加载(`Duration`、日志级别) | 可用 |
+| `migrations/` | PG 表结构(定序/会话/消息/冷数据/已读)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
 | `cmd/authmock/` | 认证服务的参考实现(仅 e2e 与本地联调) | 可用 |
 | `cmd/core/` | 形态 A:ingress + conv + sequencer + history + store + pusher | 可用 |
@@ -70,13 +83,16 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 | `cmd/sequencer/` | 形态 B:定序(raw → kafka-seq) | 可用 |
 | `cmd/store/` | 形态 B:落库消费者(纯消费,无端口) | 可用 |
 | `cmd/pusher/` | 形态 B:下行推送 | 可用 |
+| `cmd/archiver/` | 冷数据归档 / 导出任务 / 对象 GC | 可用 |
+| `cmd/media/` | 媒体服务进程 | 可用 |
 | `e2e/` | 端到端验证:compose + 断言用例(手工跑,不是 CI) | 可用 |
+| `docs/` | 跨模块设计文档(定序、OA 接入等) | 可用 |
 
 ## 依赖
 
 - Kafka:raw 与 kafka-seq 各 64 分区,分区数必须一致。raw 需要
   `message.timestamp.type=LogAppendTime`、`cleanup.policy=delete`、保留 ≥72h。
-- PostgreSQL:`migrations/` 里的八张表(sequencer 三张 + 会话三张 + outbox + 消息)+ 64 行 seed。
+- PostgreSQL:`migrations/` 里的全部表,**按文件名升序执行**(sequencer 检查点/去重/事件持久去重、会话/成员/outbox、消息、冷表、已读)+ 64 行分区 seed。建表步骤见「跑起来」。
 - NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
   (客户端会重试并命中去重)。
 - Redis(≥ 7.4):在线状态,客户端用 [rueidis](https://github.com/redis/rueidis)。
@@ -89,13 +105,10 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。`Ingres
 ## 跑起来
 
 ```bash
-# 1. 建表
-psql "$PG_DSN" -f migrations/0001_init.sql
-psql "$PG_DSN" -f migrations/0002_seed_partitions.sql
-psql "$PG_DSN" -f migrations/0003_conv.sql
-psql "$PG_DSN" -f migrations/0004_outbox.sql
-psql "$PG_DSN" -f migrations/0005_owner_unique.sql
-psql "$PG_DSN" -f migrations/0006_msg.sql
+# 1. 建表。**按文件名升序执行,一个都不能少** —— 0007 起是分区表/冷表/已读,
+# 漏掉它们不会在启动时报错,会在运行时表现为「插入失败」或「功能不可用」。
+# 迁移目前是手写 SQL,没有版本表(见 docs/seq.md 的「运维约束」)。
+for f in migrations/*.sql; do psql "$PG_DSN" -f "$f"; done
 ```
 
 ### 形态 A:两个进程
@@ -172,7 +185,7 @@ gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行
 - **客户端 ↔ gateway**:外层帧由 gwx 的 LengthField codec 定义
   (4B 总长 + 1B ver + 1B cmd + 4B seq + 1B extLen + ext + payload),
   payload 是 protobuf。见 [`proto/linkx/gateway/v1/gateway.proto`](proto/linkx/gateway/v1/gateway.proto)。
-  命令、错误码、协议版本见 [`gateway/README.md`](gateway/README.md)。
+  命令、错误码、协议版本见 [`internal/gateway/README.md`](internal/gateway/README.md)。
 - **gateway ↔ ingress**:gRPC,见
   [`proto/linkx/ingress/v1/ingress.proto`](proto/linkx/ingress/v1/ingress.proto)。
   业务拒绝走 `SendResponse.error`(正常返回),传输故障走 gRPC status ——
@@ -203,7 +216,7 @@ gateway 起两个端口:`listen`(长连接,对客户端)与 `grpc_listen`(下行
 封禁排最前是因为它是全局的,与具体会话无关;单聊排第二是因为它不查库,
 可以在最高频的路径上省掉一次往返。
 
-状态的读写都在 [`conv`](conv/):它是**唯一写入方**。别处直接 UPDATE 会让
+状态的读写都在 [`conv`](internal/conv/):它是**唯一写入方**。别处直接 UPDATE 会让
 「校验读到的状态」和「变更提交的状态」不是同一份数据。
 
 三条设计决定:
@@ -333,7 +346,7 @@ ConvService.AddMember
   一次;`e2e/` 里的 `historyUntil` 就是这个模式。
 - **网关不支持 mTLS,证书也不热更新**。长连接面向公网 App,客户端证书没有可
   分发的方式;服务间身份走 `internal/caller` 的令牌,不走证书。证书轮换靠
-  滚动重启——见 `gateway/README.md` 的「TLS」一节。
+  滚动重启——见 `internal/gateway/README.md` 的「TLS」一节。
 
 
 
@@ -614,16 +627,20 @@ go test -race ./...
 
 - [`HANDOVER.md`](HANDOVER.md):交接文档。一条消息的完整生命周期、八条易踩规则、
   运维手册、验证边界与待办。**接手的人从这里开始。**
-- [`STYLE.md`](STYLE.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
-- [`sequencer/HANDOVER.md`](sequencer/HANDOVER.md):定序模块的心智模型、易踩点、运维手册。
-- [`sequencer/README.md`](sequencer/README.md):九条不变量与代码位置对照。
-- [`gateway/README.md`](gateway/README.md):接入协议与装配。
-- [`store/PARTITIONING.md`](store/PARTITIONING.md):`conv_msg` 的分区与归档 v3(已实施)。
+- [`docs/seq.md`](docs/seq.md):**定序(seq)设计**。为什么重写 imx、三条不变量、
+  恢复/围栏/冲突检测、运维约束与演练清单。**动 sequencer 之前必读。**
+- [`docs/oa-integration.md`](docs/oa-integration.md):OA 接入的契约与阶段二改动清单
+  (卡片动作上行、卡片状态下行、成员同步)。
+- [`docs/style.md`](docs/style.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
+- [`docs/sequencer-handover.md`](docs/sequencer-handover.md):定序模块的心智模型、易踩点、运维手册。
+- [`internal/sequencer/README.md`](internal/sequencer/README.md):九条不变量与代码位置对照。
+- [`internal/gateway/README.md`](internal/gateway/README.md):接入协议与装配。
+- [`docs/partitioning.md`](docs/partitioning.md):`conv_msg` 的分区与归档 v3(已实施)。
   热表 64 分区 + 90 天滑动窗口,冷数据进 SeaweedFS,冷读是异步导出。
-- [`pusher/PUSHING.md`](pusher/PUSHING.md):大规模群的推送策略(设计 v1)。
+- [`docs/pushing.md`](docs/pushing.md):大规模群的推送策略(设计 v1)。
   结论:群规模上限 1 万时,并发化就够了(实测 8.9ms/条),索引方案档 2 以上暂缓,
   触发条件写在文档里;含 SDK 的游标补拉契约。
-- [`BUSINESS.md`](BUSINESS.md):业务语义的接入方式(设计 v1,未实施)。
+- [`docs/business.md`](docs/business.md):业务语义的接入方式(设计 v1,未实施)。
   按「拒绝会不会在会话流里留痕迹」分三类:准入型走同步 hook(已有 `Validator`)、
   语义型只能内建(撤回必须追加消息而非改写,由归档架构决定)、旁路型走 kafka
   独立消费组。含四类业务的落位与实施分期。

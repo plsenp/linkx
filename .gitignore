@@ -1,5 +1,8 @@
 .DS_Store
+# 变更日志是本地文件,不进 git(git 记"改了什么",它记"为什么改")。
+# 大小写两种都写:macOS 的 FS 不分大小写,Linux CI 分。
 CHANGELOG.md
+changelog.md
 *.test
 .workbuddy/
 e2e/bin/

@@ -11,7 +11,7 @@ syntax = "proto3";
 //   - kind 表达一条记录的**性质**(用户消息 / 会话事件 / 撤回)
 //   - Content 表达用户**看到了什么**
 // 撤回不是给人看的内容,是让某条内容消失的指令,所以它走 kind,正文用本
-// 文件定义。完整推导见 BUSINESS.md 第 5 节。
+// 文件定义。完整推导见 docs/business.md 第 5 节。
 //
 // 演化规则同 content.proto:字段只能追加,编号不可复用。
 package linkx.msg.v1;

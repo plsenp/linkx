@@ -565,7 +565,15 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 `FetchHistory`(缓存记录尚未交付就判断"还有缺口")。已修:先交付缓存记录,
 再决定是否继续补拉——这正是把语义测试与实现解耦的价值。
 
-### 13.5 里程碑 4(下一步)
+### 13.5 里程碑 4:protobuf 适配层(已完成)
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| 手写 protobuf 编解码 | `sdk/rust/crates/core/src/proto.rs`(Auth/ACK/Send/Error/Kick/Push,含未知字段跳过) | 与 Go 字节逐条对拍 |
+| 黄金消息 | `sdk/spec/messages.txt`(由 e2e/proto_spec_test.go 用 Go proto.Marshal 生成) | Go 侧校验 + Rust decode/encode 对拍;8 条消息 + 未知字段前向兼容 |
+| 依赖策略 | core 仍不依赖 prost/protoc(离线与交叉编译友好) | portability 通过 |
+
+### 13.6 里程碑 5(下一步)
 
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;

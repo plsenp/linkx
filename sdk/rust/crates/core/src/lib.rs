@@ -12,6 +12,7 @@
 //! P0 只有 [`wire`](分帧)。
 
 pub mod model;
+pub mod proto;
 pub mod session;
 pub mod sync;
 pub mod wire;

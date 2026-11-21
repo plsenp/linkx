@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+pub mod net;
 pub mod proxy;
 pub mod tls;
 

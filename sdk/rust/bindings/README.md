@@ -28,3 +28,15 @@ AAR 打包(Gradle)。
 **未安装**:完整 Xcode 只能通过 App Store / Apple Developer 账号下载(约 10GB+,
 需要 Apple ID 登录),无法在无人交互的环境里完成。iOS 侧建议用 macOS CI
 (GitHub Actions `macos-*` runner 自带 Xcode)产出 XCFramework。
+
+## 决策变更(2026-11-22):移动端先用 Flutter
+
+- 移动端一期 = Flutter,绑定走 **Dart FFI → C ABI**(`linkx-ffi` 的
+  `extern "C"` 接口),不再等 Kotlin/Swift 原生壳;
+- 现有 UniFFI Kotlin/Swift 生成物保留,原生壳立项时再打包 AAR/XCFramework;
+- C ABI 约定(下一步实现):
+  - `linkx_client_new(host, port, device) -> *mut`
+  - `linkx_client_post(handle, ptr, len) -> i32`
+  - `linkx_client_next_reply(handle, out) -> i32`(1=有,0=暂无,<0=错误)
+  - `linkx_reply_free(reply)`、`linkx_client_free(handle)`
+  - 所有字节所有权在跨边界时明确:SDK 分配、调用方用配套 free 释放。

@@ -7,6 +7,21 @@
 > 服务端接入用 Go,本地消息库成为 SDK 的一部分(这是对 v1「SDK 不做消息库」的
 > 明确反转,见 §10)。
 
+## 0.0 决策变更(2026-11-22):移动端先用 Flutter
+
+移动端(Android/iOS)一期改为 **Flutter 统一实现**,绑定路径随之变化:
+
+| 端 | 绑定 | 状态 |
+|---|---|---|
+| Android/iOS/桌面 | **Flutter → Dart FFI → C ABI(`linkx-ffi` 的 `extern "C"` 接口)** | 下一步实现 |
+| 未来原生 Android/iOS | UniFFI(Kotlin/Swift) | 生成物已就绪,原生壳立项时再打包 |
+| Web | wasm(TS 胶水) | P5 |
+
+理由:移动端只有 Flutter 一个代码库时,Dart FFI 是**一套 C ABI** 而不是
+Kotlin+Swift 两套;UniFFI 的类型化优势在"多原生壳"场景才值回成本。
+代价:C ABI 需要自己管内存/生命周期(handle + reply 所有权),已在本节之后
+的 C ABI 设计中约束。
+
 ## 0. 决策摘要
 
 | 项 | 决定 | 理由 |

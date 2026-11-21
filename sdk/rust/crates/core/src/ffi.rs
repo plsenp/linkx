@@ -4,7 +4,7 @@
 //! 所有状态推进都在 Session/Sync 里。
 
 use crate::client::{Client, ClientCmd, ClientEvent, Outcome};
-use crate::control::{Event, Reply, Request};
+use crate::control::{Event, Reply, Request, StoreCmd};
 use crate::session::{CloseReason, State, TimerId};
 
 /// 执行一条宿主请求,返回要交给宿主的 Reply 序列。
@@ -36,7 +36,34 @@ pub fn outcome_to_replies(outcome: Outcome) -> Vec<Reply> {
             ClientCmd::Session(cmd) => session_cmd_to_reply(cmd),
         });
     }
+    let mut store_id = 1u64;
     for event in outcome.events {
+        // 同步状态的变化同时是存储指令:游标/墓碑/pending 必须落盘,否则崩溃后重放
+        // 会退化成"从零重同步"。存储指令与业务事件走两条通道。
+        match &event {
+            ClientEvent::Cursor { conv, last_seq, max_seq } => {
+                replies.push(Reply::StoreCmd {
+                    id: store_id,
+                    cmd: StoreCmd::PersistCursor { conv: conv.clone(), last_seq: *last_seq, max_seq: *max_seq },
+                });
+                store_id += 1;
+            }
+            ClientEvent::RecordRevoked { conv, target_seq, revoke_seq } => {
+                replies.push(Reply::StoreCmd {
+                    id: store_id,
+                    cmd: StoreCmd::PersistTombstone { conv: conv.clone(), target_seq: *target_seq, revoke_seq: *revoke_seq },
+                });
+                store_id += 1;
+            }
+            ClientEvent::SendAcked { cmid, .. } => {
+                replies.push(Reply::StoreCmd {
+                    id: store_id,
+                    cmd: StoreCmd::RemovePending { cmid: cmid.clone() },
+                });
+                store_id += 1;
+            }
+            _ => {}
+        }
         replies.extend(event_to_reply(event));
     }
     replies
@@ -174,11 +201,27 @@ mod tests {
             ],
         };
         let replies = outcome_to_replies(outcome);
-        assert_eq!(replies.len(), 5);
-        assert!(replies.iter().all(|r| matches!(r, Reply::Event(_))));
+        assert_eq!(
+            replies.iter().filter(|r| matches!(r, Reply::Event(_))).count(),
+            5
+        );
+        // RecordRevoked 同时产生持久化指令(墓碑),事件与存储是两条通道。
+        assert!(replies.iter().any(|r| matches!(r, Reply::StoreCmd { .. })));
         for reply in replies {
             assert!(!reply.encode().is_empty());
         }
+    }
+
+    #[test]
+    fn cursor_event_also_emits_persist_cmd() {
+        use crate::client::{ClientEvent, Outcome};
+        let outcome = Outcome {
+            cmds: Vec::new(),
+            events: vec![ClientEvent::Cursor { conv: "c1".into(), last_seq: 5, max_seq: 9 }],
+        };
+        let replies = outcome_to_replies(outcome);
+        assert!(replies.iter().any(|r| matches!(r, Reply::StoreCmd { .. })));
+        assert!(replies.iter().any(|r| matches!(r, Reply::Event(_))));
     }
 
     #[test]

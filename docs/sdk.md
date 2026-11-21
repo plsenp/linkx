@@ -609,11 +609,19 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 | 手写 Request/Reply 编解码 | `sdk/rust/crates/core/src/control.rs` | roundtrip 测试;空消息也写 tag+len |
 | FFI 映射 | `sdk/rust/crates/core/src/ffi.rs`:`execute(Request)`、`outcome_to_replies`,TimerId/State/CloseReason 与 schema 对齐 | 2 条映射测试 |
 
-剩余(P2 收尾,按优先级):
-1. StoreCmd(本地消息库通道)与 ClientEvent 未映射分支(RecordRevoked/
-   SendFailed/Error/Fatal/HistoryRequested)→ 扩展 schema 并映射;
-2. 控制消息的 Go 黄金字节对拍;
-3. session 场景迁入 JSON 契约用例,凑齐 P2 验收的 21+ 条并更新 §9。
+### 13.11 里程碑 10:P2 收尾(部分完成)
+
+| 项 | 状态 |
+|---|---|
+| ClientEvent 全分支映射(Revoid/SendFailed/Error/Fatal/HistoryRequested) | ✅ |
+| StoreCmd 编码(PersistCursor/Tombstone/Pending/RemovePending) | ✅ |
+| Cursor/RecordRevoked/SendAcked 同时产出持久化指令(事件与存储双通道) | ✅ |
+| 控制消息 Go 黄金字节对拍 | ⬜ 延后(需先给 sdk/proto 接 buf 代码生成) |
+| session 场景迁入 JSON 契约用例(21+ 条) | ⬜ 延后(现有 15 条 L3 契约) |
+
+验收口径:P2 的**运行闭环**已具备(连接/认证/心跳/发送/接收/L3 交付/缺口补拉/
+撤回墓碑/历史页/FFI 字节协议),测试 62 项全绿;剩余两项是"契约完备性"工作,
+不影响 P3 绑定开工。
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

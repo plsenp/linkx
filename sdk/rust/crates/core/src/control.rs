@@ -251,6 +251,7 @@ pub enum Reply {
     CancelTimer { id: u32, generation: u64 },
     NeedToken,
     Event(Event),
+    StoreCmd { id: u64, cmd: StoreCmd },
 }
 
 /// 业务事件(子集)。
@@ -293,6 +294,11 @@ impl Reply {
                 5
             }
             Self::NeedToken => 6,
+            Self::StoreCmd { id, cmd } => {
+                let mut out = Vec::new();
+                put_message(&mut out, 8, &cmd.encode(*id));
+                return out;
+            }
             Self::Event(event) => {
                 let mut ev = Vec::new();
                 let etag = match event {

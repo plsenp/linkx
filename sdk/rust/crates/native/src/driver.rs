@@ -1,0 +1,218 @@
+//! tokio driver:后台 runtime 持有 `Client`,通过 channel 与宿主交互。
+//!
+//! 三个 channel:
+//!   - host_rx:宿主 `post(Request)`;
+//!   - self_rx:reader 回灌的 `SocketData/SocketClosed`(以及建连后的 `Connected`);
+//!   - reply_tx:交给宿主的 `Reply`。
+//!
+//! `Client` 只在 driver 线程里被 `ffi::execute` 推进,满足内核"单线程状态机"的前提。
+//! 定时器(ScheduleTimer/CancelTimer)暂原样转交宿主,下一步接入。
+
+use std::sync::mpsc as std_mp;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc as tokio_mp;
+
+use linkx_core::client::{Client, ClientConfig};
+use linkx_core::control::{Reply, Request};
+use linkx_core::ffi;
+
+use crate::net::{self, Connection, NetworkConfig};
+use crate::reader;
+
+type Writer = tokio::io::WriteHalf<Connection>;
+
+pub struct Driver {
+    req_tx: tokio_mp::UnboundedSender<Request>,
+    reply_rx: std_mp::Receiver<Reply>,
+    _thread: std::thread::JoinHandle<()>,
+}
+
+impl Driver {
+    pub fn spawn(host: String, port: u16, client_cfg: ClientConfig, net_cfg: NetworkConfig) -> Self {
+        let (req_tx, req_rx) = tokio_mp::unbounded_channel::<Request>();
+        let (reply_tx, reply_rx) = std_mp::channel::<Reply>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("driver runtime");
+            rt.block_on(run(host, port, client_cfg, net_cfg, req_rx, reply_tx));
+        });
+        Self { req_tx, reply_rx, _thread: thread }
+    }
+
+    pub fn post(&self, req: Request) {
+        let _ = self.req_tx.send(req);
+    }
+
+    /// 取走眼下可用的 Reply(最多等 100ms 拿第一条)。
+    pub fn poll(&self) -> Vec<Reply> {
+        let Ok(first) = self.reply_rx.recv_timeout(Duration::from_millis(100)) else {
+            return Vec::new();
+        };
+        let mut out = vec![first];
+        while let Ok(r) = self.reply_rx.try_recv() {
+            out.push(r);
+        }
+        out
+    }
+}
+
+async fn run(
+    host: String,
+    port: u16,
+    client_cfg: ClientConfig,
+    net_cfg: NetworkConfig,
+    mut host_rx: tokio_mp::UnboundedReceiver<Request>,
+    reply_tx: std_mp::Sender<Reply>,
+) {
+    let mut client = Client::new(client_cfg);
+    let mut writer: Option<Writer> = None;
+    let mut read_task: Option<tokio::task::JoinHandle<()>> = None;
+    let (self_tx, mut self_rx) = tokio_mp::unbounded_channel::<Request>();
+
+    let init = ffi::outcome_to_replies(client.start());
+    apply(init, &mut writer, &mut read_task, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+
+    loop {
+        let req = tokio::select! {
+            Some(req) = host_rx.recv() => req,
+            Some(req) = self_rx.recv() => req,
+        };
+        let replies = ffi::execute(&mut client, req);
+        apply(replies, &mut writer, &mut read_task, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply(
+    replies: Vec<Reply>,
+    writer: &mut Option<Writer>,
+    read_task: &mut Option<tokio::task::JoinHandle<()>>,
+    host: &str,
+    port: u16,
+    net_cfg: &NetworkConfig,
+    reply_tx: &std_mp::Sender<Reply>,
+    self_tx: &tokio_mp::UnboundedSender<Request>,
+) {
+    for reply in replies {
+        match reply {
+            Reply::Frame { bytes } => {
+                if let Some(w) = writer.as_mut() {
+                    if w.write_all(&bytes).await.is_err() {
+                        *writer = None;
+                        if let Some(h) = read_task.take() {
+                            h.abort();
+                        }
+                    }
+                }
+            }
+            Reply::OpenSocket => {
+                if let Some(h) = read_task.take() {
+                    h.abort();
+                }
+                *writer = None;
+                match net::open(host, port, net_cfg).await {
+                    Ok(conn) => {
+                        let (r, w) = tokio::io::split(conn);
+                        *writer = Some(w);
+                        *read_task = Some(reader::spawn_reader(r, self_tx.clone()));
+                        // socket 已建立:通知内核进入 AUTH 流程。
+                        let _ = self_tx.send(Request::Connected);
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(Reply::Event(linkx_core::control::Event::Error {
+                            code: 0,
+                            msg: format!("connect: {err}"),
+                        }));
+                    }
+                }
+            }
+            Reply::CloseSocket { .. } => {
+                if let Some(h) = read_task.take() {
+                    h.abort();
+                }
+                *writer = None;
+            }
+            other => {
+                let _ = reply_tx.send(other);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkx_core::control::Event;
+    use linkx_core::wire::{Codec, Frame};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connects_authenticates_and_reaches_ready() {
+        // 监听器必须在 server 自己的 runtime 里创建:tokio 对象绑定原始 runtime 的 I/O driver。
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+            let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(lis.local_addr().unwrap()).unwrap();
+            let (mut s, _) = lis.accept().await.unwrap();
+            let codec = Codec::gateway();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = s.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Ok((f, _)) = codec.decode(&buf) {
+                    assert_eq!(f.cmd, 1, "AUTH");
+                    break;
+                }
+            }
+            let ack = vec![0x08, 42]; // AuthOK{uid:42}
+            let out = codec.encode(&Frame::new(2, 0, ack)).unwrap();
+            s.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            ClientConfig::default(),
+            NetworkConfig::default(),
+        );
+        let mut need_token = false;
+        for _ in 0..30 {
+            for r in driver.poll() {
+                eprintln!("[test] before-token: {r:?}");
+                if matches!(r, Reply::NeedToken) {
+                    need_token = true;
+                }
+            }
+            if need_token {
+                break;
+            }
+        }
+        assert!(need_token, "driver 没把 NeedToken 交给宿主");
+        driver.post(Request::ProvideToken { token: "tok".into() });
+
+        let mut ready = false;
+        for _ in 0..50 {
+            for r in driver.poll() {
+                eprintln!("[test] after-token: {r:?}");
+                if matches!(r, Reply::Event(Event::StateChanged { state }) if state == 4) {
+                    ready = true;
+                }
+            }
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "driver 未走完 连接→AUTH→Ready");
+    }
+}

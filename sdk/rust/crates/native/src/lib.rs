@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+pub mod driver;
 pub mod net;
 pub mod proxy;
 pub mod reader;

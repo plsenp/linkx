@@ -1,0 +1,18 @@
+[package]
+name = "linkx-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "linkx 客户端 UniFFI 绑定(Kotlin/Swift)"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+linkx-core.workspace = true
+linkx-native = { path = "../native" }
+uniffi = { version = "0.29", features = ["cli"] }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"

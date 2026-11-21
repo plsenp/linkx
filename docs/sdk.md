@@ -542,9 +542,20 @@ P2 目标:core 从"只有分帧"长成完整的 Sans-I/O 客户端状态机。�
 | 分层纪律 | core 只吃 `Record`/`Push`(适配层已解 protobuf),不读时钟/不落盘/不联网 | 可移植性守门仍绿;`cargo test` 23 项(10 wire + 13 sync)+ 2 集成 |
 | 设计不变量 | 游标只滞后、缺口不交付、重复丢弃;墓碑先于记录交付 | 单测断言 |
 
-### 13.2 里程碑 2(下一步)
+### 13.2 里程碑 2:连接会话状态机(已完成)
 
-- `session.rs`:连接生命周期、AUTH/AUTH_OK、心跳(30s/90s)、重连退避、KICK 终态、NeedToken;
+| 项 | 位置 | 验证 |
+|---|---|---|
+| 会话状态机 | `sdk/rust/crates/core/src/session.rs` | 15 条单测:start/认证/token、心跳与死链、认证超时、指数退避与重置、KICK/Fatal 终态、前后台暂停恢复、切网立即重连、stale timer 丢弃 |
+| 定时器 generation | 每次 Schedule/Cancel 带自增号,到点回传;过期定时器直接丢弃 | 单测断言旧定时器不会断新连接 |
+| 设计不变量 | KICK/协议不支持是终态;后台暂停退避计时;切网重置退避并立即重连;认证成功重置退避 | 单测断言 |
+
+`Cmd` 全部是适配层动作(OpenSocket/CloseSocket/Authenticate/SendPing/NeedToken/
+ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
+
+### 13.4 里程碑 3(下一步)
+
+- 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

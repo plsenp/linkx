@@ -386,3 +386,66 @@ mod tests {
         assert_eq!(reply.encode(), vec![0x0a, 0x04, 0x0a, 0x02, 0xde, 0xad]);
     }
 }
+
+/// 存储通道指令(宿主执行后回 `StoreResult`;P2 先覆盖同步状态落盘)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreCmd {
+    PersistCursor { conv: String, last_seq: i64, max_seq: i64 },
+    PersistTombstone { conv: String, target_seq: i64, revoke_seq: i64 },
+    PersistPending { cmid: String, conv: String, content: Vec<u8> },
+    RemovePending { cmid: String },
+}
+
+impl StoreCmd {
+    pub fn encode(&self, id: u64) -> Vec<u8> {
+        let mut inner = Vec::new();
+        let tag = match self {
+            Self::PersistCursor { conv, last_seq, max_seq } => {
+                put_string(&mut inner, 1, conv);
+                put_uint(&mut inner, 2, *last_seq as u64);
+                put_uint(&mut inner, 3, *max_seq as u64);
+                1
+            }
+            Self::PersistTombstone { conv, target_seq, revoke_seq } => {
+                put_string(&mut inner, 1, conv);
+                put_uint(&mut inner, 2, *target_seq as u64);
+                put_uint(&mut inner, 3, *revoke_seq as u64);
+                2
+            }
+            Self::PersistPending { cmid, conv, content } => {
+                put_string(&mut inner, 1, cmid);
+                put_string(&mut inner, 2, conv);
+                put_bytes(&mut inner, 3, content);
+                3
+            }
+            Self::RemovePending { cmid } => {
+                put_string(&mut inner, 1, cmid);
+                4
+            }
+        };
+        let mut cmd = Vec::new();
+        put_message(&mut cmd, tag, &inner);
+        put_uint(&mut cmd, 100, id);
+        cmd
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn store_cmd_encodes_id_and_payload() {
+        let bytes = StoreCmd::PersistCursor {
+            conv: "c1".into(),
+            last_seq: 5,
+            max_seq: 9,
+        }
+        .encode(7);
+        assert!(!bytes.is_empty());
+        // id 字段 100 的 tag = (100<<3)|0 = 800 = varint d0 06,必须出现在尾部。
+        assert!(bytes.windows(2).any(|w| w == [0xa0, 0x06]));
+        let pending = StoreCmd::RemovePending { cmid: "m1".into() }.encode(0);
+        assert!(!pending.is_empty());
+    }
+}

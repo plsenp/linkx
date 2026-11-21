@@ -1,0 +1,489 @@
+{
+  "description": "L3 同步状态机契约用例。由 linkx-conformance runner 执行;同一份文件将用于 native/wasm parity。",
+  "cases": [
+    {
+      "name": "ordered_delivery",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "message"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 2
+        }
+      }
+    },
+    {
+      "name": "drops_duplicates",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 2
+        }
+      }
+    },
+    {
+      "name": "drops_older_after_newer",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 2
+        }
+      }
+    },
+    {
+      "name": "gap_buffered_requests_once",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 3,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 4,
+          "kind": "message"
+        }
+      ],
+      "expect": {
+        "deliver": [],
+        "fetch": [
+          {
+            "conv": "c1",
+            "from": 0
+          }
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        }
+      }
+    },
+    {
+      "name": "history_fills_gap_delivers_contiguous",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 3,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 4,
+          "kind": "message"
+        },
+        {
+          "op": "history",
+          "conv": "c1",
+          "records": [
+            1,
+            2
+          ],
+          "has_more": false
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "fetch": [
+          {
+            "conv": "c1",
+            "from": 0
+          }
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 4
+        }
+      }
+    },
+    {
+      "name": "empty_history_page_reports_idle",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 5,
+          "kind": "message"
+        },
+        {
+          "op": "history",
+          "conv": "c1",
+          "records": [],
+          "has_more": false
+        }
+      ],
+      "expect": {
+        "deliver": [],
+        "fetch": [
+          {
+            "conv": "c1",
+            "from": 0
+          }
+        ],
+        "idle": true,
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        }
+      }
+    },
+    {
+      "name": "unsubscribed_only_tracks_max",
+      "ops": [
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 7,
+          "kind": "message"
+        }
+      ],
+      "expect": {
+        "deliver": [],
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        },
+        "max_seq": 7
+      }
+    },
+    {
+      "name": "subscribe_after_unsubscribed_fetches",
+      "ops": [
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 7,
+          "kind": "message"
+        },
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        }
+      ],
+      "expect": {
+        "deliver": [],
+        "fetch": [
+          {
+            "conv": "c1",
+            "from": 0
+          }
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        }
+      }
+    },
+    {
+      "name": "read_receipt_no_cursor",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 0,
+          "kind": "read"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          0
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        }
+      }
+    },
+    {
+      "name": "revoke_tombstone",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "revoke",
+          "revoke_target": 1
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2
+        ],
+        "revoked": [
+          {
+            "conv": "c1",
+            "target": 1,
+            "revoke": 2
+          }
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 2
+        }
+      }
+    },
+    {
+      "name": "send_ack_clears_pending",
+      "ops": [
+        {
+          "op": "send",
+          "cmid": "m1",
+          "conv": "c1"
+        },
+        {
+          "op": "ack",
+          "cmid": "m1",
+          "seq": 9,
+          "dup": false
+        }
+      ],
+      "expect": {
+        "send_acked": [
+          "m1"
+        ],
+        "pending": 0,
+        "deliver": []
+      }
+    },
+    {
+      "name": "retryable_failure_keeps_pending",
+      "ops": [
+        {
+          "op": "send",
+          "cmid": "m1",
+          "conv": "c1"
+        },
+        {
+          "op": "send_failed",
+          "cmid": "m1",
+          "retryable": true
+        }
+      ],
+      "expect": {
+        "send_failed": [
+          {
+            "cmid": "m1",
+            "retryable": true
+          }
+        ],
+        "pending": 1,
+        "deliver": []
+      }
+    },
+    {
+      "name": "nonretryable_failure_drops_pending",
+      "ops": [
+        {
+          "op": "send",
+          "cmid": "m1",
+          "conv": "c1"
+        },
+        {
+          "op": "send_failed",
+          "cmid": "m1",
+          "retryable": false
+        }
+      ],
+      "expect": {
+        "send_failed": [
+          {
+            "cmid": "m1",
+            "retryable": false
+          }
+        ],
+        "pending": 0,
+        "deliver": []
+      }
+    },
+    {
+      "name": "reset_keeps_tombstone_and_pending",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "message"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 2,
+          "kind": "revoke",
+          "revoke_target": 1
+        },
+        {
+          "op": "send",
+          "cmid": "m1",
+          "conv": "c1"
+        },
+        {
+          "op": "reset"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1,
+          2
+        ],
+        "revoked": [
+          {
+            "conv": "c1",
+            "target": 1,
+            "revoke": 2
+          }
+        ],
+        "reset": true,
+        "cursor": {
+          "conv": "c1",
+          "last": 0
+        },
+        "pending": 1
+      }
+    },
+    {
+      "name": "unknown_kind_occupies_seq",
+      "ops": [
+        {
+          "op": "subscribe",
+          "conv": "c1"
+        },
+        {
+          "op": "push",
+          "conv": "c1",
+          "seq": 1,
+          "kind": "future_kind"
+        }
+      ],
+      "expect": {
+        "deliver": [
+          1
+        ],
+        "cursor": {
+          "conv": "c1",
+          "last": 1
+        }
+      }
+    }
+  ]
+}

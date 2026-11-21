@@ -177,14 +177,8 @@ impl Sync {
                     st.gap.entry(rec.seq).or_insert(rec);
                 }
             }
-            if !st.gap.is_empty() || (has_more && st.last_seq < st.max_seq) {
-                if st.last_seq == before && !has_more {
-                    idle = true;
-                } else {
-                    need_fetch = Some(st.last_seq);
-                }
-            }
         }
+        // 先交付已缓存的缺口记录(历史页可能刚好把缺口连上),再判断是否还需要补拉。
         let drained = self.drain_gap(conv);
         effects.extend(drained);
         if let Some(st) = self.convs.get(conv) {
@@ -194,6 +188,13 @@ impl Sync {
                     last_seq: st.last_seq,
                     max_seq: st.max_seq,
                 });
+            }
+            if !st.gap.is_empty() || (has_more && st.last_seq < st.max_seq) {
+                if st.last_seq == before && !has_more {
+                    idle = true;
+                } else {
+                    need_fetch = Some(st.last_seq);
+                }
             }
         }
         if idle {

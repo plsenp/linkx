@@ -7,3 +7,5 @@ description = "linkx SDK 契约用例 runner(内存驱动)"
 
 [dependencies]
 linkx-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -595,10 +595,17 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 - 集成测试:push 1 → push kind=revoke seq2(target=1) → 交付 2 且产生
   `RecordRevoked{target:1,revoke:2}`;cargo test --workspace 55 项全绿。
 
-剩余(P2 收尾):
-- `linkx.sdk.v1` 控制协议(Request/Reply)的 Rust 类型与 FFI 字节映射;
-- HistoryResult 的 Go 黄金消息对拍;
-- session 场景迁入 JSON 契约用例,凑齐 21+ 条。
+### 13.9 里程碑 8:HistoryResult 黄金消息对拍(已完成)
+
+- Go 侧生成 `history_result`(ListResponse 两条 Message + has_more)进
+  `sdk/spec/messages.txt`;Rust 解码断言字段并 encode 回同一字节;
+- cargo test --workspace 55 项全绿;portability 通过。
+
+剩余(P2 收尾,按优先级):
+1. `linkx.sdk.v1` 控制协议(Request/Reply)的 Rust 类型与 `post/poll` 两个
+   FFI 函数的字节映射——P2 最后一块大项;
+2. session 场景迁入 JSON 契约用例,凑齐 P2 验收的 21+ 条;
+3. 更新 §9 P2 验收状态并做整体回顾。
 - 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
 - 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
 - protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。

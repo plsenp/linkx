@@ -11,6 +11,10 @@
 //!
 //! P0 只有 [`wire`](分帧)。
 
+pub mod model;
+pub mod sync;
 pub mod wire;
 
+pub use model::{Effect, Kind, PendingSend, Push, Record};
+pub use sync::Sync;
 pub use wire::{Codec, CodecConfig, ConfigError, Frame, WireError, lookup_ext};

@@ -404,7 +404,7 @@ ORDER BY ts DESC LIMIT ?;
 |---|---|---|
 | P0(1.5–2w)✅ | `proto/` 独立 module + `sdk/spec` 黄金帧 + Rust workspace + Go↔Rust wire 对拍 + wasm 体积 spike + SQLite 体积 spike | 字节一致;体积数字出来(wasm/每 ABI)。见 §11 |
 | P1(1w,可并行)✅ | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试)。见 §12 |
-| P2(3–4w) | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿 |
+| P2(3–4w)🚧 | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿。里程碑1(L3)已完成,见 §13 |
 | P3(3–4w) | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、sync.db;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | 真机/模拟器收发、切网重连、代理 407/502 流程;e2e 8 条 |
 | P4(2–3w) | messages.db:写入/查询/统计/清理/维护 + 撤回合并 + 存储健壮性测试 | 本地查询契约 + 10 万条性能 + 崩溃/磁盘满演练 |
 | P5(2w) | wasm + JS adapter(WS/sessionStorage/timer/visibility)+ parity + 浏览器测试 | Web 收发/补缺口;native↔wasm parity 绿 |
@@ -529,4 +529,28 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | 代理 | 未涉及 | HTTP CONNECT + Basic + 平台发现 |
 | 契约测试 | 20 条 × Go/TS 两 runner | 21+ 条 × Rust runner + native/wasm parity + Go 对拍 |
 
+## 13. P2 进行中(2026-11-21)
 
+P2 目标:core 从"只有分帧"长成完整的 Sans-I/O 客户端状态机。按里程碑推进。
+
+### 13.1 里程碑 1:L3 同步状态机(已完成)
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| 领域类型 | `sdk/rust/crates/core/src/model.rs` | 记录 kind 枚举(消息/会话事件/撤回/card_update/已读/未知);未知类型仍占 seq |
+| L3 状态机 | `sdk/rust/crates/core/src/sync.rs` | 13 条单测:顺序交付、重复丢弃、缺口缓存与单次补拉、补拉连续交付、空页 idle、未订阅只记 max_seq、订阅后补拉、已读不占 seq、墓碑、ack/pending、可重试失败保留 pending、reset 保留墓碑/pending、恢复游标后连接 |
+| 分层纪律 | core 只吃 `Record`/`Push`(适配层已解 protobuf),不读时钟/不落盘/不联网 | 可移植性守门仍绿;`cargo test` 23 项(10 wire + 13 sync)+ 2 集成 |
+| 设计不变量 | 游标只滞后、缺口不交付、重复丢弃;墓碑先于记录交付 | 单测断言 |
+
+### 13.2 里程碑 2(下一步)
+
+- `session.rs`:连接生命周期、AUTH/AUTH_OK、心跳(30s/90s)、重连退避、KICK 终态、NeedToken;
+- 控制协议:`linkx.sdk.v1` Request/Reply 的 Rust 类型(手写 prost derive 或 build 期生成),先接 `Send`/`History`/`Subscribe` 的最小闭环;
+- 契约用例 JSON runner:`sdk/spec/conformance/*.json` 在内存驱动上跑,作为 native↔wasm parity 的共同执行器;
+- protobuf 适配层:gateway/msg/history 的 Rust 解码(放适配 crate,core 不引入 prost)。
+
+### 13.3 当前边界
+
+- L3 不负责"要不要交付给 UI 线程/落盘/broadcast":这些是 `Effect`,由 native/wasm 壳执行;
+- 已读回执仍走 `Effect::Deliver`,但业务层应按 kind 忽略正文(回执不占 seq);
+- 撤回的 target_seq 由适配层从 `msgv1.Revoke` 解出后放入 `Push.revoke_target`。

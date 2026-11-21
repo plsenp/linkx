@@ -20,3 +20,10 @@ e2e/tls/
 #
 # 约定：二进制一律用 -o bin/xxx 输出。
 /bin/
+
+# Rust 构建产物与体积实验的目标目录;Cargo.lock 对 SDK workspace 入库
+# (锁定开发环境),spike 的 lock 不算。
+/sdk/rust/target/
+/sdk/rust/spikes/*/target/
+/sdk/rust/vendor/
+/sdk/rust/spikes/*/Cargo.lock

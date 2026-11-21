@@ -1,0 +1,23 @@
+# Rust 客户端内核 workspace。
+#
+# P0 只有 core(纯状态机/分帧)与 conformance(契约 runner 占位);
+# native / wasm / bindings 在 P3/P5 接入。spikes/ 是体积与交叉编译实验,
+# 用独立 manifest 构建,不进入 workspace,免得把 tokio/rusqlite 拖进默认构建。
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/conformance"]
+exclude = ["spikes/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+
+[workspace.dependencies]
+linkx-core = { path = "crates/core" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

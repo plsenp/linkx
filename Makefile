@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench
+.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -27,3 +27,14 @@ build:
 
 bench:
 	go test -bench . -benchmem -run '^$$' ./internal/gateway/
+
+# SDK 侧的校验。wire 基准是服务端(gwx codec)生成的,Rust core 与它是同一份
+# 字节基准;改协议/分帧后先跑这三个。
+sdk-wire:
+	go test ./e2e -run TestWireGolden -v
+
+sdk-test:
+	cd sdk/rust && cargo test
+
+sdk-portability:
+	cd sdk/rust && ./scripts/portability.sh

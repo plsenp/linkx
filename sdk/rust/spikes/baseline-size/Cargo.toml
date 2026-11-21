@@ -1,0 +1,17 @@
+[package]
+name = "linkx-spike-baseline-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "spike"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[workspace]

@@ -1,0 +1,25 @@
+# P0 spike:core 编到 wasm32 的体积基线;外加一个 wasm-bindgen 导出壳,
+# 估算"绑定层"给浏览器包带来的增量。不是 workspace 成员。
+[package]
+name = "linkx-spike-wasm-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+linkx-core = { path = "../../crates/core" }
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# 独立 workspace:spike 不参与主 workspace 构建(避免把 tokio/rusqlite/wasm-bindgen
+# 拖进默认 `cargo test`)。
+[workspace]

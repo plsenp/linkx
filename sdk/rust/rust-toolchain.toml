@@ -1,0 +1,5 @@
+[toolchain]
+# CI 里用 rustup default 1.97.1 精确固定;本地用 stable 即可。
+channel = "stable"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

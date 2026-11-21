@@ -9,6 +9,7 @@ require (
 	github.com/minio/minio-go/v7 v7.0.84
 	github.com/nats-io/nats.go v1.55.0
 	github.com/plsenp/gwx v0.0.0-00010101000000-000000000000
+	github.com/plsenp/linkx/proto v0.0.0-00010101000000-000000000000
 	github.com/prometheus/client_golang v1.24.1
 	github.com/redis/rueidis v1.0.79
 	github.com/twmb/franz-go v1.22.3
@@ -55,3 +56,6 @@ require (
 )
 
 replace github.com/plsenp/gwx => ../gwx
+
+// proto 拆成独立模块后,主模块用本地 replace 引用;发布时改为真实版本号。
+replace github.com/plsenp/linkx/proto => ./proto

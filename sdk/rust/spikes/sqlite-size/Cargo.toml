@@ -1,0 +1,27 @@
+# P0 spike:测量 rusqlite(bundled)打进 native 壳后的体积与构建代价。
+# 不是 workspace 成员(见 ../../Cargo.toml 的 exclude)。
+[package]
+name = "linkx-spike-sqlite-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "spike"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+# 独立 workspace:spike 不参与主 workspace 构建(避免把 tokio/rusqlite/wasm-bindgen
+# 拖进默认 `cargo test`)。
+[workspace]

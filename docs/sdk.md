@@ -434,6 +434,56 @@ ORDER BY ts DESC LIMIT ?;
 3. Web 一期是否允许"每次打开重新同步"(关闭标签页后状态丢失)?
 4. 服务端是否要新增 `ListConvs(uid)`(单聊会话列表在设备无持久化时的恢复能力)?
 
+## 11. P0 落地记录(2026-11-21)
+
+P0 目标:把"打包边界 / 线上字节 / 工具链与体积"从假设变成事实。**已完成**,
+唯一未验证项是 Android/iOS 交叉编译(开发机没有 NDK 与完整 Xcode,见下)。
+
+### 11.1 已落地
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| `proto/` 独立 Go module | `proto/go.mod`(只依赖 protobuf/grpc) | 根模块 `build/vet` 通过(GOWORK=off 与 workspace 两种模式);`make proto` 幂等 |
+| 语言无关黄金帧 | `sdk/spec/frames.txt`(15 条) | Go(gwx codec)生成并校验;Rust core 对同一文件逐字节对拍 |
+| wire 基准的生成器 | `e2e/wire_spec_test.go` | `UPDATE_GOLDEN=1 go test ./e2e -run TestWireGoldenGenerate` 可刷新 |
+| Rust workspace | `sdk/rust/`(core + conformance 占位) | `cargo test` 12 项全绿(10 单测 + 2 集成) |
+| core 分帧实现 | `sdk/rust/crates/core/src/wire.rs` | 与网关逐字节一致;边界/错误语义与 gwx 对齐 |
+| 可移植性守门 | `sdk/rust/scripts/portability.sh` | core 可编 `wasm32-unknown-unknown`;依赖/符号扫描通过 |
+| 体积 spike | `sdk/rust/spikes/{wasm-size,sqlite-size,baseline-size}` | 数字见 11.2 |
+
+黄金帧覆盖:auth/send/push/ack/error/kick/revoke/read、空 payload、cmd=255、
+seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
+
+### 11.2 体积与构建代价(本机实测)
+
+| 目标 | 数字 | 说明 |
+|---|---|---|
+| wasm core + wasm-bindgen 导出 | **50KB raw / 20KB gzip** | 不含 protobuf 生成代码与 JS 胶水;payload 在 P0 是不透明字节。P2/P5 补测 |
+| rusqlite(bundled)可执行 | **1.1MB**(基线 279KB,净增 **885KB**) | release、LTO、strip;含 sqlite3.c |
+| rusqlite 首次 release 构建 | **7m03s** | 含 crates 下载与 C 编译;缓存后预计 <2min |
+| core 单元 + 集成测试 | <0.1s | 纯内存,符合"契约用毫秒级跑"的预期 |
+
+### 11.3 环境与 CI 结论
+
+- Rust 1.97 本机可用;`rustup` 写 `~/.rustup` 在受限环境下不可写,验证时用
+  `CARGO_HOME`/`RUSTUP_HOME` 指向可写目录;wasm32 std 通过官方 `rust-std` 包
+  手工 sysroot 装到本地(等价于 `rustup target add wasm32-unknown-unknown`)。
+- **交叉编译未验证**:本机无 Android NDK、无完整 Xcode(只有 CommandLineTools),
+  `aarch64-linux-android` / `aarch64-apple-ios` 无法产出。CI 前置:
+  Android NDK + `cargo-ndk`;macOS runner + Xcode;Windows runner(Flutter 桌面)。
+- crates 需要 `cargo vendor` 后随仓库/镜像分发(当前环境可在首次联网时
+  fetch)。实测 vendor 体积:wasm spike 依赖 5.2MB、SQLite spike 依赖(含
+  `sqlite3.c`)约 28MB;workspace 的 `Cargo.lock` 入库,spikes 的 lock 不入库。
+- 新增 Makefile 目标:`make sdk-wire`、`make sdk-test`、`make sdk-portability`。
+
+### 11.4 后续待办(P2 前)
+
+1. `cargo vendor` + `.cargo/config.toml` 离线源(P2 开始引入 prost/tokio 依赖前必须就绪);
+2. Rust 侧 protobuf 代码生成(prost/buf)与 wasm 体积二次实测;
+3. Android AAR / iOS XCFramework 的构建链(P3,需要 NDK/Xcode);
+4. `sdk/spec/conformance/` 用例与 runner(P2);
+5. `sdk/go` Server SDK(P1)。
+
 ## 附录:与 v1 的差异
 
 | 项 | v1 | v2 |
@@ -448,3 +498,4 @@ ORDER BY ts DESC LIMIT ?;
 | FFI | — | `linkx.sdk.v1` Request/Reply(两个字节函数) |
 | 代理 | 未涉及 | HTTP CONNECT + Basic + 平台发现 |
 | 契约测试 | 20 条 × Go/TS 两 runner | 21+ 条 × Rust runner + native/wasm parity + Go 对拍 |
+

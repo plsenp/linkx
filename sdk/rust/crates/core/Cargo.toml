@@ -1,0 +1,10 @@
+[package]
+name = "linkx-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "linkx 客户端内核:Sans-I/O 状态机与线上协议(P0: wire)"
+
+# 硬约束:core 不允许任何 I/O / 运行时依赖。加依赖前先看
+# sdk/rust/scripts/portability.sh 与 README 的可移植性守门。
+[dependencies]

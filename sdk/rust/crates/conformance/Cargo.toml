@@ -1,0 +1,9 @@
+[package]
+name = "linkx-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "linkx SDK 契约用例 runner(内存驱动)"
+
+[dependencies]
+linkx-core.workspace = true

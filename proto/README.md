@@ -73,3 +73,18 @@ github.com/plsenp/linkx/proto/linkx/gateway/v1
 - 新增命令只能追加,且客户端必须忽略不认识的 Cmd(否则每次加功能都强制升级)。
 - 字段只加不删;要废弃就标记 `[deprecated = true]` 并保留编号。
 - 改了 `.proto` 必须重跑 `make proto` 并提交生成物,否则代码和协议会漂移。
+
+## 独立 Go module
+
+`proto/` 现在是独立 module(`github.com/plsenp/linkx/proto`),只依赖
+protobuf/grpc。为什么:外部消费方(OA、业务服务、SDK 的 Go 侧)不应被主模块的
+服务端依赖(pgx/kafka/minio/gwx)拖进来;主模块通过 `go.mod` 的
+`replace github.com/plsenp/linkx/proto => ./proto` 引用本地目录。
+
+注意:仓库根的 `go.work` 目前不包含 `./proto`,所以**在 `proto/` 目录内直接跑
+Go 命令要加 `GOWORK=off`**(`buf` 不受影响):
+
+```sh
+cd proto && GOWORK=off go build ./...
+```
+

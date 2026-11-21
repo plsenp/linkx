@@ -113,6 +113,7 @@ pub enum Request {
     SocketData { bytes: Vec<u8> },
     SocketClosed { reason: String },
     TimerFired { id: u32, generation: u64 },
+    Connected,
     Close,
 }
 
@@ -165,6 +166,7 @@ impl Request {
                 put_uint(&mut inner, 2, *generation);
                 13
             }
+            Self::Connected => 16,
             Self::Close => 15,
         };
         let mut out = Vec::new();
@@ -224,6 +226,7 @@ impl Request {
             11 => Ok(Self::SocketData { bytes: inner.to_vec() }),
             12 => Ok(Self::SocketClosed { reason: first_string(inner)? }),
             13 => Ok(Self::TimerFired { id: 0, generation: 0 }),
+            16 => Ok(Self::Connected),
             15 => Ok(Self::Close),
             other => Err(ProtoError::BadWireType(other as u8)),
         }

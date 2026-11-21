@@ -30,6 +30,7 @@ message Request {
     SocketClosed socket_closed = 12;
     TimerFired timer_fired = 13;           // 宿主执行 ScheduleTimer 到点回传
     StoreResult store_result = 14;         // 宿主执行 StoreCmd 的回执
+    Connected connected = 16;              // socket 已建立(宿主建连成功后上报)
     Close close = 15;
   }
 }
@@ -47,6 +48,7 @@ message Background {}
 message SocketData { bytes bytes = 1; }
 message SocketClosed { string reason = 1; }
 message TimerFired { TimerId id = 1; uint64 generation = 2; }
+message Connected {}
 message Close {}
 
 enum TimerId {

@@ -22,6 +22,7 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
         Request::SocketData { bytes } => client.on_data(&bytes),
         Request::SocketClosed { .. } => client.on_socket_closed(),
         Request::TimerFired { id, generation } => client.on_timer(timer_id(id), generation),
+        Request::Connected => client.on_connected(),
         Request::Close => Outcome::default(),
     };
     outcome_to_replies(outcome)

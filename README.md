@@ -634,6 +634,9 @@ go test -race ./...
   (卡片动作上行、卡片状态下行、成员同步)。
 - [`docs/observability.md`](docs/observability.md):日志/指标/链路追踪的配置、
   指标清单、trace 传播边界与排查手册。
+- [`docs/sdk.md`](docs/sdk.md):**SDK 设计 v2**。Rust 统一客户端内核(Sans-I/O +
+  native/wasm 双壳)、Go 服务端接入、`linkx.sdk.v1` 控制协议、本地消息库
+  (SQLite 两文件)、代理/TLS、契约与 parity 测试、11–14 周分期。
 - [`docs/style.md`](docs/style.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
 - [`docs/sequencer-handover.md`](docs/sequencer-handover.md):定序模块的心智模型、易踩点、运维手册。
 - [`internal/sequencer/README.md`](internal/sequencer/README.md):九条不变量与代码位置对照。

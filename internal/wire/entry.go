@@ -370,3 +370,51 @@ func serveGRPC(lis net.Listener, gs *grpc.Server) error {
 	}
 	return nil
 }
+
+// shutdownEntry 是 ShutdownEntry 需要的能力集合。*Entry 实现它;拆成接口
+// 是为了让"关停顺序"这条曾经出过真机 bug 的性质可以用假 entry 单测。
+type shutdownEntry interface {
+	GRPCServer() *grpc.Server
+	AdminServer() *grpc.Server
+	ShutdownColdHTTP(ctx context.Context) error
+}
+
+// ShutdownEntry 执行入口进程(core/ingress)的统一关停序列。
+//
+// 顺序本身就是正确性,不只是整理:
+//
+//  1. GracefulStop gRPC:不再接单,等在途请求。
+//  2. 停冷读 HTTP:它是 app.Group 里的子系统,但只能靠 Shutdown 停下;
+//     必须在 WaitRest 之前 —— 反过来会变成"等一个只有 Close 才会停的
+//     子系统",这个环等单测发现不了,只有真跑一次关停才暴露。
+//  3. beforeCancel(可选):站在"不再接单"与"停消费"之间。core 在这里停
+//     sequencer(做最终快照);它必须早于根 ctx 取消,否则 sequencer 会硬停。
+//  4. cancel 根 ctx:让 relay/消费者等子系统看到取消并退出。
+//  5. WaitRest:等剩余子系统退出,收集第一个非"正常关停"的错误。
+//
+// 返回的错误已记过账(WaitFirst 消费掉的那一个不在其中);Pending>0 说明
+// 有子系统没在超时内退出,打告警后继续返回 —— 进程已经走到这里,能做的
+// 只有留下可排查的日志。
+func ShutdownEntry(
+	ctx context.Context,
+	log *slog.Logger,
+	g *app.Group,
+	entry shutdownEntry,
+	beforeCancel func(context.Context),
+	cancel context.CancelFunc,
+) error {
+	app.GracefulStopGRPC(ctx, log, entry.GRPCServer(), entry.AdminServer())
+	if err := entry.ShutdownColdHTTP(ctx); err != nil {
+		log.Warn("cold http shutdown", "err", err)
+	}
+	if beforeCancel != nil {
+		beforeCancel(ctx)
+	}
+	cancel()
+
+	first := g.WaitRest(ctx)
+	if g.Pending() > 0 {
+		log.Warn("subsystems did not stop in time", "pending", g.Pending())
+	}
+	return first
+}

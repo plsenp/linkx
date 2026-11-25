@@ -116,21 +116,12 @@ func run(path string) error {
 
 	// 关停:gRPC 先停(不再接单)→ relay 停(不再扫 outbox)→ 关 producer。
 	// relay 与 IngressService 共享 producer,关 producer 前必须等 relay 退出,
-	// 这一步由下面 WaitRest 保证之后,deferred entry.Close() 才关 ingress。
+	// 这一步由 wire.ShutdownEntry 的 WaitRest 保证之后,deferred entry.Close()
+	// 才关 ingress。序列与 cmd/core 共用同一份实现。
 	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
 	defer scancel()
-
-	app.GracefulStopGRPC(shutdownCtx, log, entry.GRPCServer(), entry.AdminServer())
-	// 冷读 HTTP 是子系统之一,但它只能靠 Shutdown 停下;必须在 WaitRest 之前停。
-	if err := entry.ShutdownColdHTTP(shutdownCtx); err != nil {
-		log.Warn("cold http shutdown", "err", err)
-	}
-	cancel()
-	if err := g.WaitRest(shutdownCtx); runErr == nil && err != nil {
+	if err := wire.ShutdownEntry(shutdownCtx, log, g, entry, nil, cancel); runErr == nil && err != nil {
 		runErr = err
-	}
-	if g.Pending() > 0 {
-		log.Warn("subsystems did not stop in time", "pending", g.Pending())
 	}
 
 	log.Info("ingress stopped")

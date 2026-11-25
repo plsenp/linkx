@@ -218,24 +218,14 @@ func run(path string) error {
 		runErr = fmt.Errorf("subsystem %s exited: %w", r.Name, r.Err)
 	}
 
-	// 关停顺序:先停止接单,再停在途投递,最后停 sequencer。
+	// 关停顺序:先停止接单 → 停在途投递 → 停在途事件 → 停 sequencer。
+	// 序列本身在 wire.ShutdownEntry(core/ingress 共用,顺序踩过坑,不再各写一份)。
+	// runner.Close 放在 beforeCancel:它要在根 ctx 取消之前做最终快照。
 	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
 	defer scancel()
-
-	app.GracefulStopGRPC(shutdownCtx, log, entry.GRPCServer(), entry.AdminServer())
-	// 冷读 HTTP 是子系统之一,但它只能靠 Shutdown 停下;必须在 WaitRest 之前停。
-	if err := entry.ShutdownColdHTTP(shutdownCtx); err != nil {
-		log.Warn("cold http shutdown", "err", err)
-	}
-	runner.Close(shutdownCtx)
-	cancel()
-	// 等剩余子系统确实退出,避免日志先于它们打印,也避免在它们还持有
-	// producer/连接池时就 Close。WaitFirst 已经消费的那一个不会重复等。
-	if err := g.WaitRest(shutdownCtx); runErr == nil && err != nil {
+	if err := wire.ShutdownEntry(shutdownCtx, log, g, entry,
+		func(ctx context.Context) { runner.Close(ctx) }, cancel); runErr == nil && err != nil {
 		runErr = err
-	}
-	if g.Pending() > 0 {
-		log.Warn("subsystems did not stop in time", "pending", g.Pending())
 	}
 
 	// 与 cmd/pusher 对齐的收尾统计:推送量与放弃量在这里最有用,

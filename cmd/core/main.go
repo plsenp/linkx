@@ -59,13 +59,11 @@ func run(path string) error {
 	defer cancel()
 
 	// 可观测性三件套:日志(带 trace_id)/ 指标端点 / trace provider。
-	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	rt, log, err := app.InitObs(rootCtx, "linkx-core", cfg.Obs)
 	if err != nil {
 		return err
 	}
 	defer rt.Shutdown()
-	rt.RunHTTP()
-	log := rt.Log()
 
 	// ---- PG:sequencer 的检查点、去重段,以及入口服务的会话/消息 ----
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)

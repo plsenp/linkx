@@ -20,6 +20,7 @@ import (
 	"github.com/redis/rueidis"
 	"google.golang.org/grpc"
 
+	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/caller"
 	"github.com/plsenp/linkx/internal/clients/authclient"
 	"github.com/plsenp/linkx/internal/clients/convclient"
@@ -55,13 +56,11 @@ func run(path string) error {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	rt, log, err := app.InitObs(rootCtx, "linkx-gateway", cfg.Obs)
 	if err != nil {
 		return err
 	}
 	defer rt.Shutdown()
-	rt.RunHTTP()
-	log := rt.Log()
 
 	// 到消息服务的 gRPC 连接。它是长连接复用的,不是每客户端一条。
 	//

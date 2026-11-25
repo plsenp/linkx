@@ -144,16 +144,14 @@ func run(path string, once bool, mode string) error {
 	if mode == "gc" && !cfg.gcOn() {
 		return errors.New("gc.enabled=false:GC 循环没有启动(只跑一轮用 -once -mode=gc)")
 	}
-	rt, err := obs.Setup(context.Background(), cfg.Obs)
+	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	rt, log, err := app.InitObs(rootCtx, "linkx-archiver", cfg.Obs)
 	if err != nil {
 		return err
 	}
 	defer rt.Shutdown()
-	rt.RunHTTP()
-	log := rt.Log()
-
-	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
 	if err != nil {

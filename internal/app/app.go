@@ -21,6 +21,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+
+	"github.com/plsenp/linkx/internal/obs"
 )
 
 // defaultPGMaxConns 是未在 DSN 里显式指定 pool_max_conns 时的连接上限。
@@ -110,4 +112,26 @@ func WaitConsumerExit(ch <-chan error, alreadyExited bool, timeout time.Duration
 	case <-time.After(timeout):
 		log.Warn("consumer did not stop in time")
 	}
+}
+
+// InitObs 初始化可观测性三件套(日志/指标/trace),并启动 metrics HTTP 端口
+// (配置了 obs.metrics.listen 才有)。
+//
+// 八个进程的前四行完全相同:Setup → defer Shutdown → RunHTTP → Log。抄错
+// 一处(漏 RunHTTP 则指标端口永不监听;漏 Shutdown 则关停时丢采样 span)
+// 的表现都在运行时,编译期发现不了,所以收成一处。调用方仍然负责
+// `defer rt.Shutdown()`:它必须晚于各业务子系统的退出。
+//
+// ctx 只用于初始化 provider,不决定进程生命周期。
+func InitObs(ctx context.Context, service string, s obs.Settings) (*obs.Runtime, *slog.Logger, error) {
+	// service 由调用方按进程名传入(linkx-core / linkx-gateway...)。
+	// run 里可能已通过 cfg.Obs.SetDefaults 填过;这里再兜一次底,避免
+	// 新增 cmd 时漏填导致日志/指标/trace 没有 service.name。
+	s.SetDefaults(service)
+	rt, err := obs.Setup(ctx, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	rt.RunHTTP()
+	return rt, rt.Log(), nil
 }

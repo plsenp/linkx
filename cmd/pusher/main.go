@@ -50,13 +50,11 @@ func run(path string) error {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	rt, err := obs.Setup(rootCtx, cfg.Obs)
+	rt, log, err := app.InitObs(rootCtx, "linkx-pusher", cfg.Obs)
 	if err != nil {
 		return err
 	}
 	defer rt.Shutdown()
-	rt.RunHTTP()
-	log := rt.Log()
 
 	// ---- PG:群成员 ----
 	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)

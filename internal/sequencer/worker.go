@@ -379,7 +379,7 @@ func (w *Worker) prefetch(ctx context.Context, batch []RawRecord) error {
 		}
 		k, next := makeKey(kbuf[:0], r.Conv, r.Sender, r.ClientMsgID)
 		kbuf = next
-		evtKeys = append(evtKeys, EventKey(k))
+		evtKeys = append(evtKeys, k)
 	}
 	if len(evtKeys) > 0 {
 		got, err := w.st.LoadEventDedup(ctx, evtKeys)
@@ -430,7 +430,7 @@ func (w *Worker) process(r *RawRecord) error {
 	// 内存窗口已经过期,但非用户记录还有持久去重:outbox 的重投可能发生在
 	// 数分钟/数小时之后,命中就返回原 seq,绝不分配第二个。
 	if r.Kind != "" {
-		if seq, ok := w.evtSeqs[EventKey(k)]; ok {
+		if seq, ok := w.evtSeqs[k]; ok {
 			w.mu.Unlock()
 			w.duplicates.Add(1)
 			w.rep.Reply(r.Reply, Reply{Status: StatusOK, Seq: seq, Duplicate: true})
@@ -456,9 +456,8 @@ func (w *Worker) process(r *RawRecord) error {
 	w.dedupNew = append(w.dedupNew, dedupEntry{Key: k, Seq: seq, Ts: ts})
 	if r.Kind != "" {
 		// 记到本批命中表(同批里再出现同一 cmid 直接复用)并挂到快照上。
-		ek := EventKey(k)
-		w.evtSeqs[ek] = seq
-		w.eventNew = append(w.eventNew, EventDedup{Key: ek, Seq: seq, Ts: ts})
+		w.evtSeqs[k] = seq
+		w.eventNew = append(w.eventNew, EventDedup{Key: k, Seq: seq, Ts: ts})
 	}
 	w.processed.Add(1)
 

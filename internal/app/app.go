@@ -21,20 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
-
-	"github.com/plsenp/linkx/internal/obs"
 )
-
-// NewLogger 按配置级别建文本 logger,并设为默认。
-//
-// 保留这个入口是给「没有接 obs 的辅助进程」用的(authmock/media 等);
-// 接了 obs.Setup 的进程应从 Runtime.Log() 取 logger,那个 handler 会
-// 自动带 trace_id。
-func NewLogger(level string) *slog.Logger {
-	log := obs.NewLogger(obs.LogsConfig{Level: level, Format: "text"})
-	slog.SetDefault(log)
-	return log
-}
 
 // defaultPGMaxConns 是未在 DSN 里显式指定 pool_max_conns 时的连接上限。
 //

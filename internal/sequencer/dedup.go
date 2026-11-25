@@ -8,7 +8,12 @@ import (
 
 // dedupKey 是 (conv, sender, client_msg_id) 的 128 位摘要。
 // 必须用稳定哈希:key 会持久化到 PG,不能用进程内随机种子的 maphash。
-type dedupKey [16]byte
+//
+// 它与 EventKey 是同一个值的两个名字:内存去重表与持久去重表必须用同一套
+// 推导,否则「内存命中、持久未命中」会在窗口边界上产生第二个 seq。
+// 用类型别名而不是再定义一次结构,让编译器替我们保证两者永远无法漂移
+// (原来两处都写 [16]byte,赋值处要显式 EventKey(k) 转换,真实同构靠约定)。
+type dedupKey = EventKey
 
 type dedupEntry struct {
 	Key dedupKey

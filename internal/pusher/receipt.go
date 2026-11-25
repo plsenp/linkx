@@ -2,6 +2,7 @@ package pusher
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -147,11 +148,7 @@ func (f *Fanout) DeliverReadReceipt(ctx context.Context, rc *readv1.ReadReceipt)
 }
 
 var (
-	errReceiptConn = errBasic("pusher: ReceiptHub 需要 NATS 连接")
-	errReceiptFan  = errBasic("pusher: ReceiptHub 需要 Fanout")
-	errNotPair     = errBasic("pusher: read receipt conv 不是单聊对")
+	errReceiptConn = errors.New("pusher: ReceiptHub 需要 NATS 连接")
+	errReceiptFan  = errors.New("pusher: ReceiptHub 需要 Fanout")
+	errNotPair     = errors.New("pusher: read receipt conv 不是单聊对")
 )
-
-type errBasic string
-
-func (e errBasic) Error() string { return string(e) }

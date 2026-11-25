@@ -86,6 +86,16 @@ func (c *config) setDefaults() error {
 	if c.ObjectStore.Prefix == "" {
 		c.ObjectStore.Prefix = "media"
 	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	// 老配置里的 log_level 继续生效:obs 没显式配置时沿用。
+	if c.Obs.Logs.Level == "" {
+		c.Obs.Logs.Level = c.LogLevel
+	}
+	// media 之前漏了这一步:obs.Settings 的 service 为空时,日志/指标/trace
+	// 都没有 service.name,在采集端无法与其它进程区分。
+	c.Obs.SetDefaults("linkx-media")
 	return nil
 }
 

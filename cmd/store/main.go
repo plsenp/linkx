@@ -25,6 +25,7 @@ import (
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/store"
+	"github.com/plsenp/linkx/internal/wire"
 )
 
 func main() {
@@ -75,13 +76,7 @@ func run(path string) error {
 	defer cons.Close()
 
 	// 业务计数:用已有 Stats() 回调暴露,不在落库热路径加埋点。
-	mx := rt.Metrics()
-	mx.CounterFunc("store_stored_total", "落库成功的记录数。",
-		func() float64 { return float64(cons.Stats().Stored) })
-	mx.CounterFunc("store_duplicates_total", "主键去重吸收的重复记录数(offset 提交失败/重启的信号)。",
-		func() float64 { return float64(cons.Stats().Duplicates) })
-	mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
-		func() float64 { return float64(cons.Stats().Invalid) })
+	wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- cons.Run(rootCtx) }()

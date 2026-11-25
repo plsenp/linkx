@@ -34,7 +34,6 @@ import (
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
-	seq "github.com/plsenp/linkx/internal/sequencer"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
 	"github.com/plsenp/linkx/internal/store"
@@ -105,28 +104,9 @@ func run(path string) error {
 		return err
 	}
 
-	// sequencer 业务指标:处理量/去重/快照失败/事件去重降级。采样时读
-	// Runner.Stats()(聚合在线 worker 的原子计数),不碰热路径。
-	sq := func(f func(seq.Stats) int64) func() float64 {
-		return func() float64 { return float64(f(runner.Stats())) }
-	}
-	mxs := rt.Metrics()
-	mxs.CounterFunc("sequencer_processed_total", "已定序的 raw 记录数。",
-		sq(func(s seq.Stats) int64 { return s.Processed }))
-	mxs.CounterFunc("sequencer_duplicates_total", "去重命中的记录数(重发/重投)。",
-		sq(func(s seq.Stats) int64 { return s.Duplicates }))
-	mxs.CounterFunc("sequencer_invalid_total", "畸形记录数(不占 seq)。",
-		sq(func(s seq.Stats) int64 { return s.Invalid }))
-	mxs.CounterFunc("sequencer_snapshots_total", "成功持久化的快照数。",
-		sq(func(s seq.Stats) int64 { return s.Snapshots }))
-	mxs.CounterFunc("sequencer_snapshot_failures_total", "失败的快照数(PG 抖动信号)。",
-		sq(func(s seq.Stats) int64 { return s.SnapshotFailures }))
-	mxs.CounterFunc("sequencer_event_dedup_errors_total", "持久去重查询失败次数(>0 表示退化到内存窗口)。",
-		sq(func(s seq.Stats) int64 { return s.EventDedupErrors }))
-	mxs.GaugeFunc("sequencer_dedup_entries", "内存去重表条目数。",
-		func() float64 { return float64(runner.Stats().DedupEntries) })
-	mxs.GaugeFunc("sequencer_inflight", "已 emit 未确认的 kafka-seq 记录数。",
-		func() float64 { return float64(runner.Stats().Inflight) })
+	// sequencer 业务指标。与 cmd/sequencer 共用一份注册代码(形态 A/B 的
+	// 指标名与 help 必须逐字一致,否则告警规则会在形态切换后静默失效)。
+	wire.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
 
 	// sequencer 放弃分区后内存状态已不可信,必须让整个进程退出。
 	// 这里不 panic(那会跳过所有收尾),而是走正常关停再返回错误。
@@ -171,13 +151,7 @@ func run(path string) error {
 		defer cons.Close()
 		g.Go("store", func() error { return cons.Run(rootCtx) })
 
-		mx := rt.Metrics()
-		mx.CounterFunc("store_stored_total", "落库成功的记录数。",
-			func() float64 { return float64(cons.Stats().Stored) })
-		mx.CounterFunc("store_duplicates_total", "主键去重吸收的重复记录数。",
-			func() float64 { return float64(cons.Stats().Duplicates) })
-		mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
-			func() float64 { return float64(cons.Stats().Invalid) })
+		wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
 	} else {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}
@@ -226,16 +200,7 @@ func run(path string) error {
 			return err
 		}
 		// 业务计数:fanout 已有 Stats(),回调暴露即可(采样时读原子计数)。
-		pst := func(f func(pusher.Stats) int64) func() float64 {
-			return func() float64 { return float64(f(fan.Stats())) }
-		}
-		mx := rt.Metrics()
-		mx.CounterFunc("pusher_messages_total", "处理的消息数。", pst(func(s pusher.Stats) int64 { return s.Messages }))
-		mx.CounterFunc("pusher_delivered_total", "成功推送的收件人次。", pst(func(s pusher.Stats) int64 { return s.Delivered }))
-		mx.CounterFunc("pusher_failed_total", "推送失败人次。", pst(func(s pusher.Stats) int64 { return s.Failed }))
-		mx.CounterFunc("pusher_offline_total", "收件人不在线的次数。", pst(func(s pusher.Stats) int64 { return s.Offline }))
-		mx.CounterFunc("pusher_no_route_total", "收件人没有可用网关的次数。", pst(func(s pusher.Stats) int64 { return s.NoRoute }))
-		mx.CounterFunc("pusher_dead_total", "超过重试预算被放弃的批次数。", pst(func(s pusher.Stats) int64 { return s.Dead }))
+		wire.RegisterPusherMetrics(rt.Metrics(), fan.Stats)
 
 		// 已读回执的订阅也在这里:回执的推送路径与消息完全一致
 		// (同一份 fanout、同一份 presence、同一批网关连接)。

@@ -31,6 +31,7 @@ import (
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
+	"github.com/plsenp/linkx/internal/wire"
 )
 
 func main() {
@@ -106,16 +107,7 @@ func run(path string) error {
 	}
 
 	// 业务计数:fanout 已有 Stats(),采样时读原子计数即可。
-	pst := func(f func(pusher.Stats) int64) func() float64 {
-		return func() float64 { return float64(f(fan.Stats())) }
-	}
-	mx := rt.Metrics()
-	mx.CounterFunc("pusher_messages_total", "处理的消息数。", pst(func(s pusher.Stats) int64 { return s.Messages }))
-	mx.CounterFunc("pusher_delivered_total", "成功推送的收件人次。", pst(func(s pusher.Stats) int64 { return s.Delivered }))
-	mx.CounterFunc("pusher_failed_total", "推送失败人次。", pst(func(s pusher.Stats) int64 { return s.Failed }))
-	mx.CounterFunc("pusher_offline_total", "收件人不在线的次数。", pst(func(s pusher.Stats) int64 { return s.Offline }))
-	mx.CounterFunc("pusher_no_route_total", "收件人没有可用网关的次数。", pst(func(s pusher.Stats) int64 { return s.NoRoute }))
-	mx.CounterFunc("pusher_dead_total", "超过重试预算被放弃的批次数。", pst(func(s pusher.Stats) int64 { return s.Dead }))
+	wire.RegisterPusherMetrics(rt.Metrics(), fan.Stats)
 
 	// ---- NATS:已读回执事件 ----
 	//

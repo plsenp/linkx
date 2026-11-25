@@ -84,27 +84,8 @@ func run(path string) error {
 		return err
 	}
 
-	// sequencer 业务指标(与 cmd/core 内嵌版本一致)。
-	sq := func(f func(seqStats) int64) func() float64 {
-		return func() float64 { return float64(f(runner.Stats())) }
-	}
-	mx := rt.Metrics()
-	mx.CounterFunc("sequencer_processed_total", "已定序的 raw 记录数。",
-		sq(func(s seqStats) int64 { return s.Processed }))
-	mx.CounterFunc("sequencer_duplicates_total", "去重命中的记录数(重发/重投)。",
-		sq(func(s seqStats) int64 { return s.Duplicates }))
-	mx.CounterFunc("sequencer_invalid_total", "畸形记录数(不占 seq)。",
-		sq(func(s seqStats) int64 { return s.Invalid }))
-	mx.CounterFunc("sequencer_snapshots_total", "成功持久化的快照数。",
-		sq(func(s seqStats) int64 { return s.Snapshots }))
-	mx.CounterFunc("sequencer_snapshot_failures_total", "失败的快照数(PG 抖动信号)。",
-		sq(func(s seqStats) int64 { return s.SnapshotFailures }))
-	mx.CounterFunc("sequencer_event_dedup_errors_total", "持久去重查询失败次数。",
-		sq(func(s seqStats) int64 { return s.EventDedupErrors }))
-	mx.GaugeFunc("sequencer_dedup_entries", "内存去重表条目数。",
-		func() float64 { return float64(runner.Stats().DedupEntries) })
-	mx.GaugeFunc("sequencer_inflight", "已 emit 未确认的 kafka-seq 记录数。",
-		func() float64 { return float64(runner.Stats().Inflight) })
+	// sequencer 业务指标。与 cmd/core 内嵌版本共用一份注册代码。
+	wire.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
 
 	// worker 放弃分区后 Run 不会因此返回(其余分区还在跑),必须靠这个钩子
 	// 把进程带下去。default 分支丢弃后续错误:进程已经在退了,原因记第一条。

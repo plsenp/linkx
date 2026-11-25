@@ -34,6 +34,18 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
+// Kafkarun 的内存/批量参数。导出它们是为了让进程装配层(seqrun)可以在启动
+// 日志里算容量上界 —— 这些数字决定单进程最坏内存,配错了不会报错,只会在
+// 压测/线上以 OOM 或过度驱逐的形式出现。
+const (
+	// FetchMaxPartitionBytes 是单分区一次 fetch 的字节上限。worker 的
+	// 队列以"批"为单位积压,所以它是每分区缓冲的单位。
+	FetchMaxPartitionBytes = 4 << 20
+	// ProducerMaxBufferedBytes 是 kafka-seq producer 的发送缓冲上限
+	// (records 上限之外的字节上限,防止 10 万条 × 64KB 打爆内存)。
+	ProducerMaxBufferedBytes = 512 << 20
+)
+
 // verifyTimeout 是启动时校验分区元数据的总时限。
 //
 // 它同时覆盖「topic 还没建出来」这种正常的上线时序:建 topic 与起服务
@@ -157,7 +169,7 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		// 上限等于把 OOM 留给 broker 抖动。512MB 之后 produce 阻塞,把突发
 		// 积压压成背压(调用方是 sequencer worker,它的 drain 已有超时)。
 		kgo.MaxBufferedRecords(100_000),
-		kgo.MaxBufferedBytes(512<<20),
+		kgo.MaxBufferedBytes(ProducerMaxBufferedBytes),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("new producer: %w", err)
@@ -174,7 +186,7 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		kgo.SessionTimeout(cfg.SessionTimeout),
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 		kgo.DisableAutoCommit(), // 不使用组 offset,起点由 PG 检查点决定
-		kgo.FetchMaxPartitionBytes(4<<20),
+		kgo.FetchMaxPartitionBytes(FetchMaxPartitionBytes),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), // 越界时的兜底;worker 的 offset 连续性检查会报警
 		kgo.AdjustFetchOffsetsFn(r.adjust),
 		kgo.OnPartitionsAssigned(r.onAssigned),

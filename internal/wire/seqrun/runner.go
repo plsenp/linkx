@@ -44,7 +44,7 @@ func NewRunner(
 	rep seq.Replier,
 	log *slog.Logger,
 ) (*kafkarun.Runner, error) {
-	return kafkarun.NewRunner(kafkarun.Config{
+	r, err := kafkarun.NewRunner(kafkarun.Config{
 		Brokers:        k.Brokers,
 		Group:          k.ConsumerGroup,
 		InstanceID:     k.InstanceID,
@@ -54,4 +54,48 @@ func NewRunner(
 		SessionTimeout: sessionTimeout,
 		Worker:         workerConfig(t, log),
 	}, st, rep, log)
+	if err != nil {
+		return nil, err
+	}
+	convMB, queueMB := capacityCeilingMB(k, t)
+	log.Info("sequencer capacity",
+		"partitions", k.PartitionCount,
+		"max_convs_per_partition", t.MaxConvs,
+		"conv_cache_ceiling_mb", convMB,
+		"queue_batches_per_partition", t.QueueBatches,
+		"raw_queue_ceiling_mb", queueMB,
+		"dedup_window", t.DedupWindow.Std(),
+		"producer_buffer_mb", kafkarun.ProducerMaxBufferedBytes>>20,
+	)
+	return r, nil
+}
+
+// capacityCeilingMB 计算两个"最坏情况内存"上限(MB),只用于启动日志与容量
+// 评审,不是实际分配:
+//
+//   - convCache: MaxConvs 是**每 Worker(每分区)**的值,乘分区数才是进程
+//     总上限;每会话按 ~96B 估算(conv 结构 + map bucket/指针开销)。
+//   - rawQueue: poller→worker 队列最多积压 QueueBatches 批,每批上限
+//     FetchMaxPartitionBytes;同样按分区数累加。
+//
+// 这两个上界都远大于稳态占用(队列通常几乎空、dirty 会话远少于 MaxConvs),
+// 但如果配置被调到离谱的量级,启动日志里能一眼看出来 —— 在那之前,它只
+// 表现为"压测时内存慢慢涨"或"快照越来越慢"。
+func capacityCeilingMB(k wire.Kafka, t wire.SequencerTuning) (convCacheMB, rawQueueMB int) {
+	parts := k.PartitionCount
+	if parts <= 0 {
+		parts = 64 // 与 wire.Kafka.SetDefaults 的默认值一致
+	}
+	maxConvs := t.MaxConvs
+	if maxConvs <= 0 {
+		maxConvs = 1 << 20 // 与 sequencer.Config.setDefaults 一致
+	}
+	queue := t.QueueBatches
+	if queue <= 0 {
+		queue = 256
+	}
+	const convOverheadBytes = 96
+	convCacheMB = int(int64(parts) * int64(maxConvs) * convOverheadBytes / (1 << 20))
+	rawQueueMB = int(int64(parts) * int64(queue) * kafkarun.FetchMaxPartitionBytes / (1 << 20))
+	return convCacheMB, rawQueueMB
 }

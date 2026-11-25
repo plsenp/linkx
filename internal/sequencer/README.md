@@ -111,3 +111,26 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 - store:`(conv_id, seq)` 唯一索引,`ON CONFLICT DO NOTHING`;另需 `(conv_id, sender, client_msg_id)` 唯一索引支撑客户端对账查询。
 - push:每会话 `last_pushed_seq`,丢弃 `seq <= last` 的重复;同一会话固定在同一个发布队列。
 - 重放产生的重复副本会出现在 kafka-seq 的同一分区内,值与第一份逐字节相同(`ts` 也是 raw 的时间包络)。
+
+## 容量参数与上界
+
+启动日志里有一行 `sequencer capacity`,列出决定单进程内存的最坏情况上界
+(不是稳态占用):
+
+| 日志字段 | 含义 | 上界公式 |
+|---|---|---|
+| `max_convs_per_partition` | 每个 Worker(每个分区)缓存的会话状态上限 | 分区数 × max_convs × ~96B |
+| `conv_cache_ceiling_mb` | 上面那条的折算结果 | — |
+| `queue_batches_per_partition` | 每分区的 poller→worker 队列批数 | 分区数 × queue_batches × 4MiB |
+| `raw_queue_ceiling_mb` | 上面那条的折算结果 | — |
+| `dedup_window` | 内存去重表窗口 | 条目数 ≈ 吞吐 × 窗口(约 74B/条) |
+| `producer_buffer_mb` | kafka-seq producer 的字节缓冲上限 | 固定 512MiB |
+
+默认值(64 分区 / `max_convs=1<<20` / `queue_batches=256`)算出来的两个上界
+约 6GB 与 64GB —— 它们**远大于稳态**(队列通常几乎空、dirty 会话远少于
+max_convs),不代表实际会占这么多。这个上界的意义是:它决定"配置被调到
+离谱量级时内存会先爆还是先背压"。真要接近这个量级,先调小这两个值或拆
+实例,而不是加机器。
+
+判断实际是否贴着上限,看两个指标:`sequencer_dedup_entries`(去重表条目,
+≈ 吞吐 × 窗口)与 `sequencer_inflight`(已 emit 未确认数)。

@@ -135,8 +135,11 @@ func run(path string) error {
 		return fmt.Errorf("nats: %w", err)
 	}
 	defer nc.Close()
+	// subject 不开放配置:发布端固定用 deliver.ReceiptSubject,订阅端若
+	// 能单独改,改错就是回执静默全丢(NATS 不报错)。内部总线的 subject
+	// 属于编译期契约,不属于运维参数。
 	hub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
-		Conn: nc, Fan: fan, Subject: cfg.ReceiptSubject, Logger: log,
+		Conn: nc, Fan: fan, Logger: log,
 	})
 	if err != nil {
 		return err
@@ -160,8 +163,7 @@ func run(path string) error {
 
 	log.Info("pusher started",
 		"topic", cfg.SeqTopic, "group", cfg.ConsumerGroup,
-		"lookup_batch", cfg.LookupBatch, "lookup_concurrency", cfg.LookupConcurrency,
-		"receipt_subject", cfg.ReceiptSubject)
+		"lookup_batch", cfg.LookupBatch, "lookup_concurrency", cfg.LookupConcurrency)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -221,9 +223,6 @@ type config struct {
 	// NATSURL 是已读回执事件的总线地址。必填:回执是尽力而为,但
 	// 「连不上还假装在推」会让缺口无声存在 —— 起进程就失败比静默退化好。
 	NATSURL string `json:"nats_url"`
-	// ReceiptSubject 默认 linkx.read.receipt,与 read 服务发布的 subject
-	// 一致;两侧只在装配时对一次,改动要同步。
-	ReceiptSubject string `json:"receipt_subject"`
 
 	Redis struct {
 		Addr      string `json:"addr"`

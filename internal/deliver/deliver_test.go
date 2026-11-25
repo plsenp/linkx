@@ -15,3 +15,16 @@ func TestKindConvEventWireValue(t *testing.T) {
 			"(kafka kind header + Push.kind), changing it breaks old clients", KindConvEvent)
 	}
 }
+
+// TestReceiptSubjectWireValue 固化已读回执的 NATS subject。
+//
+// 它是发布端(core/ingress 内的 read 服务)与订阅端(pusher,形态 B 是独立
+// 进程)之间唯一的一次握手。改动它等于让正在运行的旧 pusher 收不到新
+// ingress 发布的回执(或反过来)—— 表现是「对方已读」永远不更新,没有
+// 任何报错。滚动发布期间新旧版本共存,所以这个值必须保持稳定。
+func TestReceiptSubjectWireValue(t *testing.T) {
+	if ReceiptSubject != "linkx.read.receipt" {
+		t.Fatalf("ReceiptSubject = %q, want \"linkx.read.receipt\": this value is on the wire "+
+			"(NATS subject shared by publisher and subscriber)", ReceiptSubject)
+	}
+}

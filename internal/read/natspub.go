@@ -6,13 +6,9 @@ import (
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/plsenp/linkx/internal/deliver"
 	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 )
-
-// DefaultReceiptSubject 与 pusher 侧的默认值一致。
-// 两个包各写一个常量而不是共享:它们只在装配时对一次,为这一个字符串
-// 引一个公共包不值。改动时两边都要改,CHANGELOG 会记。
-const DefaultReceiptSubject = "linkx.read.receipt"
 
 // NATSPublisher 把 ReceiptPub 实现在 NATS 上。
 //
@@ -27,10 +23,11 @@ type NATSPublisher struct {
 	log     *slog.Logger
 }
 
-// NewNATSPublisher 构造发布器。subject 为空用 DefaultReceiptSubject。
+// NewNATSPublisher 构造发布器。subject 为空时用 deliver.ReceiptSubject
+// (与 pusher 订阅端同一个常量);测试可以传自定义 subject。
 func NewNATSPublisher(nc *nats.Conn, subject string, log *slog.Logger) *NATSPublisher {
 	if subject == "" {
-		subject = DefaultReceiptSubject
+		subject = deliver.ReceiptSubject
 	}
 	if log == nil {
 		log = slog.Default()

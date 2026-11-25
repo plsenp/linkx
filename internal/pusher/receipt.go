@@ -14,9 +14,6 @@ import (
 	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 )
 
-// DefaultReceiptSubject 是已读回执事件的 NATS subject。
-const DefaultReceiptSubject = "linkx.read.receipt"
-
 // ReceiptHub 订阅 read 服务发布的已读回执事件,把它们推进推送管线。
 //
 // 为什么是 NATS 而不是 conv_outbox → raw → sequencer 这条消息链:
@@ -54,7 +51,9 @@ func NewReceiptHub(cfg ReceiptHubConfig) (*ReceiptHub, error) {
 		return nil, errReceiptFan
 	}
 	if cfg.Subject == "" {
-		cfg.Subject = DefaultReceiptSubject
+		// 与发布端共用 deliver.ReceiptSubject 同一个常量:两边各写一份
+		// 是这条链路最容易静默失效的地方(订阅端改了 subject,发布端不知道)。
+		cfg.Subject = deliver.ReceiptSubject
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = cfg.Fan.log

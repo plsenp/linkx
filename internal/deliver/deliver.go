@@ -33,6 +33,18 @@ const (
 	KindReadReceipt = "read"
 )
 
+// ReceiptSubject 是已读回执事件的 NATS subject。
+//
+// 它是**跨进程契约**:发布端(read 服务,在 core/ingress 进程里)与订阅端
+// (pusher,形态 B 是独立进程)必须用同一个值。两边各写一个常量是行不通的
+// —— 只要有一侧改了(或配置成别的值),回执就静默全丢:NATS 不报错,
+// 订阅端只是永远收不到消息。
+//
+// 所以它只在这里定义一次,两个包都引用它。需要改 subject 就改这一处,
+// 不通过配置暴露 —— 一个只影响内部总线、且必须两端一致的 key 适合
+// 编译期固定,不适合让运维在两个 json 里对齐。
+const ReceiptSubject = "linkx.read.receipt"
+
 // Outbound 是一条待定序的上行消息。
 type Outbound struct {
 	Kind   string // 空 = 用户消息;其余见上面的常量

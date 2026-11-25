@@ -11,6 +11,7 @@ package wire
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	appconfig "github.com/plsenp/linkx/internal/config"
@@ -70,6 +71,36 @@ func (k Kafka) ValidateSequencer() error {
 		// 静态成员 ID:重启后保持分区归属,避免触发 rebalance。
 		// 多实例部署时必须各不相同。
 		return errors.New("instance_id 不能为空")
+	}
+	return nil
+}
+
+// ConsumerGroup 描述一个消费者角色实际使用的消费组。Role 只用于报错措辞。
+type ConsumerGroup struct {
+	Role  string
+	Group string
+}
+
+// ValidateConsumerGroups 校验**同一个 topic** 上的消费者组互不相同。
+//
+// 共用一个消费组会让两个消费者分摊该 topic 的分区:各拿一半、各缺一半,
+// 而且谁都不报错 —— 表现只是"消息好像少了"。这是少数几种"配置错了就
+// 静默丢数据"的问题之一,所以必须启动时挡住,不能只写在注释里。
+//
+// 不同 topic 之间不校验:同一组里两个成员订阅不同 topic 不会互相抢分区
+// (Kafka 按 topic 分配成员的分区),硬约束只会制造莫名其妙的启动失败。
+func ValidateConsumerGroups(groups ...ConsumerGroup) error {
+	seen := make(map[string]ConsumerGroup, len(groups))
+	for _, g := range groups {
+		if g.Group == "" {
+			return fmt.Errorf("消费者 %s 的消费组为空", g.Role)
+		}
+		if prev, ok := seen[g.Group]; ok {
+			return fmt.Errorf(
+				"消费者 %s 与 %s 使用了同一个消费组 %q:两者会分摊同一 topic 的分区,各缺一半且不报错",
+				g.Role, prev.Role, g.Group)
+		}
+		seen[g.Group] = g
 	}
 	return nil
 }

@@ -76,3 +76,40 @@ func TestE2EConfigParses(t *testing.T) {
 		t.Fatalf("pusher: %+v", cfg.Pusher)
 	}
 }
+
+// store 与 pusher 的消费组撞名必须在启动时报错。改配置时最容易发生的
+// 事故是「从形态 B 的 pusher.json 复制粘贴,把 store 的组写成同名的
+// linkx-pusher」—— 那会让两个消费者分摊 kafka-seq 的分区,各缺一半,
+// 而且跑起来之后没有任何报错。
+func TestConsumerGroupCollisionRejected(t *testing.T) {
+	b, err := os.ReadFile("../../e2e/core.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip("e2e/core.json 不存在")
+	}
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var cfg config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if err := cfg.setDefaults(); err != nil {
+		t.Fatalf("基线配置应通过: %v", err)
+	}
+
+	// 把 store 的组改成 pusher 的组。
+	cfg2 := cfg
+	cfg2.Store.ConsumerGroup = cfg.pusherGroup()
+	if err := cfg2.setDefaults(); err == nil {
+		t.Fatal("store 与 pusher 同组时 setDefaults 必须报错")
+	}
+
+	// 关掉其中一个消费者时不该再校验(它不跑,不会抢分区)。
+	cfg3 := cfg
+	off := false
+	cfg3.Store.Enabled = &off
+	cfg3.Store.ConsumerGroup = cfg.pusherGroup()
+	if err := cfg3.setDefaults(); err != nil {
+		t.Fatalf("store 关闭时不该因为组名报错: %v", err)
+	}
+}

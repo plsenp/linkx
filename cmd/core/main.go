@@ -410,6 +410,21 @@ func (c *config) setDefaults() error {
 		return err
 	}
 
+	// store 与 pusher 读同一个 topic(kafka-seq)。消费组相同会让两个消费者
+	// 分摊分区、各缺一半、且谁都不报错 —— 必须在启动时挡住。默认值不同,
+	// 但配置可以覆盖(比如从形态 B 的配置里复制粘贴时)。
+	//
+	// 形态 B 里这两个消费者在不同进程,单进程看不到对方,只能靠部署模板与
+	// e2e 保证;形态 A 是唯一能在代码里兜住的机会。
+	if c.storeOn() && c.pusherOn() {
+		if err := wire.ValidateConsumerGroups(
+			wire.ConsumerGroup{Role: "store", Group: c.storeGroup()},
+			wire.ConsumerGroup{Role: "pusher", Group: c.pusherGroup()},
+		); err != nil {
+			return err
+		}
+	}
+
 	// 内嵌 pusher 要调网关的推送服务,所以也要出站凭据;
 	// 关掉 pusher 的部署(形态 B 的 core)不该被迫配一个用不上的令牌。
 	if c.pusherOn() {

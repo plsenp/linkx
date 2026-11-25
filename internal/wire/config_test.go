@@ -196,3 +196,23 @@ func TestSequencerTuningDefaults(t *testing.T) {
 		t.Errorf("event_dedup_retain = %v", got)
 	}
 }
+
+// 消费组撞名是"配置错了就静默丢数据"的一类问题:两个消费者分摊同一 topic
+// 的分区,各缺一半、谁都不报错。这里钉住启动期校验。
+func TestValidateConsumerGroups(t *testing.T) {
+	if err := ValidateConsumerGroups(
+		ConsumerGroup{Role: "store", Group: "linkx-store"},
+		ConsumerGroup{Role: "pusher", Group: "linkx-pusher"},
+	); err != nil {
+		t.Fatalf("不同组应通过,得到 %v", err)
+	}
+	if err := ValidateConsumerGroups(
+		ConsumerGroup{Role: "store", Group: "linkx-pusher"},
+		ConsumerGroup{Role: "pusher", Group: "linkx-pusher"},
+	); err == nil {
+		t.Fatal("同组必须在启动时报错,而不是分摊分区后静默丢数据")
+	}
+	if err := ValidateConsumerGroups(ConsumerGroup{Role: "store", Group: ""}); err == nil {
+		t.Fatal("空消费组应报错")
+	}
+}

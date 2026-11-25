@@ -153,7 +153,11 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		kgo.ProducerBatchMaxBytes(1<<20),
 		kgo.ProducerBatchCompression(kgo.Lz4Compression()),
 		kgo.RecordDeliveryTimeout(seq.DefaultDeliveryTimeout),
+		// 内存上界:10 万条记录 × 单条最大 64KB = 6.4GB 理论值,不设字节
+		// 上限等于把 OOM 留给 broker 抖动。512MB 之后 produce 阻塞,把突发
+		// 积压压成背压(调用方是 sequencer worker,它的 drain 已有超时)。
 		kgo.MaxBufferedRecords(100_000),
+		kgo.MaxBufferedBytes(512<<20),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("new producer: %w", err)

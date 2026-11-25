@@ -89,7 +89,13 @@ func New(cfg Config) (*Ingress, error) {
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerLinger(2*time.Millisecond),
 		kgo.RecordDeliveryTimeout(cfg.ProduceTimeout),
+		// 内存上界:MaxBufferedRecords 只限条数,不限字节。单帧 payload
+		// 上限 64KB,1 万条满载就是 640MB —— 积压时先用满内存再 OOM,
+		// 而不是让 ProduceSync 阻塞形成背压。256MB 是"能扛住一次 broker
+		// 抖动"与"单进程内存可控"之间的折中:超过后 produce 阻塞,调用方
+		// 的 ctx 决定放弃还是继续等。
 		kgo.MaxBufferedRecords(10_000),
+		kgo.MaxBufferedBytes(256<<20),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ingress: new producer: %w", err)

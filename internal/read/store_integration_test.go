@@ -19,9 +19,9 @@ import (
 
 // schema 要按顺序建:read 的查询 join 了 conv / conv_member / conv_seq。
 var schemaDDL = []string{
-	"../migrations/0001_init.sql",
-	"../migrations/0003_conv.sql",
-	"../migrations/0009_read.sql",
+	"../../migrations/0001_init.sql",
+	"../../migrations/0003_conv.sql",
+	"../../migrations/0009_read.sql",
 }
 
 // testSchema 是本包专用的 PG schema。

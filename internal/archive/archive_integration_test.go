@@ -132,7 +132,7 @@ func buildSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		conv_msg_cold_floor, conv_msg_cold_export CASCADE`); err != nil {
 		return err
 	}
-	for _, f := range []string{"../migrations/0006_msg.sql", "../migrations/0007_msg_partition.sql", "../migrations/0008_cold.sql"} {
+	for _, f := range []string{"../../migrations/0006_msg.sql", "../../migrations/0007_msg_partition.sql", "../../migrations/0008_cold.sql"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return err

@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	schemaDDL              = "../../../migrations/0001_init.sql"
-	schemaSeed             = "../../../migrations/0002_seed_partitions.sql"
-	schemaConvSeqPartition = "../../../migrations/0010_conv_seq_partition.sql"
-	schemaEvtDedup         = "../../../migrations/0011_seq_evt_dedup.sql"
+	schemaDDL              = "../../../../migrations/0001_init.sql"
+	schemaSeed             = "../../../../migrations/0002_seed_partitions.sql"
+	schemaConvSeqPartition = "../../../../migrations/0010_conv_seq_partition.sql"
+	schemaEvtDedup         = "../../../../migrations/0011_seq_evt_dedup.sql"
 )
 
 func testPool(t *testing.T) *pgxpool.Pool {
@@ -329,7 +329,11 @@ func TestStoreEventDedupPersistLoadAndPrune(t *testing.T) {
 	}
 
 	// 同一 key 再写一个不同的 seq:ON CONFLICT DO NOTHING,保留最早的值。
-	if err := st.Snapshot(ctx, snap(2, 2000, 2001,
+	//
+	// 这一轮不能带 prune:prune 与 insert 在同一个快照事务里执行,若这里
+	// 就把 EvtPruneBefore 设到 2001,ts=1000 的行会在同一事务里被删掉 ——
+	// "冲突保留最早值"就无从观察。清理单独用下一轮快照验证。
+	if err := st.Snapshot(ctx, snap(2, 2000, 0,
 		[]seq.EventDedup{{Key: key, Seq: 99, Ts: 2000}})); err != nil {
 		t.Fatalf("snapshot 2: %v", err)
 	}
@@ -341,7 +345,10 @@ func TestStoreEventDedupPersistLoadAndPrune(t *testing.T) {
 		t.Fatalf("key seq after conflict = %d, want 7 (first wins)", got[key])
 	}
 
-	// prune:第二次快照的 EvtPruneBefore=2001 已经把 1000 的行删掉。
+	// prune:EvtPruneBefore=2001 把 allocated_ts=1000 的行删掉。
+	if err := st.Snapshot(ctx, snap(3, 3000, 2001, nil)); err != nil {
+		t.Fatalf("snapshot 3 (prune): %v", err)
+	}
 	got, err = st.LoadEventDedup(ctx, []seq.EventKey{key})
 	if err != nil {
 		t.Fatalf("reload after prune: %v", err)

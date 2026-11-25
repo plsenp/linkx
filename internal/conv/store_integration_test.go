@@ -31,10 +31,10 @@ import (
 
 // 顺序必须与 migrations 的编号一致:0005 依赖 0003 建的表。
 var schemaFiles = []string{
-	"../migrations/0003_conv.sql",
-	"../migrations/0004_outbox.sql",
-	"../migrations/0005_owner_unique.sql",
-	"../migrations/0012_outbox_seq.sql",
+	"../../migrations/0003_conv.sql",
+	"../../migrations/0004_outbox.sql",
+	"../../migrations/0005_owner_unique.sql",
+	"../../migrations/0012_outbox_seq.sql",
 }
 
 func testPool(t *testing.T) *pgxpool.Pool {

@@ -15,7 +15,7 @@ import (
 	"github.com/plsenp/linkx/internal/store"
 )
 
-const schemaDDL = "../migrations/0006_msg.sql"
+const schemaDDL = "../../migrations/0006_msg.sql"
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()

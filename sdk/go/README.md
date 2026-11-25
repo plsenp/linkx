@@ -3,8 +3,8 @@
 可信后端(OA、内部服务、bot)调用 linkx 的 Go SDK。设计见
 [`docs/sdk.md`](../../docs/sdk.md) §1/§3。
 
-**不包含**长连接与客户端状态机(那在 Rust 内核里),**也不包含**管理接口
-(AdminService 走独立端口/独立令牌,见 `internal/adminclient`)。
+**不包含**长连接与客户端状态机(那在 Rust 内核里)。管理接口是独立包
+`adminclient`(AdminService 走独立端口/独立令牌,不并入 `server`)。
 
 ## 快速开始
 

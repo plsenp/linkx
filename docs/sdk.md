@@ -512,12 +512,12 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | 业务方法 | `SendAsService`、`Revoke`、`CreateConv/AddMember/RemoveMember/DissolveConv`、`HistoryList`、`MarkRead/GetReads/ListDialogs`;其余走生成的 client | 编译 + 契约测试 |
 | 错误分类 | `server.BusinessError`(不重试)vs `server.Retryable`(status codes) | e2e:业务拒绝断言不可重试;Unauthenticated 不可重试 |
 | webhook 验签 | `sdk/go/server/webhook`(HMAC-SHA256 + 时间戳 ±5min + constant-time;CardAction 解析) | 8 组反例(篡改/过期/未来/缺头/错密钥/空密钥 fail-closed) |
-| Admin 内部客户端 | `internal/adminclient`(独立 `x-admin-token`、fail-closed)。**只能在 `github.com/plsenp/linkx/` 子树内 import**：仓库外的 BFF 用不了它 | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
+| Admin 客户端 | `sdk/go/adminclient`(sdk 独立 module 内的独立包;`x-admin-token`、fail-closed，不并入 `server`) | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
 | 模块边界 | root `go.mod` 加 `replace .../sdk => ./sdk/go`;sdk 只依赖 proto/grpc | 两种构建模式通过 |
 
 ### 12.2 刻意不做
 
-- Server SDK **不包含** AdminService(独立端口/独立令牌,放 `internal/adminclient`);
+- Server SDK **不包含** AdminService(独立端口/独立令牌,放独立包 `sdk/go/adminclient`);
 - **不提供匿名调用**:Caller 为空时 Dial 直接失败(服务端也是 default-deny);
 - **不封装业务权限判定**:群管理/内容类型由服务端按调用方白名单校验,SDK 只搬运。
 
@@ -526,10 +526,8 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 - OA 侧所需的最小闭环已具备:以 bot 身份发消息(`SendAsService`)+ 接收入口
   回调(`webhook.Verify/ParseCardAction`);成员同步所需的 `AddMember/RemoveMember`
   也已封装;
-- 管理后台 BFF 若与本仓库同源(例如本仓自己的 cmd)，可直接用
-  `internal/adminclient` 访问 AdminService，不经过公共 SDK；**独立仓库的 BFF
-  不能 import `internal/`** —— 这条边界目前是文档承诺与代码可用性的缺口，
-  见 HANDOVER §11 待办;
+- 管理后台 BFF 用 `sdk/go/adminclient` 访问 AdminService(独立端口/独立令牌，
+  不经过公共 `server` 包；独立仓库/独立进程都可以 import);
 - 下一阶段:客户端 Rust core(P2)与 OA 卡片链路(P6)可以并行推进。
 
 ## 附录:与 v1 的差异

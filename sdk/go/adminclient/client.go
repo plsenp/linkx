@@ -1,10 +1,15 @@
-// Package adminclient 是 linkx **内部管理查询**(AdminService)的 Go 客户端。
+// Package adminclient 是 linkx **管理查询**(AdminService)的 Go 客户端。
 //
-// 只给自家的 BFF / 运维工具用,故意不放进公共 SDK:
+// 它属于 sdk module(独立发布),但在**独立包**里,不并入 server 包:
 //
 //   - 独立端口(admin 端口只绑内网/本机),不与用户 RPC 共用暴露面;
 //   - 独立令牌(x-admin-token),与服务间调用方令牌(caller)是两套凭据;
 //   - 令牌缺失时 Dial 直接失败(fail-closed),不提供"匿名管理"选项。
+//
+// 放在 sdk 而不是服务端 internal:管理后台 BFF 通常是独立仓库/独立进程,
+// Go 的 internal/ 规则不允许它 import 服务端内部包。把它放进公共 module
+// 是唯一能让"文档里的用法"真正可用的方式;凭据边界靠上面的独立端口与
+// 独立令牌保证,而不是靠包可见性。
 package adminclient
 
 import (

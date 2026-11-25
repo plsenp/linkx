@@ -25,6 +25,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/redis/rueidis"
 
+	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/caller"
 	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
@@ -169,8 +170,12 @@ func run(path string) error {
 	defer stop()
 
 	var runErr error
+	exited := false
 	select {
 	case err := <-errCh:
+		// 消费者自己先退出了:errCh 只有一次发送,下面的等待必须跳过,
+		// 否则会在正常退出路径上空等满 ShutdownTimeout 并打出假告警。
+		exited = true
 		if err != nil && !errors.Is(err, context.Canceled) {
 			runErr = err
 		}
@@ -181,11 +186,7 @@ func run(path string) error {
 	// 关停:取消 ctx 让 PollFetches 返回。未提交的那一批下次启动会重推,
 	// 客户端按 (conv, seq) 去重。
 	cancel()
-	select {
-	case <-errCh:
-	case <-time.After(cfg.ShutdownTimeout.Std()):
-		log.Warn("consumer did not stop in time")
-	}
+	app.WaitConsumerExit(errCh, exited, cfg.ShutdownTimeout.Std(), log)
 
 	s := fan.Stats()
 	log.Info("pusher stopped",

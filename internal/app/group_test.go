@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 )
@@ -127,5 +129,45 @@ func TestGroupWaitRestTimesOut(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("WaitRest did not return on ctx timeout")
+	}
+}
+
+// WaitConsumerExit:消费者自己先退出时,第二次等待必须被跳过。
+//
+// 反向验证:传入 alreadyExited=false 走旧路径,这个测试会等满 timeout ——
+// 它钉住的正是"正常退出也空等 15s 并打假告警"那个 bug。
+func TestWaitConsumerExitSkipsWhenAlreadyExited(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := make(chan error, 1) // 故意留空:旧逻辑会在这里等超时
+	start := time.Now()
+	WaitConsumerExit(ch, true, 10*time.Second, log)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("alreadyExited 时应立即返回,实际等了 %v", d)
+	}
+}
+
+// 没退出过时要真的等:收到结果就返回,不等满超时。
+func TestWaitConsumerExitWaitsForResult(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := make(chan error, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		ch <- nil
+	}()
+	start := time.Now()
+	WaitConsumerExit(ch, false, 10*time.Second, log)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("收到结果后应立即返回,实际等了 %v", d)
+	}
+}
+
+// 真正的超时:渠道一直没消息时,按 timeout 告警返回(不能永久阻塞)。
+func TestWaitConsumerExitTimesOut(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := make(chan error, 1)
+	start := time.Now()
+	WaitConsumerExit(ch, false, 50*time.Millisecond, log)
+	if d := time.Since(start); d < 40*time.Millisecond || d > time.Second {
+		t.Fatalf("超时等待时长异常: %v", d)
 	}
 }

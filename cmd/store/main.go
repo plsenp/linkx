@@ -24,6 +24,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/plsenp/linkx/internal/app"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/store"
@@ -97,8 +98,12 @@ func run(path string) error {
 	defer stop()
 
 	var runErr error
+	exited := false
 	select {
 	case err := <-errCh:
+		// 消费者自己先退出了:errCh 只有一次发送,下面的等待必须跳过,
+		// 否则会在正常退出路径上空等满 ShutdownTimeout 并打出假告警。
+		exited = true
 		if err != nil && !errors.Is(err, context.Canceled) {
 			runErr = err
 		}
@@ -109,11 +114,7 @@ func run(path string) error {
 	// 取消 ctx 让 PollFetches 返回。未提交的那一批会在下次启动时重新消费
 	// —— 重复靠主键去重,不会丢。
 	cancel()
-	select {
-	case <-errCh:
-	case <-time.After(cfg.ShutdownTimeout.Std()):
-		log.Warn("consumer did not stop in time")
-	}
+	app.WaitConsumerExit(errCh, exited, cfg.ShutdownTimeout.Std(), log)
 
 	s := cons.Stats()
 	log.Info("store stopped", "stored", s.Stored, "duplicates", s.Duplicates, "invalid", s.Invalid)

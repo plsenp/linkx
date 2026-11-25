@@ -70,3 +70,23 @@ func ConnectNATS(url, name string) (*nats.Conn, error) {
 func NotifySignals() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
+
+// WaitConsumerExit 等「单消费者进程」的消费循环退出,超过 timeout 只告警。
+//
+// alreadyExited 为 true 表示调用方**已经**从同一个 channel 收过了结果 ——
+// 这时不能再等一次:channel 只有一次发送,第二次等待必然走超时分支,表现
+// 为正常退出也要空等满 ShutdownTimeout,并打出「did not stop in time」的
+// 假告警(排查关停问题时非常有误导性)。
+//
+// 抽成函数而不是在两个 cmd 里各写一段 select,就是为了让这条性质可测:
+// 它不依赖信号、不依赖 Kafka,一个假 channel 就能钉住。
+func WaitConsumerExit(ch <-chan error, alreadyExited bool, timeout time.Duration, log *slog.Logger) {
+	if alreadyExited {
+		return
+	}
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+		log.Warn("consumer did not stop in time")
+	}
+}

@@ -63,13 +63,14 @@ func run(path string) error {
 	}
 	defer pool.Close()
 
-	st := store.New(pool)
-	cons, err := store.NewConsumer(store.ConsumerConfig{
+	// 装配与 cmd/core 内嵌版本共用 wire 的一份实现。
+	cons, err := wire.NewStoreConsumer(wire.StoreConsumerConfig{
 		Brokers: cfg.KafkaBrokers,
 		Topic:   cfg.SeqTopic,
 		Group:   cfg.ConsumerGroup,
+		Store:   store.New(pool),
 		Logger:  log,
-	}, st)
+	})
 	if err != nil {
 		return err
 	}

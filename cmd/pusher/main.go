@@ -14,22 +14,17 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/redis/rueidis"
-
 	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/caller"
-	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/obs"
-	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
 	"github.com/plsenp/linkx/internal/wire"
 )
@@ -70,80 +65,42 @@ func run(path string) error {
 	}
 	defer pool.Close()
 
-	// ---- Redis:谁在线、在哪个网关 ----
+	// ---- pusher:装配与 cmd/core(形态 A 内嵌)共用 wire 的一份实现 ----
 	//
-	// pusher 只用 HVALS。不做 HEXPIRE 探针:那是写端(网关)才需要的
-	// 能力校验,而这里连 HGETALL 都不写。Redis 版本不够也照样能读。
-	rdb, err := rueidis.NewClient(rueidis.ClientOption{
-		InitAddress: []string{cfg.Redis.Addr},
-		Username:    cfg.Redis.Username,
-		Password:    cfg.Redis.Password,
-		SelectDB:    cfg.Redis.DB,
-	})
-	if err != nil {
-		return fmt.Errorf("presence: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
-	}
-	defer rdb.Close()
-
-	reader, err := presence.NewReader(rdb, cfg.Redis.KeyPrefix)
-	if err != nil {
-		return err
-	}
-
-	// ---- 网关连接池 ----
-	pc := pushclient.New(log, append(cfg.Auth.DialOptions(), rt.DialOptions()...)...)
-	defer pc.Close()
-
-	fan, err := pusher.NewFanout(conv.NewMemberSource(conv.NewStore(pool), cfg.MemberCache.toConv(), log), reader, pc, pusher.Config{
-		LookupBatch:       cfg.LookupBatch,
-		LookupConcurrency: cfg.LookupConcurrency,
-		PushTimeout:       cfg.PushTimeout.Std(),
-		RouteTimeout:      cfg.RouteTimeout.Std(),
-		RetryBudget:       cfg.RetryBudget.Std(),
-		Logger:            log,
-	})
-	if err != nil {
-		return err
-	}
-
-	// 业务计数:fanout 已有 Stats(),采样时读原子计数即可。
-	wire.RegisterPusherMetrics(rt.Metrics(), fan.Stats)
-
-	// ---- NATS:已读回执事件 ----
-	//
-	// 回执与消息走两条入路(kafka-seq / NATS)、一条出路(fanout)。
-	// NATS 连接不可用时起进程直接失败:回执是尽力而为,但「连不上还假装
-	// 在推」会让缺口无声存在。
-	nc, err := app.ConnectNATS(cfg.NATSURL, "linkx-pusher")
-	if err != nil {
-		return err
-	}
-	defer nc.Close()
-	// subject 不开放配置:发布端固定用 deliver.ReceiptSubject,订阅端若
-	// 能单独改,改错就是回执静默全丢(NATS 不报错)。内部总线的 subject
-	// 属于编译期契约,不属于运维参数。
-	hub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
-		Conn: nc, Fan: fan, Logger: log,
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = hub.Close() }()
-
-	cons, err := pusher.NewConsumer(pusher.ConsumerConfig{
+	// 回执订阅、网关连接池、在线状态读端、指标注册都收在 wire.NewPusher:
+	// 这些曾经在两种形态里各写一份并漂移过。NATS 连接由它自建并负责关闭。
+	pr, err := wire.NewPusher(wire.PusherConfig{
 		Brokers: cfg.KafkaBrokers,
 		Topic:   cfg.SeqTopic,
 		Group:   cfg.ConsumerGroup,
-		Fanout:  fan,
-		Logger:  log,
+		Redis: wire.Redis{
+			Addr:      cfg.Redis.Addr,
+			Username:  cfg.Redis.Username,
+			Password:  cfg.Redis.Password,
+			DB:        cfg.Redis.DB,
+			KeyPrefix: cfg.Redis.KeyPrefix,
+		},
+		Members: conv.NewMemberSource(conv.NewStore(pool), cfg.MemberCache.toConv(), log),
+		Fanout: pusher.Config{
+			LookupBatch:       cfg.LookupBatch,
+			LookupConcurrency: cfg.LookupConcurrency,
+			PushTimeout:       cfg.PushTimeout.Std(),
+			RouteTimeout:      cfg.RouteTimeout.Std(),
+			RetryBudget:       cfg.RetryBudget.Std(),
+			Logger:            log,
+		},
+		DialOptions: append(cfg.Auth.DialOptions(), rt.DialOptions()...),
+		NATSURL:     cfg.NATSURL,
+		Logger:      log,
+		Metrics:     rt.Metrics(),
 	})
 	if err != nil {
 		return err
 	}
-	defer cons.Close()
+	defer pr.Close()
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- cons.Run(rootCtx) }()
+	go func() { errCh <- pr.Consumer.Run(rootCtx) }()
 
 	log.Info("pusher started",
 		"topic", cfg.SeqTopic, "group", cfg.ConsumerGroup,
@@ -171,7 +128,7 @@ func run(path string) error {
 	cancel()
 	app.WaitConsumerExit(errCh, exited, cfg.ShutdownTimeout.Std(), log)
 
-	s := fan.Stats()
+	s := pr.Fanout.Stats()
 	log.Info("pusher stopped",
 		"messages", s.Messages, "batches", s.Batches, "recipients", s.Recipients,
 		"delivered", s.Delivered, "failed", s.Failed, "offline", s.Offline,

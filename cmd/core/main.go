@@ -25,18 +25,13 @@ import (
 	"os"
 	"time"
 
-	"github.com/redis/rueidis"
-
 	"github.com/plsenp/linkx/internal/app"
-	"github.com/plsenp/linkx/internal/clients/pushclient"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/obs"
-	"github.com/plsenp/linkx/internal/presence"
 	"github.com/plsenp/linkx/internal/pusher"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
-	"github.com/plsenp/linkx/internal/store"
 	"github.com/plsenp/linkx/internal/wire"
 )
 
@@ -139,12 +134,14 @@ func run(path string) error {
 	// 形态 A 里它和 sequencer 同进程,但消费组必须不同 —— 共用会让两个
 	// 消费者互相抢分区,各拿一半,两边都缺数据。
 	if storeOn {
-		cons, err := store.NewConsumer(store.ConsumerConfig{
+		// 装配与 cmd/store(形态 B)共用 wire 的一份实现。
+		cons, err := wire.NewStoreConsumer(wire.StoreConsumerConfig{
 			Brokers: cfg.Kafka.Brokers,
 			Topic:   cfg.Kafka.SeqTopic,
 			Group:   cfg.storeGroup(),
+			Store:   entry.MsgStore(),
 			Logger:  log,
-		}, entry.MsgStore())
+		})
 		if err != nil {
 			return err
 		}
@@ -161,69 +158,44 @@ func run(path string) error {
 	// 消费组必须与 sequencer、store 都不同。它只读在线状态(HVALS),
 	// 不做 HEXPIRE 探针:那是写端(网关)的能力校验,读端连 HGETALL 都不写,
 	// Redis 版本不够也照样能读。
+	//
+	// 装配与 cmd/pusher(形态 B)共用 wire.NewPusher:回执 subject、指标、
+	// 成员缓存这些曾经在两份装配里漂移过。回执复用 core 已有的 NATS 连接。
 	var fan *pusher.Fanout
 	if pusherOn {
-		rdb, err := rueidis.NewClient(rueidis.ClientOption{
-			InitAddress: []string{cfg.Redis.Addr},
-			Username:    cfg.Redis.Username,
-			Password:    cfg.Redis.Password,
-			SelectDB:    cfg.Redis.DB,
-		})
-		if err != nil {
-			return fmt.Errorf("pusher: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
-		}
-		defer rdb.Close()
-
-		reader, err := presence.NewReader(rdb, cfg.Redis.KeyPrefix)
-		if err != nil {
-			return err
-		}
-		pc := pushclient.New(log, append(cfg.Auth.DialOptions(), rt.DialOptions()...)...)
-		defer pc.Close()
-
-		// 收件人来自 convStore:校验读的状态、ConvService 写的状态、
+		// 收件人来自 entry.ConvStore():校验读的状态、ConvService 写的状态、
 		// 推送算收件人用的状态,是同一份。
-		fan, err = pusher.NewFanout(conv.NewMemberSource(entry.ConvStore(), conv.CacheConfig{
-			Enabled:    cfg.Pusher.MemberCache.Enabled,
-			TTL:        cfg.Pusher.MemberCache.TTL.Std(),
-			MaxEntries: cfg.Pusher.MemberCache.MaxEntries,
-			MaxUIDs:    cfg.Pusher.MemberCache.MaxUIDs,
-		}, log), reader, pc, pusher.Config{
-			LookupBatch:       cfg.Pusher.LookupBatch,
-			LookupConcurrency: cfg.Pusher.LookupConcurrency,
-			PushTimeout:       cfg.Pusher.PushTimeout.Std(),
-			RouteTimeout:      cfg.Pusher.RouteTimeout.Std(),
-			RetryBudget:       cfg.Pusher.RetryBudget.Std(),
-			Logger:            log,
-		})
-		if err != nil {
-			return err
-		}
-		// 业务计数:fanout 已有 Stats(),回调暴露即可(采样时读原子计数)。
-		wire.RegisterPusherMetrics(rt.Metrics(), fan.Stats)
-
-		// 已读回执的订阅也在这里:回执的推送路径与消息完全一致
-		// (同一份 fanout、同一份 presence、同一批网关连接)。
-		receiptHub, err := pusher.NewReceiptHub(pusher.ReceiptHubConfig{
-			Conn: nc, Fan: fan, Logger: log,
-		})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = receiptHub.Close() }()
-
-		pcons, err := pusher.NewConsumer(pusher.ConsumerConfig{
+		pr, err := wire.NewPusher(wire.PusherConfig{
 			Brokers: cfg.Kafka.Brokers,
 			Topic:   cfg.Kafka.SeqTopic,
 			Group:   cfg.pusherGroup(),
-			Fanout:  fan,
-			Logger:  log,
+			Redis:   cfg.Redis,
+			Members: conv.NewMemberSource(entry.ConvStore(), conv.CacheConfig{
+				Enabled:    cfg.Pusher.MemberCache.Enabled,
+				TTL:        cfg.Pusher.MemberCache.TTL.Std(),
+				MaxEntries: cfg.Pusher.MemberCache.MaxEntries,
+				MaxUIDs:    cfg.Pusher.MemberCache.MaxUIDs,
+			}, log),
+			Fanout: pusher.Config{
+				LookupBatch:       cfg.Pusher.LookupBatch,
+				LookupConcurrency: cfg.Pusher.LookupConcurrency,
+				PushTimeout:       cfg.Pusher.PushTimeout.Std(),
+				RouteTimeout:      cfg.Pusher.RouteTimeout.Std(),
+				RetryBudget:       cfg.Pusher.RetryBudget.Std(),
+				Logger:            log,
+			},
+			DialOptions: append(cfg.Auth.DialOptions(), rt.DialOptions()...),
+			Receipts:    nc, // 复用 core 的 NATS 连接,不再开一条
+			NATSURL:     cfg.NATSURL,
+			Logger:      log,
+			Metrics:     rt.Metrics(),
 		})
 		if err != nil {
 			return err
 		}
-		defer pcons.Close()
-		g.Go("pusher", func() error { return pcons.Run(rootCtx) })
+		defer pr.Close()
+		fan = pr.Fanout
+		g.Go("pusher", func() error { return pr.Consumer.Run(rootCtx) })
 	}
 
 	log.Info("core started",

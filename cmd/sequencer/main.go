@@ -33,6 +33,7 @@ import (
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
 	"github.com/plsenp/linkx/internal/wire"
+	"github.com/plsenp/linkx/internal/wire/seqrun"
 )
 
 func main() {
@@ -78,14 +79,14 @@ func run(path string) error {
 	}
 	defer nc.Close()
 
-	runner, err := wire.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
+	runner, err := seqrun.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
 		pgstore.New(pool), natsreply.New(nc), log)
 	if err != nil {
 		return err
 	}
 
 	// sequencer 业务指标。与 cmd/core 内嵌版本共用一份注册代码。
-	wire.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
+	seqrun.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
 
 	// worker 放弃分区后 Run 不会因此返回(其余分区还在跑),必须靠这个钩子
 	// 把进程带下去。default 分支丢弃后续错误:进程已经在退了,原因记第一条。

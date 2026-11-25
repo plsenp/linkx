@@ -24,7 +24,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/plsenp/linkx/internal/deliver"
-	seq "github.com/plsenp/linkx/internal/sequencer"
+	"github.com/plsenp/linkx/internal/kafkawire"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -150,14 +150,14 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 	}()
 
 	headers := []kgo.RecordHeader{
-		{Key: seq.HdrSender, Value: []byte(m.Sender)},
-		{Key: seq.HdrClientMsgID, Value: []byte(m.Cmid)},
-		{Key: seq.HdrReply, Value: []byte(subject)},
+		{Key: kafkawire.HdrSender, Value: []byte(m.Sender)},
+		{Key: kafkawire.HdrClientMsgID, Value: []byte(m.Cmid)},
+		{Key: kafkawire.HdrReply, Value: []byte(subject)},
 	}
 	// 空值不写:sequencer 不解释 kind,但 store 要靠它区分用户消息与
 	// 会话事件。省略等价于「用户消息」。
 	if m.Kind != "" {
-		headers = append(headers, kgo.RecordHeader{Key: seq.HdrKind, Value: []byte(m.Kind)})
+		headers = append(headers, kgo.RecordHeader{Key: kafkawire.HdrKind, Value: []byte(m.Kind)})
 	}
 
 	rec := &kgo.Record{

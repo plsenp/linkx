@@ -1,12 +1,14 @@
 // Package sequencer 是 sequencer 的核心:对单个 raw 分区做去重 + 会话内 seq 分配。
 //
-// 本包只依赖标准库。Kafka / PG / NATS 通过下面的接口注入,
+// 本包只依赖标准库与零依赖的 internal/kafkawire。Kafka / PG / NATS 通过下面的接口注入,
 // 因此崩溃重放、僵尸隔离等关键性质都可以用内存 fake 做单元测试。
 package sequencer
 
 import (
 	"context"
 	"errors"
+
+	"github.com/plsenp/linkx/internal/kafkawire"
 )
 
 // ErrFenced 表示 PG 中该分区的 epoch 已被更新的 owner 推进,本实例必须放弃该分区。
@@ -22,15 +24,17 @@ var ErrFenced = errors.New("sequencer: partition fenced by newer epoch")
 // 所以它和 ErrFenced 同一档:不是可重试的 PG 抖动,而是必须放弃分区的致命错误。
 var ErrConvSeqConflict = errors.New("sequencer: conv_seq written by another partition")
 
-// 记录头约定。raw 与 kafka-seq 的消费方(ingress / store / push)共用这些常量。
+// 记录头约定定义在 internal/kafkawire(线上契约,生产/消费两侧共用)。
+// 这里保留别名,让定序引擎内部的既有调用点不必改 import;新代码应当直接
+// 引用 kafkawire,避免"契约"再次被某个实现包独占。
 const (
-	HdrSender      = "sender"  // raw:发送者 uid
-	HdrClientMsgID = "cmid"    // raw:客户端消息 id
-	HdrReply       = "reply"   // raw:NATS reply subject,可空
-	HdrKind        = "kind"    // raw:消息种类,空=用户消息;sequencer 不解释它
-	HdrSeq         = "seq"     // seq:8B 大端
-	HdrTs          = "ts"      // seq:8B 大端,单调时间包络(ms)
-	HdrRawOffset   = "raw_off" // seq:8B 大端,对应 raw offset
+	HdrSender      = kafkawire.HdrSender
+	HdrClientMsgID = kafkawire.HdrClientMsgID
+	HdrReply       = kafkawire.HdrReply
+	HdrKind        = kafkawire.HdrKind
+	HdrSeq         = kafkawire.HdrSeq
+	HdrTs          = kafkawire.HdrTs
+	HdrRawOffset   = kafkawire.HdrRawOffset
 )
 
 // RawRecord 是 raw topic 里一条已解析的记录。Key=conv_id。

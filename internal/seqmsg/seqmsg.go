@@ -5,8 +5,9 @@
 // 放在各自包里就会变成两份 —— 而 header 约定一改就是两处各改一遍、漏一处
 // 不报错只丢字段。
 //
-// 不放进 sequencer 包:那个包刻意只依赖标准库,好让崩溃重放、僵尸隔离这类
-// 关键性质能用内存 fake 单测。kgo 的依赖不该渗进去。
+// 不放进 sequencer 包:那个包刻意只依赖标准库(与零依赖的 kafkawire),
+// 好让崩溃重放、僵尸隔离这类关键性质能用内存 fake 单测;kgo 的依赖不该
+// 渗进去。记录头常量本身在 internal/kafkawire,这里只做解析。
 package seqmsg
 
 import (
@@ -15,7 +16,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/plsenp/linkx/internal/sequencer"
+	"github.com/plsenp/linkx/internal/kafkawire"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -51,22 +52,22 @@ func Parse(r *kgo.Record) (Message, error) {
 	var haveSeq, haveSender bool
 	for _, h := range r.Headers {
 		switch h.Key {
-		case sequencer.HdrSeq:
+		case kafkawire.HdrSeq:
 			if len(h.Value) != 8 {
 				return Message{}, fmt.Errorf("seq header is %d bytes, want 8", len(h.Value))
 			}
 			m.Seq = int64(binary.BigEndian.Uint64(h.Value))
 			haveSeq = true
-		case sequencer.HdrSender:
+		case kafkawire.HdrSender:
 			uid, err := strconv.ParseInt(string(h.Value), 10, 64)
 			if err != nil {
 				return Message{}, fmt.Errorf("sender header %q: %w", h.Value, err)
 			}
 			m.Sender = uid
 			haveSender = true
-		case sequencer.HdrKind:
+		case kafkawire.HdrKind:
 			m.Kind = string(h.Value)
-		case sequencer.HdrRawOffset:
+		case kafkawire.HdrRawOffset:
 			if len(h.Value) == 8 {
 				m.RawOffset = int64(binary.BigEndian.Uint64(h.Value))
 			}

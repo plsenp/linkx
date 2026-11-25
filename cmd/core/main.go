@@ -33,6 +33,7 @@ import (
 	"github.com/plsenp/linkx/internal/sequencer/adapter/natsreply"
 	"github.com/plsenp/linkx/internal/sequencer/adapter/pgstore"
 	"github.com/plsenp/linkx/internal/wire"
+	"github.com/plsenp/linkx/internal/wire/seqrun"
 )
 
 func main() {
@@ -93,7 +94,7 @@ func run(path string) error {
 	defer func() { _ = entry.Close() }()
 
 	// ---- sequencer:每个 raw 分区一个 worker ----
-	runner, err := wire.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
+	runner, err := seqrun.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
 		pgstore.New(pool), natsreply.New(nc), log)
 	if err != nil {
 		return err
@@ -101,7 +102,7 @@ func run(path string) error {
 
 	// sequencer 业务指标。与 cmd/sequencer 共用一份注册代码(形态 A/B 的
 	// 指标名与 help 必须逐字一致,否则告警规则会在形态切换后静默失效)。
-	wire.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
+	seqrun.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
 
 	// sequencer 放弃分区后内存状态已不可信,必须让整个进程退出。
 	// 这里不 panic(那会跳过所有收尾),而是走正常关停再返回错误。

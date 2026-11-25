@@ -5,10 +5,12 @@ raw topic → 去重 + 会话内 seq 分配 → kafka-seq。每个 raw 分区一
 ## 目录
 
 ```
-sequencer/          核心逻辑,只依赖标准库,含单元测试
+sequencer/          核心逻辑,只依赖标准库(+ 零依赖的 kafkawire 常量),含单元测试
 adapter/pgstore     seq.Store 的 PG 实现;查询在 queries/,sqlc 生成物在 sqlcgen/
 adapter/natsreply   回复 ingress 的 NATS 适配
 adapter/kafkarun    franz-go 接入:分区归属、Claim 钩子、poller、producer
+../kafkawire        raw/kafka-seq 记录头契约(零依赖,生产/消费两侧共用)
+../wire/seqrun      sequencer 的进程级装配(WorkerConfig/Runner/指标)
 migrations/         PG 表结构与分区 seed
 cmd/sequencer       独立进程入口(形态 B);形态 A 内嵌在 cmd/core
 ```

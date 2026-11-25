@@ -3,7 +3,7 @@
 写给接手整个项目的人。README 讲「它由什么组成」，这里讲「一条消息怎么流过去、
 哪几处会咬人、现在到哪一步、下一步该动哪」。
 
-最后更新:2026-11-19
+最后更新:2026-11-25
 
 ---
 
@@ -23,9 +23,10 @@ IM / 游戏向的长连接消息链路。一条消息从客户端进来，经过
 pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──> gateway ──> 客户端
 ```
 
-规模：34 个 commit，约 1.5 万行 Go，171 个 Test 函数，8 张 PG 表，2 个 Kafka topic。
+规模（写作时的快照，会随迭代漂移，以 `git log` 与代码为准）：128 个 commit，
+约 2 万行非测试 Go，470 个 Test 函数，13 张 PG 表，2 个 Kafka topic。
 
-**它已经能跑。** 两种部署形态都拼起来跑过端到端验证（同一套 18 条断言，
+**它已经能跑。** 两种部署形态都拼起来跑过端到端验证（同一套 52 条断言，
 见 `e2e/`）：形态 A 两个进程（gateway + core，store/pusher 内嵌），形态 B
 五个进程（gateway / ingress / sequencer / store / pusher）。另有两个专项
 套件：多网关 + 崩溃（`-multi`，16 条断言）—— 双网关路由、网关 `kill -9`
@@ -159,7 +160,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | 会话状态（成员 / 角色 / 禁言 / 封禁 / 解散） | PG `conv` `conv_member` `user_ban` | `conv.Store` | `ingress.Rules`、`history`、`pusher` |
 | 会话 seq + 去重表 | PG `conv_seq` `seq_ckpt` `seq_dedup_seg` | `sequencer/adapter/pgstore` | 只有 sequencer 自己 |
 | 在线状态 | Redis `online:<uid>` | `presence.Registry`（gateway 进程） | `presence.Reader`（core 内嵌的 pusher，或形态 B 的 cmd/pusher） |
-| 消息历史 | PG `conv_msg` | `store` 消费者 | `history` |
+| 消息历史 | PG `conv_msg` | `store` 消费者写入；`archive.Writer` 只删除“已搬去对象存储”的行（搬移，不是覆盖） | `history` |
 | 待投递事件 | PG `conv_outbox` | `conv.Store`（写）/ `conv.Relay`（标记 sent） | `conv.Relay` |
 
 **`conv_msg` 的主键就是幂等键**。`(conv_id, seq)`，重复消费撞主键直接跳过。
@@ -199,11 +200,15 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 
 | 进程 | 端口 | 用途 |
 |---|---|---|
-| `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService |
+| `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService + ReadService |
 | `cmd/ingress` | 9090 | 同上，形态 B 的入口面，与 core 二选一 |
+| `cmd/core` `cmd/ingress` | 9290 | AdminService（只读管理查询；配了 `admin_listen` 才启动） |
+| `cmd/core` `cmd/ingress` | 9095 | 冷读导出下载 HTTP（配了对象存储与 `cold_http.addr` 才启动） |
 | `cmd/gateway` | 8080 | 长连接（对客户端） |
 | `cmd/gateway` | 9091 | GatewayPushService（对 pusher） |
-| `cmd/sequencer` `cmd/store` `cmd/pusher` | 无 | 纯消费者，只出不进 |
+| `cmd/media` | 8200 | 媒体上传/下载 HTTP |
+| `cmd/sequencer` `cmd/store` `cmd/pusher` `cmd/archiver` | 无 | 纯消费者/批处理，只出不进 |
+| 各进程（配了 `obs.metrics.listen` 时） | 59701–59708 | /metrics、/healthz、/readyz |
 
 `e2e/` 里中间件的端口全在 5xxxx 段（PG 55432 / Redis 56379 / NATS 54222 /
 Kafka 57909），避免和本机 dev 服务撞。
@@ -234,6 +239,10 @@ sequencer 的核心不变量是「输出只依赖 raw 记录」。如果它在�
 
 store、pusher、sequencer 都在读 Kafka。共用一个消费组会让它们互相抢分区：
 store 拿到一半、pusher 拿到另一半，两边都缺数据，而且不报错。
+
+core 已经在内嵌两消费者时做启动校验（`wire.ValidateConsumerGroups`，同组直接
+启动失败）；形态 B 两者在不同进程，单进程看不到对方，只能靠部署模板与 `e2e/`
+保证。
 
 → 各 `cmd` 的 `consumer_group` 默认值
 
@@ -390,8 +399,8 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ### 测过的
 
-- `go test -race ./...` 全绿，171 个 Test 函数。
-- **端到端两种形态都跑通过**（`e2e/`，同一套 18 条断言）：建群、事件 seq 先于
+- `go test -race ./...` 全绿，470 个 Test 函数（含需要 Redis/PG 的环境变量开关用例）。
+- **端到端两种形态都跑通过**（`e2e/`，同一套 52 条断言）：建群、事件 seq 先于
   消息、双向推送、历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发
   10 条 seq 无空洞、分页翻到头、帧预算截断。
   - 形态 A（core 内嵌 store/pusher + gateway，两进程）全绿；core 关停时输出
@@ -447,7 +456,13 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    Redis CPU 持续超 60% 且分片已到运维上限，三条任一成立。
    另：SDK 的游标补拉契约（`last_seq` + `List(FORWARD)`）不属于任何一档，
    它是推送语义本身的一部分，建议单独排期。
-4. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
+4. **`internal/adminclient` 对仓库外不可用**。它被 `docs/sdk.md` 写成
+   “管理后台 BFF 可用”，但 BFF 若是独立仓库，Go 的 `internal/` 规则不允许
+   import；当前仓内也没有任何调用方（是“文档承诺了、代码用不上”的空档）。
+   两种收敛方式：把它移到 `sdk/go/adminclient`（sdk 已独立成 module），
+   或者明确只有本仓库内的进程能用、同步改文档。
+
+5. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
 
 ## 11.1 已完成：群成员缓存

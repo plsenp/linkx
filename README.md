@@ -44,7 +44,7 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 
 ## 目录与可见性
 
-**对外可见(可以被其他 module import)**:`proto/`(跨语言协议)和未来的 `sdk/`。
+**对外可见(可以被其他 module import)**:`proto/`(跨语言协议)与 `sdk/`(Go 服务端 SDK、Rust/Dart 客户端与绑定)。
 其余全部收在 `internal/` 下 —— OA、客户端等外部使用方只依赖 `proto/`(以及 `sdk/`),
 不会(也不能)依赖服务实现。这个边界由 Go 的 `internal/` 规则在编译期强制。
 
@@ -596,9 +596,9 @@ make sqlc    # queries/*.sql → 各自的 sqlcgen 包(pgstore / conv)
 数据库访问的分工:**静态语句走 sqlc**(`queries/*.sql`),参数形状无法被
 sqlc 推导的语句直接走驱动(`pgstore` 里的 `upsertConvSeq`)。
 
-`sqlc.yaml` 有三条配置,分别生成到 `sequencer/adapter/pgstore/sqlcgen`、
-`conv/convgen`、`store/msgstore`。分开是因为把不同域的查询混在一个包里,
-会让读的一方被迫 import 写的一方的类型。
+`sqlc.yaml` 有四条配置,分别生成到 `sequencer/adapter/pgstore/sqlcgen`、
+`conv/convgen`、`store/msgstore`、`read/readgen`。分开是因为把不同域的查询
+混在一个包里,会让读的一方被迫 import 写的一方的类型。
 
 ## 测试
 

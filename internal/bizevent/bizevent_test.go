@@ -191,6 +191,95 @@ func TestProcessPropagatesHandlerError(t *testing.T) {
 
 // ---- 其他 ----
 
+// consumeBatch 的核心性质:失败后必须重试**同一批**,而不是丢掉去 poll 新数据。
+//
+// 反向验证:把 consumeBatch 改回"失败只退避、由下一轮 PollFetches 重拉"的
+// 旧写法,这个测试拿不到第二次 Handle 调用(旧写法在单测里连 commit 都不会
+// 发生),会立刻变红。真实环境里旧写法的表现更糟:后续批次的 commit 会
+// 越过失败批,那一批永久丢失。
+func TestConsumeBatchRetriesSameBatch(t *testing.T) {
+	boom := errors.New("db down")
+	var (
+		calls   int
+		batches [][]seqmsg.Message // 每次 Handle 收到的批
+		commits [][]*kgo.Record    // 每次 commit 提交的批
+	)
+	c := newTestConsumer(Config{
+		Policy: PolicyRetry,
+		Handle: func(_ context.Context, b []seqmsg.Message) error {
+			calls++
+			batches = append(batches, append([]seqmsg.Message(nil), b...))
+			if calls < 3 { // 前两次失败,第三次成功
+				return boom
+			}
+			return nil
+		},
+	})
+	c.commitFn = func(_ context.Context, recs []*kgo.Record) {
+		commits = append(commits, append([]*kgo.Record(nil), recs...))
+	}
+	recs := []*kgo.Record{rec("g:1", 1, ""), rec("g:1", 2, "")}
+	if ok := c.consumeBatch(context.Background(), recs); !ok {
+		t.Fatal("consumeBatch 应当在成功处理后返回 true")
+	}
+	if calls != 3 {
+		t.Fatalf("Handle 调用 %d 次, want 3(失败两次后成功)", calls)
+	}
+	// 三次拿到的必须是同一批记录(同样两条、同样 seq)。
+	for i, b := range batches {
+		if len(b) != 2 || b[0].Seq != 1 || b[1].Seq != 2 {
+			t.Fatalf("第 %d 次 Handle 拿到的批 = %+v, want 同一批 [1 2]", i+1, b)
+		}
+	}
+	// 成功之前一次都不能提交:提交即代表处理完。
+	if len(commits) != 1 {
+		t.Fatalf("commit 次数 = %d, want 1(只应在成功后提交一次)", len(commits))
+	}
+	if s := c.Stats(); s.Processed != 2 || s.Dead != 0 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+// PolicySkip:首次失败就放弃,放弃时提交(否则分区永久卡住),Dead 计数。
+func TestConsumeBatchGiveUpCommits(t *testing.T) {
+	var commits int
+	c := newTestConsumer(Config{
+		Policy: PolicySkip,
+		Handle: func(context.Context, []seqmsg.Message) error { return errors.New("boom") },
+	})
+	c.commitFn = func(_ context.Context, recs []*kgo.Record) { commits++ }
+	recs := []*kgo.Record{rec("g:1", 1, "")}
+	if ok := c.consumeBatch(context.Background(), recs); !ok {
+		t.Fatal("放弃策略应返回 true")
+	}
+	if commits != 1 {
+		t.Fatalf("commit 次数 = %d, want 1(放弃的批也要提交)", commits)
+	}
+	if s := c.Stats(); s.Dead != 1 {
+		t.Fatalf("Dead = %d, want 1", s.Dead)
+	}
+}
+
+// ctx 在退避期间取消:返回 false 且绝不提交 —— 下一任消费者还能重读这一批。
+func TestConsumeBatchCancelDoesNotCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	committed := false
+	c := newTestConsumer(Config{
+		Policy: PolicyRetry,
+		Handle: func(context.Context, []seqmsg.Message) error {
+			cancel() // 第一次就取消,让退避 select 立刻走 ctx.Done
+			return errors.New("boom")
+		},
+	})
+	c.commitFn = func(context.Context, []*kgo.Record) { committed = true }
+	if ok := c.consumeBatch(ctx, []*kgo.Record{rec("g:1", 1, "")}); ok {
+		t.Fatal("ctx 取消时应返回 false")
+	}
+	if committed {
+		t.Fatal("ctx 取消的批绝对不能提交")
+	}
+}
+
 func TestNextBackoff(t *testing.T) {
 	if got := nextBackoff(0); got != 100*time.Millisecond {
 		t.Fatalf("首个退避 = %v", got)

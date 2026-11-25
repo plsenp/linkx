@@ -152,6 +152,11 @@ type Consumer struct {
 	cfg Config
 	log *slog.Logger
 
+	// commitFn 是测试缝:生产路径永远是 cl.CommitRecords。核心理由是
+	// "失败批必须原地重试、只有成功才提交"这条性质值得一个会失败的测试守着,
+	// 而它不需要真的 Kafka(见 TestConsumeBatchRetriesSameBatch)。
+	commitFn func(ctx context.Context, recs []*kgo.Record)
+
 	processed atomic.Int64
 	invalid   atomic.Int64
 	dead      atomic.Int64
@@ -216,11 +221,6 @@ func (c *Consumer) Stats() Stats {
 
 // Run 阻塞到 ctx 取消。返回 nil 表示正常退出。
 func (c *Consumer) Run(ctx context.Context) error {
-	var (
-		attempts int
-		backoff  time.Duration
-	)
-
 	for {
 		fetches := c.cl.PollFetches(ctx)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
@@ -236,15 +236,33 @@ func (c *Consumer) Run(ctx context.Context) error {
 		if len(recs) == 0 {
 			continue
 		}
+		if !c.consumeBatch(ctx, recs) {
+			return nil // ctx 取消:这批没处理完,不提交,下次启动重读
+		}
+	}
+}
 
+// consumeBatch 在内存里重试**同一批**记录,直到成功、放弃或 ctx 取消。
+//
+// 为什么必须原地重试:franz-go 的消费位点在 PollFetches 返回时就已经推进,
+// "不提交、下一轮重新 poll"并不会让这一批再出现;而后续成功批的
+// CommitRecords 会隐含越过它的 offset —— 失败批因此永久丢失。这正是
+// store/pusher 两个消费者都做的那件事(见 internal/store/consumer.go 的
+// insertWithRetry 与本文件历史注释),bizevent 曾漏掉。
+//
+// 返回 false 只表示 ctx 取消(调用方不该提交);放弃策略命中返回 true,
+// 此时这批已被明确标记为"不要了",要提交掉,否则分区会永久停在这里。
+func (c *Consumer) consumeBatch(ctx context.Context, recs []*kgo.Record) bool {
+	var (
+		attempts int
+		backoff  time.Duration
+	)
+	for {
 		err := c.process(ctx, recs)
 		if err == nil {
 			c.commit(ctx, recs)
-			attempts, backoff = 0, 0
-			continue
+			return true
 		}
-
-		// 失败:按策略决定重试还是放弃。不提交的那一批会在下一轮被重拉。
 		if c.giveUp(attempts) {
 			c.log.Error("giving up on a batch",
 				"records", len(recs), "attempts", attempts+1, "policy", c.cfg.Policy.String(), "err", err)
@@ -252,21 +270,18 @@ func (c *Consumer) Run(ctx context.Context) error {
 			if c.cfg.OnDead != nil {
 				c.cfg.OnDead(ctx, parseQuiet(recs), err)
 			}
-			// 提交掉。不提交的话分区会永久停在这一批 —— 而策略已经明确
-			// 表示「这批不要了」。
 			c.commit(ctx, recs)
-			attempts, backoff = 0, 0
-			continue
+			return true
 		}
 
 		attempts++
 		backoff = nextBackoff(backoff)
-		c.log.Warn("handle failed, retrying",
+		c.log.Warn("handle failed, retrying same batch",
 			"records", len(recs), "attempt", attempts, "in", backoff, "err", err)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return nil
+			return false
 		}
 	}
 }
@@ -330,6 +345,10 @@ func parseQuiet(recs []*kgo.Record) []seqmsg.Message {
 }
 
 func (c *Consumer) commit(ctx context.Context, recs []*kgo.Record) {
+	if c.commitFn != nil { // 测试缝:单测没有 *kgo.Client
+		c.commitFn(ctx, recs)
+		return
+	}
 	if err := c.cl.CommitRecords(ctx, recs...); err != nil {
 		// 提交失败会导致这批重来。业务方的 Handle 必须能承受重复处理
 		// (至少是幂等的),这一点写进了文档。

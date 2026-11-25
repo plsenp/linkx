@@ -5,6 +5,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -32,7 +33,16 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 // Std 转回标准库类型。零值返回 0,由调用方决定默认值。
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
-// Load 读 JSON 文件并反序列化。
+// Load 读 JSON 文件并反序列化,**拒绝未知字段**。
+//
+// 为什么严格:配置拼错一个字母的后果是"默认值继续生效",而很多默认值是
+// 安全相关或行为相关的 —— 把 pusher.enabled 写成 pusher.enable 只会让
+// pusher 保持默认开启;把 object_store.endpoint 拼错只会让冷读保持关闭。
+// 这些都不会报错,只会在运行时表现成"功能怎么没生效"。启动期报一个
+// "unknown field" 比在线上猜便宜得多。
+//
+// 代价是:用新版配置跑旧版二进制会启动失败(旧版不认识新字段)。这同样是
+// 我们希望的结果 —— 静默忽略一个决定行为的字段,比启动失败危险。
 //
 // 文件不存在时的错误可以用 errors.Is(err, fs.ErrNotExist) 判断。
 func Load(path string, v any) error {
@@ -40,7 +50,9 @@ func Load(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := json.Unmarshal(b, v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("parse config %s: %w", path, err)
 	}
 	return nil

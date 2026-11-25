@@ -138,14 +138,16 @@ func run(path string) error {
 		runErr = fmt.Errorf("sequencer exited: %w", r.Err)
 	}
 
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
+	defer scancel()
+
 	// Close 先停各 worker(producer 完成在途 ack、做最终快照),再关 consumer
-	// 与 producer。Run 阻塞在 poll 循环上,client 关掉后返回 nil。
-	runner.Close()
+	// 与 producer。ctx 是等最终快照的总预算,不是每个 worker 的预算。
+	// Run 阻塞在 poll 循环上,client 关掉后返回 nil。
+	runner.Close(shutdownCtx)
 
 	// 等 Run 的 goroutine 退出,日志顺序才对,也不会留下仍在跑的 poll。
 	cancel()
-	shutdownCtx, scancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Std())
-	defer scancel()
 	if err := g.WaitRest(shutdownCtx); runErr == nil && err != nil {
 		runErr = err
 	}

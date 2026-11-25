@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	seq "github.com/plsenp/linkx/internal/sequencer"
@@ -76,6 +77,12 @@ type Runner struct {
 	mu     sync.Mutex
 	claims map[int32]*claimEntry
 	hs     map[int32]*handle
+
+	// closing 表示已经进入关停。rebalance 回调可能在 Close 执行期间被
+	// franz-go 调用,而 Close 先取一次 handle 快照再逐个停 —— 快照之后
+	// 新分配的分区如果不挡住,会留下一个没人 stop、没有最终快照的 worker,
+	// 随后 client 关闭让它的 emit 失败并触发 fatal 假故障。
+	closing atomic.Bool
 }
 
 // claimEntry 保证一个分区在一次归属期间只 Claim 一次(epoch 只 +1)。
@@ -295,6 +302,13 @@ func (r *Runner) adjust(ctx context.Context, in map[string]map[int32]kgo.Offset)
 }
 
 func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	// 关停中不再接管新分区:不 Claim(不推进 epoch),也不启动 worker。
+	// 这些分区的 offset 没被本实例动过,下一个 owner 会从旧检查点重放。
+	if r.closing.Load() {
+		r.log.Warn("partitions assigned during shutdown, ignoring",
+			"partitions", len(assigned[r.cfg.RawTopic]))
+		return
+	}
 	for _, p := range assigned[r.cfg.RawTopic] {
 		c, err := r.claimFor(ctx, p)
 		if err != nil {
@@ -310,6 +324,13 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 		wctx, wcancel := context.WithCancel(context.Background())
 		h := &handle{w: w, cancel: wcancel, done: make(chan struct{})}
 		r.mu.Lock()
+		if r.closing.Load() {
+			// Close 可能刚好在"检查 closing"与"登记 handle"之间开始。
+			// 不登记,直接丢弃:没有 handle 的 worker 不会被 dispatch 到。
+			r.mu.Unlock()
+			wcancel()
+			return
+		}
 		r.hs[p] = h
 		r.mu.Unlock()
 		go func(p int32) {
@@ -488,14 +509,49 @@ func (r *Runner) Stats() seq.Stats {
 }
 
 // Close 先停 worker(需要 producer 完成在途 ack),再关两个 client。
-func (r *Runner) Close() {
-	r.mu.Lock()
-	ps := make([]int32, 0, len(r.hs))
-	for p := range r.hs {
-		ps = append(ps, p)
+//
+// ctx 是"等最终快照"的总预算,不是每个 worker 的预算:先并发取消全部
+// worker,再统一等待。串行等会让总耗时随分区数线性相加(64 分区 × 每分区
+// ≤10s 的最终快照),关停时间不可控。超时后仍然关 client —— 没做完最终快照
+// 的 worker 下次从旧检查点重放,不丢数据。
+//
+// closing 标志在取 handle 快照之前置位,并循环直到 hs 为空:rebalance 回调
+// 可能与 Close 并发(比如 assigned 恰好落在两次检查之间),循环保证这类
+// 新登记的 handle 也会被停掉。
+func (r *Runner) Close(ctx context.Context) {
+	r.closing.Store(true)
+
+	for {
+		r.mu.Lock()
+		if len(r.hs) == 0 {
+			// 关停后不会再有合法 claim;残留的 claim 只可能是并发回调
+			// 在 closing 置位前拿到的,直接清空,下一次归属重新 Claim。
+			r.claims = make(map[int32]*claimEntry)
+			r.mu.Unlock()
+			break
+		}
+		hs := make(map[int32]*handle, len(r.hs))
+		for p, h := range r.hs {
+			hs[p] = h
+		}
+		r.hs = make(map[int32]*handle)
+		r.mu.Unlock()
+
+		// 先全部取消,再统一等:最终快照是并行的,总耗时 ≈ 最慢的那个,
+		// 而不是每一个的和。
+		for _, h := range hs {
+			h.cancel()
+		}
+		for p, h := range hs {
+			select {
+			case <-h.done:
+			case <-ctx.Done():
+				r.log.Warn("sequencer worker did not stop in time, closing clients anyway",
+					"partition", p)
+			}
+		}
 	}
-	r.mu.Unlock()
-	r.stop(ps, false)
+
 	r.cons.Close()
 	r.prod.Close()
 }

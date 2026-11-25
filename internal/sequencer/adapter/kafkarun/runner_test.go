@@ -1,8 +1,15 @@
 package kafkarun
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	seq "github.com/plsenp/linkx/internal/sequencer"
 )
 
 // checkPartitionCounts 是启动校验的纯函数部分。它守的是 seq 方案唯一的
@@ -49,4 +56,92 @@ func TestCheckPartitionCountsExplainsDuplicateSeq(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "重复 seq") {
 		t.Fatalf("error = %v, want it to mention 重复 seq", err)
 	}
+}
+
+// ---- 关停竞态与预算 ----
+
+type fakeStore struct {
+	claimCalls atomic.Int64
+}
+
+func (f *fakeStore) Claim(context.Context, int32) (seq.Claim, error) {
+	f.claimCalls.Add(1)
+	return seq.Claim{Epoch: 1}, nil
+}
+func (f *fakeStore) LoadConvSeq(context.Context, []string) (map[string]int64, error) {
+	return nil, nil
+}
+func (f *fakeStore) LoadDedupSegs(context.Context, int32, int64) ([][]byte, error) {
+	return nil, nil
+}
+func (f *fakeStore) LoadEventDedup(context.Context, []seq.EventKey) (map[seq.EventKey]int64, error) {
+	return nil, nil
+}
+func (f *fakeStore) Snapshot(context.Context, seq.Snapshot) error { return nil }
+
+func testRunner(t *testing.T, st seq.Store) *Runner {
+	t.Helper()
+	r, err := NewRunner(Config{
+		Brokers:    []string{"127.0.0.1:1"},
+		Group:      "test-group",
+		InstanceID: "test-1",
+		RawTopic:   "raw", SeqTopic: "kafka-seq",
+		Worker: seq.Config{Partition: 0},
+	}, st, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	return r
+}
+
+// Close 的 ctx 是总预算:一个卡住的 worker(最终快照不走)不能让关停无限
+// 等下去,超时后也要把 client 关掉、把 handle 表清空。
+func TestCloseRespectsBudget(t *testing.T) {
+	r := testRunner(t, &fakeStore{})
+	h := &handle{cancel: func() {}, done: make(chan struct{})} // 永不关闭
+	r.hs[7] = h
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	r.Close(ctx)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close 应在 ctx 到期后返回,实际等了 %v", d)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.hs) != 0 {
+		t.Fatalf("Close 后 handle 表应清空: %v", r.hs)
+	}
+	if len(r.claims) != 0 {
+		t.Fatalf("Close 后 claim 表应清空: %v", r.claims)
+	}
+}
+
+// 关停中收到的分区分配必须忽略:不 Claim(不推进 epoch)、不启动 worker。
+//
+// 交错:Close 在取 handle 快照后,rebalance 回调把新分区分配给本实例;
+// 旧实现会启动一个没人 stop 的 worker,随后 client 关闭让它的 emit 失败
+// 并触发 fatal 假故障(还会因窗口内的最终快照与下一个 owner 的 Claim
+// 交错而多推进一次 epoch)。
+func TestOnAssignedIgnoredWhileClosing(t *testing.T) {
+	st := &fakeStore{}
+	r := testRunner(t, st)
+	r.closing.Store(true)
+
+	r.onAssigned(context.Background(), nil, map[string][]int32{"raw": {3, 4}})
+
+	if got := st.claimCalls.Load(); got != 0 {
+		t.Fatalf("关停中不应 Claim(epoch 不该前进),实际 %d 次", got)
+	}
+	r.mu.Lock()
+	n := len(r.hs)
+	r.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("关停中不应登记新 worker,实际 %d 个", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	r.Close(ctx) // 清理 kgo client
 }

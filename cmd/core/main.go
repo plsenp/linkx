@@ -290,7 +290,7 @@ func run(path string) error {
 	if err := entry.ShutdownColdHTTP(shutdownCtx); err != nil {
 		log.Warn("cold http shutdown", "err", err)
 	}
-	runner.Close()
+	runner.Close(shutdownCtx)
 	cancel()
 	// 等剩余子系统确实退出,避免日志先于它们打印,也避免在它们还持有
 	// producer/连接池时就 Close。WaitFirst 已经消费的那一个不会重复等。

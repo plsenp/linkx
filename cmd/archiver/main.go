@@ -14,7 +14,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -22,8 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/archive"
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/conv"
@@ -157,14 +155,11 @@ func run(path string, once bool, mode string) error {
 	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
 	if err != nil {
-		return fmt.Errorf("pg: %w", err)
+		return err
 	}
 	defer pool.Close()
-	if err := pool.Ping(rootCtx); err != nil {
-		return fmt.Errorf("pg ping: %w", err)
-	}
 
 	blob, err := archive.NewS3(rootCtx, archive.S3Config{
 		Endpoint:  cfg.ObjectStore.Endpoint,

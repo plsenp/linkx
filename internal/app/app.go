@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,10 +36,43 @@ func NewLogger(level string) *slog.Logger {
 	return log
 }
 
+// defaultPGMaxConns 是未在 DSN 里显式指定 pool_max_conns 时的连接上限。
+//
+// pgxpool 的默认值是 max(4, NumCPU)(见 pgx v5 pgxpool.ParseConfig):
+// 8 核机上只有 8 条连接。而入口进程每条消息要做 1-2 次校验查询,core 里
+// 这个池还要和 sequencer 快照、store 写入、history 共用 —— 突发时排队会
+// 把单次查询放大成几十毫秒,进而触发 Send 超时与断连放大。
+//
+// 32 是给"4-16 核、单进程"部署的折中:够扛校验热路径,又不会把 PG 的
+// max_connections 吃光。确需调整时在 DSN 里写 pool_max_conns=<n> 覆盖
+// (那是 pgxpool 原生参数,优先级高于这里)。
+const defaultPGMaxConns = 32
+
+// pgPoolConfig 解析 DSN 并按需补上连接池上限。
+//
+// 抽成纯函数是为了让"默认值/覆盖"这条规则可单测(不需要真 PG)。
+func pgPoolConfig(dsn string) (*pgxpool.Config, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	// ParseConfig 已经把 DSN 里的 pool_max_conns 应用掉了,所以这里无法
+	// 区分"没配"与"配成了默认值"。用原始 DSN 里有没有这个键来判断:
+	// 配了就以运维为准,没配就用我们的上界。
+	if !strings.Contains(dsn, "pool_max_conns") {
+		cfg.MaxConns = defaultPGMaxConns
+	}
+	return cfg, nil
+}
+
 // OpenPG 建连接池并 Ping。Ping 是必要的:pgxpool.New 是惰性的,
 // 不 Ping 的话「PG 连不上」会延迟到第一条业务查询才暴露。
 func OpenPG(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgPoolConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("pg: %w", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("pg: %w", err)
 	}

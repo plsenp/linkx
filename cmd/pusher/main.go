@@ -21,8 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 	"github.com/redis/rueidis"
 
 	"github.com/plsenp/linkx/internal/app"
@@ -65,14 +63,11 @@ func run(path string) error {
 	log := rt.Log()
 
 	// ---- PG:群成员 ----
-	pool, err := pgxpool.New(rootCtx, cfg.PGDSN)
+	pool, err := app.OpenPG(rootCtx, cfg.PGDSN)
 	if err != nil {
-		return fmt.Errorf("pg: %w", err)
+		return err
 	}
 	defer pool.Close()
-	if err := pool.Ping(rootCtx); err != nil {
-		return fmt.Errorf("pg ping: %w", err)
-	}
 
 	// ---- Redis:谁在线、在哪个网关 ----
 	//
@@ -127,13 +122,9 @@ func run(path string) error {
 	// 回执与消息走两条入路(kafka-seq / NATS)、一条出路(fanout)。
 	// NATS 连接不可用时起进程直接失败:回执是尽力而为,但「连不上还假装
 	// 在推」会让缺口无声存在。
-	nc, err := nats.Connect(cfg.NATSURL,
-		nats.Name("linkx-pusher"),
-		nats.MaxReconnects(-1),
-		nats.ReconnectWait(time.Second),
-	)
+	nc, err := app.ConnectNATS(cfg.NATSURL, "linkx-pusher")
 	if err != nil {
-		return fmt.Errorf("nats: %w", err)
+		return err
 	}
 	defer nc.Close()
 	// subject 不开放配置:发布端固定用 deliver.ReceiptSubject,订阅端若

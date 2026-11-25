@@ -333,106 +333,165 @@ func (r *Registry) Run(ctx context.Context) error {
 	}
 }
 
-// RefreshOnce 立刻续一轮期,返回处理的用户数。
+// refreshBatchSize 是一轮 DoMulti 里最多放多少个 uid 的 HEXPIRE。
+//
+// 批量只减少往返次数:命令数不变(一个 uid 一个 key),Redis 仍是单线程执行。
+// 500 是"往返次数"与"单次响应体大小"之间的折中 —— 10 万在线连接约 200 个
+// 往返,而不是 10 万次串行 RTT。
+const refreshBatchSize = 500
+
+// RefreshOnce 立刻续一轮期,返回处理的用户数(不受时间预算限制)。
 //
 // 给测试和运维用:排查「为什么推送找不到人」时想立刻确认续期路径是否正常,
 // 不必等下一个 tick。
 func (r *Registry) RefreshOnce(ctx context.Context) int {
+	return r.refreshRound(ctx, false)
+}
+
+// refreshAll 是定时路径:受 refresh 时间预算约束。
+func (r *Registry) refreshAll(ctx context.Context) { r.refreshRound(ctx, true) }
+
+// refreshRound 续一轮期(方法名避开 refresh 字段,那是续期间隔)。
+//
+// 按批 DoMulti,而不是逐 uid 一次:后者把「往返次数 × RTT」串成一条链,
+// 10 万连接在 30s 预算内可能跑不完。跑不完的后果不是"慢一点",而是随机
+// 一部分 field 在 TTL(90s)内始终没被续到 → 过期 → pusher 认为离线 →
+// 推送静默流失。所以批量在这里属于正确性,不只是优化。
+//
+// budgeted=false 时忽略预算(RefreshOnce),true 时超过 refresh 就停,
+// 剩下的留给下一轮。
+func (r *Registry) refreshRound(ctx context.Context, budgeted bool) int {
 	groups := r.snapshot()
 	if len(groups) == 0 {
 		return 0
 	}
-	var failed int
-	for uid, sids := range groups {
-		if err := r.refreshOne(ctx, uid, sids); err != nil {
-			failed++
-			r.log.Warn("presence refresh failed", "uid", uid, "err", err)
+	uids := make([]int64, 0, len(groups))
+	for uid := range groups {
+		uids = append(uids, uid)
+	}
+
+	var deadline time.Time
+	if budgeted {
+		// 一轮续期最多花 refresh 的时长,否则 Redis 慢起来会和下一轮叠在一起。
+		deadline = time.Now().Add(r.refresh)
+	}
+
+	processed, failed, deferred := 0, 0, 0
+	for start := 0; start < len(uids); start += refreshBatchSize {
+		if budgeted && time.Now().After(deadline) {
+			deferred = len(uids) - start
+			break
 		}
+		end := min(start+refreshBatchSize, len(uids))
+		ok, bad := r.refreshBatch(ctx, uids[start:end], groups)
+		processed += ok
+		failed += bad
 	}
-	if failed > 0 {
-		r.log.Warn("presence refresh completed with failures", "failed", failed, "total", len(groups))
+
+	if failed > 0 || deferred > 0 {
+		r.log.Warn("presence refresh completed",
+			"processed", processed, "failed", failed, "deferred", deferred, "total", len(groups))
 	}
-	return len(groups)
+	return processed
 }
 
-// refreshAll 按 uid 分组批量续期。
-//
-// 分组是必须的:同一次 HEXPIRE 调用只作用于一个 key(一个 uid),而一个用户
-// 可能有多个 field。批量发的意思是「一次往返续完一个用户的全部连接」,
-// 不是「一次往返续完所有人」。
-func (r *Registry) refreshAll(ctx context.Context) {
-	groups := r.snapshot()
-	if len(groups) == 0 {
-		return
-	}
-
-	// 一轮续期最多花 TTL 的 1/3,否则 Redis 慢起来会和下一轮叠在一起。
-	deadline := time.Now().Add(r.refresh)
-	failed := 0
-
-	for uid, sids := range groups {
-		if time.Now().After(deadline) {
-			r.log.Warn("presence refresh budget exhausted, deferring the rest",
-				"remaining", len(groups)-failed)
-			return
-		}
-		if err := r.refreshOne(ctx, uid, sids); err != nil {
-			failed++
-			// 同一个错误刷几十万行日志没有意义,抽样打。
-			if failed <= 3 {
-				r.log.Warn("presence refresh failed", "uid", uid, "err", err)
-			}
-		}
-	}
-	if failed > 0 {
-		r.log.Warn("presence refresh completed with failures", "failed", failed, "total", len(groups))
-	}
-}
-
-// refreshOne 续一个用户的全部 field。
+// refreshBatch 续一批 uid 的全部 field,返回成功/失败的 uid 数。
 //
 // 一次 HEXPIRE 同时做两件事:把 TTL 推后,以及修掉「有 field 但没有 TTL」的
 // 条目 —— 因为 HEXPIRE 是给传入的每个 field 设 TTL,不关心它原来有没有。
-// 所以那种「HSET 成功、HEXPIRE 没执行」的中间态在下一次续期就自动消失了,
-// 不需要单独处理。
+// 所以那种「HSET 成功、HEXPIRE 没执行」的中间态在下一次续期就自动消失了。
 //
 // 只剩一种情况 HEXPIRE 修不了:返回 -2 表示 field 或 key 根本不存在
-// (Redis 重启、被驱逐、进程在 HSET 之前就死了)。这时要连值一起补写。
-func (r *Registry) refreshOne(ctx context.Context, uid int64, sids []string) error {
-	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
+// (Redis 重启、被驱逐、进程在 HSET 之前就死了)。这些交给 rewriteMissing。
+func (r *Registry) refreshBatch(ctx context.Context, uids []int64, groups map[int64][]string) (ok, failed int) {
+	bctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
 
-	key := r.key(uid)
-	ttls, err := r.rdb.Do(ctx,
-		r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).Fields().Numfields(int64(len(sids))).Field(sids...).Build(),
-	).AsIntSlice()
-	if err != nil {
-		return err
+	cmds := make([]rueidis.Completed, len(uids))
+	for i, uid := range uids {
+		sids := groups[uid]
+		cmds[i] = r.rdb.B().Hexpire().Key(r.key(uid)).Seconds(r.ttlSec).
+			Fields().Numfields(int64(len(sids))).Field(sids...).Build()
 	}
 
-	var missing []string
-	for i, ttl := range ttls {
-		if ttl == -2 {
-			missing = append(missing, sids[i])
+	var missing map[int64][]string
+	for i, res := range r.rdb.DoMulti(bctx, cmds...) {
+		uid := uids[i]
+		ttls, err := res.AsIntSlice()
+		if err != nil {
+			failed++
+			if failed <= 3 { // 同因错误刷屏没有意义,抽样打
+				r.log.Warn("presence refresh failed", "uid", uid, "err", err)
+			}
+			continue
+		}
+		if len(ttls) != len(groups[uid]) {
+			failed++
+			if failed <= 3 {
+				r.log.Warn("presence refresh returned wrong field count",
+					"uid", uid, "got", len(ttls), "want", len(groups[uid]))
+			}
+			continue
+		}
+		for j, ttl := range ttls {
+			if ttl == -2 {
+				if missing == nil {
+					missing = make(map[int64][]string, 1)
+				}
+				missing[uid] = append(missing[uid], groups[uid][j])
+			}
+		}
+		ok++
+	}
+
+	if len(missing) > 0 {
+		if err := r.rewriteMissing(ctx, missing); err != nil {
+			failed += len(missing)
+			r.log.Warn("presence rewrite missing fields failed", "uids", len(missing), "err", err)
 		}
 	}
-	if len(missing) == 0 {
+	return ok, failed
+}
+
+// rewriteMissing 把 HEXPIRE 报 -2 的 field 连值一起补写。
+//
+// 补写前必须复查本地账本:groups 是"一轮开始时"的快照,可能已经过期 ——
+// 在快照与补写之间,连接可能已经关闭并 Unregister(删了 field 与账本)。
+// 不看账本就补写会把一条已注销的连接重新写回 Redis(幽灵在线,最长 TTL
+// 后才消失),让 pusher 往一个已经没有会话的网关反复发 RPC、Offline 虚高。
+func (r *Registry) rewriteMissing(ctx context.Context, missing map[int64][]string) error {
+	wctx, cancel := context.WithTimeout(ctx, r.opTimeout)
+	defer cancel()
+
+	var cmds []rueidis.Completed
+	rewritten := 0
+	for uid, sids := range missing {
+		live := make([]string, 0, len(sids))
+		for _, sid := range sids {
+			if r.stillTracked(uid, sid) {
+				live = append(live, sid)
+			}
+		}
+		if len(live) == 0 {
+			continue
+		}
+		key := r.key(uid)
+		for _, sid := range live {
+			cmds = append(cmds, r.rdb.B().Hset().Key(key).FieldValue().FieldValue(sid, r.gw).Build())
+		}
+		cmds = append(cmds, r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).
+			Fields().Numfields(int64(len(live))).Field(live...).Build())
+		rewritten += len(live)
+	}
+	if len(cmds) == 0 {
 		return nil
 	}
-
-	cmds := make([]rueidis.Completed, 0, len(missing)+1)
-	for _, sid := range missing {
-		cmds = append(cmds, r.rdb.B().Hset().Key(key).FieldValue().FieldValue(sid, r.gw).Build())
-	}
-	cmds = append(cmds, r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).
-		Fields().Numfields(int64(len(missing))).Field(missing...).Build())
-
-	for _, res := range r.rdb.DoMulti(ctx, cmds...) {
+	for _, res := range r.rdb.DoMulti(wctx, cmds...) {
 		if err := res.Error(); err != nil {
-			return fmt.Errorf("presence: rewrite %d missing fields for uid %d: %w", len(missing), uid, err)
+			return fmt.Errorf("presence: rewrite %d missing fields: %w", rewritten, err)
 		}
 	}
-	r.log.Info("presence rewrote missing fields", "uid", uid, "fields", len(missing))
+	r.log.Info("presence rewrote missing fields", "fields", rewritten)
 	return nil
 }
 
@@ -450,6 +509,17 @@ func (r *Registry) untrack(uid int64, sid string) {
 	r.mu.Lock()
 	delete(r.local, sessKey{uid: uid, sid: sid})
 	r.mu.Unlock()
+}
+
+// stillTracked 表示这条连接是否还在本地账本里。
+//
+// 续期的补写路径用它复查快照是否已过期:账本里没有的 (uid,sid) 说明连接
+// 已经关闭并注销过,绝不能把它重新写回 Redis。
+func (r *Registry) stillTracked(uid int64, sid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.local[sessKey{uid: uid, sid: sid}]
+	return ok
 }
 
 // snapshot 把本地账本按 uid 归组。返回的是副本,续期时不持锁 ——

@@ -2,6 +2,7 @@ package pushclient
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/plsenp/linkx/internal/seqmsg"
@@ -138,5 +141,74 @@ func TestPushSeparatesGateways(t *testing.T) {
 	cli.mu.Unlock()
 	if n != 2 {
 		t.Fatalf("pooled %d conns, want 2", n)
+	}
+}
+
+// shouldDropConn 的分类是"故障放大"与"不放大"的分界,逐档钉住。
+func TestShouldDropConn(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"网关不可达", status.Error(codes.Unavailable, "connection refused"), true},
+		{"连接被对端关闭", status.Error(codes.Unavailable, "transport is closing"), true},
+		{"单次超时", status.Error(codes.DeadlineExceeded, "push timeout"), false},
+		{"调用方取消", status.Error(codes.Canceled, "context canceled"), false},
+		{"限流", status.Error(codes.ResourceExhausted, "too many requests"), false},
+		{"业务错误", status.Error(codes.InvalidArgument, "payload too large"), false},
+		{"普通错误", errors.New("boom"), false},
+	}
+	for _, c := range cases {
+		if got := shouldDropConn(c.err); got != c.want {
+			t.Errorf("%s: shouldDropConn = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// pushErrCli 是可控失败的 GatewayPushServiceClient。
+type pushErrCli struct{ err error }
+
+func (c pushErrCli) Push(context.Context, *gatewayv1.PushRequest, ...grpc.CallOption) (*gatewayv1.PushResponse, error) {
+	return nil, c.err
+}
+
+// 超时/取消不能丢弃共享连接:pusher 的消息消费与回执回调并发用同一个
+// Client,一次慢调用若关掉连接,同网关其他在途推送会陪葬。
+func TestPushKeepsConnOnTimeout(t *testing.T) {
+	cli := New(testLogger())
+	t.Cleanup(cli.Close)
+
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	cli.conns["gw1"] = &entry{conn: conn, cli: pushErrCli{err: status.Error(codes.DeadlineExceeded, "push timeout")}}
+
+	if _, err := cli.Push(context.Background(), "gw1", seqmsg.Message{Conv: "g:1", Seq: 1}, []int64{7}); err == nil {
+		t.Fatal("Push 应返回错误")
+	}
+	if cli.conns["gw1"] == nil {
+		t.Fatal("DeadlineExceeded 不该丢弃池化连接")
+	}
+}
+
+// 连接级失败必须丢弃:否则 gRPC 的重连退避会把一次网关故障放大成长达
+// 数分钟的投递失败窗口(HANDOVER §10 记录的实测事故)。
+func TestPushDropsConnOnUnavailable(t *testing.T) {
+	cli := New(testLogger())
+	t.Cleanup(cli.Close)
+
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	cli.conns["gw1"] = &entry{conn: conn, cli: pushErrCli{err: status.Error(codes.Unavailable, "connection refused")}}
+
+	if _, err := cli.Push(context.Background(), "gw1", seqmsg.Message{Conv: "g:1", Seq: 1}, []int64{7}); err == nil {
+		t.Fatal("Push 应返回错误")
+	}
+	if cli.conns["gw1"] != nil {
+		t.Fatal("Unavailable 必须丢弃池化连接,否则下次推送仍撞在重连退避窗口里")
 	}
 }

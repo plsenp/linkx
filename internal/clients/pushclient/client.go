@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/plsenp/linkx/internal/pusher"
 	"github.com/plsenp/linkx/internal/seqmsg"
@@ -99,12 +101,17 @@ func (c *Client) Push(ctx context.Context, gateway string, m seqmsg.Message, uid
 		Uids: uids,
 	})
 	if err != nil {
-		// 传输层失败,丢掉这条池化连接。不丢的话,gRPC 的重连退避会把一次
-		// 网关故障放大成一个持续的投递失败窗口:退避期间所有推送 fail-fast
-		// 失败,哪怕网关早就恢复了 —— 多网关端到端里实测,重启后的两条消息
-		// 都撞在退避窗口里白白丢掉。丢掉它,下一条推送重新拨号,网关已恢复
-		// 时立即成功;丢失窗口收敛为网关真实不可达的那一段。
-		c.drop(gateway, e)
+		// 只有"连接本身不可用"才丢弃池化连接:不丢的话,gRPC 的重连退避会把
+		// 一次网关故障放大成一个持续的投递失败窗口 —— 多网关端到端里实测,
+		// 网关重启后的两条消息都撞在退避窗口里白白丢掉。丢掉它,下一条推送
+		// 重新拨号,丢失窗口收敛为网关真实不可达的那一段(见 HANDOVER §10)。
+		//
+		// 但超时/取消不是连接故障:网关只是慢,或调用方(可能是回执回调与
+		// 消息消费两条并发路径之一)先放弃了。关掉共享连接会把一次慢调用
+		// 放大成该网关所有在途推送失败 —— 这是比一次超时更糟的结果。
+		if shouldDropConn(err) {
+			c.drop(gateway, e)
+		}
 		return pusher.Result{}, fmt.Errorf("pushclient: %s: %w", gateway, err)
 	}
 	return pusher.Result{
@@ -112,6 +119,20 @@ func (c *Client) Push(ctx context.Context, gateway string, m seqmsg.Message, uid
 		Failed:    resp.GetFailed(),
 		Offline:   resp.GetOffline(),
 	}, nil
+}
+
+// shouldDropConn 判断一次 Push 失败是否说明池化连接本身已经不可用。
+//
+// gRPC 把"连接不可用"统一成 Unavailable:对端关闭、地址变化、握手失败、
+// 连接进入重连退避都是这一档。其余错误码都与连接健康无关:
+//
+//	DeadlineExceeded / Canceled  网关只是慢,或调用方放弃
+//	ResourceExhausted            限流
+//	InvalidArgument 等           业务语义错误
+//
+// 把这些也当成连接故障,会把一次慢调用变成同网关全部在途推送失败。
+func shouldDropConn(err error) bool {
+	return status.Code(err) == codes.Unavailable
 }
 
 // drop 只在这条连接还是登记的那条时才丢弃:并发推送可能已经换了新连接。

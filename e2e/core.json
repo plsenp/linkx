@@ -130,7 +130,8 @@
           "*"
         ],
         "allow": [
-          "/linkx.ingress.v1.IngressService/SendAsService"
+          "/linkx.ingress.v1.IngressService/SendAsService",
+          "/linkx.ingress.v1.IngressService/Revoke"
         ]
       }
     }

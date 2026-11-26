@@ -156,6 +156,8 @@ class _LinkxDemoPageState extends State<LinkxDemoPage> {
         _log('Cursor conv=$conv last=$lastSeq max=$maxSeq');
       case RevokedEvent(:final conv, :final targetSeq, :final revokeSeq):
         _log('Revoked conv=$conv target=$targetSeq by=$revokeSeq');
+      case ReadAckedEvent(:final conv, :final lastSeq):
+        _log('ReadAcked conv=$conv last=$lastSeq');
       case ErrorEvent(:final code, :final msg):
         _log('Error code=$code msg=$msg');
       case KickedEvent(:final reason):
@@ -166,8 +168,13 @@ class _LinkxDemoPageState extends State<LinkxDemoPage> {
         _ready = false;
       case HistoryRequestedEvent(:final conv, :final fromSeq):
         _log('HistoryRequested conv=$conv from=$fromSeq');
+      case HistoryPageEvent(:final conv, :final records, :final hasMore):
+        _log('HistoryPage conv=$conv records=${records.length} more=$hasMore');
       case UnknownEvent(:final field):
         _log('UnknownEvent(field=$field)');
+      default:
+        // 新增事件没来得及适配时只记日志,不让 demo 编译失败。
+        _log('Event ${event.runtimeType}');
     }
     if (mounted) setState(() {});
   }

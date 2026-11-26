@@ -16,6 +16,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:linkx/linkx.dart';
 
 import 'debug_demo.dart';
@@ -67,13 +68,20 @@ class ChatMessage {
     required this.sender,
     required this.ts,
     required this.text,
+    this.content,
     required this.mine,
   });
 
   final int seq;
   final int sender;
   final int ts;
+
+  /// 纯文本内容,或非文本消息的占位摘要(列表/搜索用)。
   final String text;
+
+  /// 解码后的完整内容。为 null 时(旧消息/解码失败)只能显示 [text]。
+  /// 卡片/图片等需要结构化渲染的消息靠它。
+  final LinkxContentData? content;
   final bool mine;
 }
 
@@ -234,15 +242,16 @@ class ImSession extends ChangeNotifier {
     if (event.conv != conv || event.seq <= 0) return;
     // 简单 IM 只渲染普通消息;conv_event/revoke 等留给完整业务处理。
     if (event.kind.isNotEmpty && event.kind != 'message') return;
-    final text = LinkxContent.tryDecodeText(event.payload);
-    if (text == null) return;
+    // 完整解码:文本/卡片/图片都进来,未知类型显示占位而不是静默丢弃。
+    final content = LinkxContent.decode(event.payload);
     if (!_seenSeq.add(event.seq)) return;
     _messages.add(
       ChatMessage(
         seq: event.seq,
         sender: event.sender,
         ts: event.ts,
-        text: text,
+        text: _summaryOf(content),
+        content: content,
         mine: event.sender == participant.uid,
       ),
     );
@@ -565,7 +574,7 @@ class _ChatPaneState extends State<ChatPane> {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 8),
                       itemCount: messages.length,
-                      itemBuilder: (context, index) => _MessageBubble(
+                      itemBuilder: (context, index) => MessageBubble(
                         message: messages[index],
                       ),
                     ),
@@ -669,8 +678,104 @@ class _StatusBar extends StatelessWidget {
       };
 }
 
-class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+/// 把结构化内容渲染成气泡正文。
+class _BubbleBody extends StatelessWidget {
+  const _BubbleBody({required this.message});
+  final ChatMessage message;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = message.content;
+    return switch (content) {
+      CardContent(:final card) => _CardView(card: card),
+      TextContent(:final text) =>
+        Text(text, style: const TextStyle(fontSize: 15)),
+      ImageContent(:final url) =>
+        Text('[图片] ${_shortUrl(url)}', style: const TextStyle(fontSize: 14)),
+      FileContent(:final name) => Text('[文件] ${name.isEmpty ? '未命名' : name}',
+          style: const TextStyle(fontSize: 14)),
+      UnknownContent() => const Text('[当前版本不支持的消息类型]',
+          style: TextStyle(fontSize: 14, fontStyle: FontStyle.italic)),
+      null => Text(message.text, style: const TextStyle(fontSize: 15)),
+    };
+  }
+
+  static String _shortUrl(String url) =>
+      url.length <= 40 ? url : '${url.substring(0, 37)}…';
+}
+
+/// 卡片渲染:标题 + 描述 + 动作按钮。
+///
+/// 点击按钮把链接复制到剪贴板(demo 不引 url_launcher:示例里能拿到深链就
+/// 够了,真实 App 换成打开系统浏览器)。
+class _CardView extends StatelessWidget {
+  const _CardView({required this.card});
+  final LinkxCard card;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 180),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (card.title.isNotEmpty)
+            Text(card.title,
+                style:
+                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+          if (card.desc.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(card.desc, style: const TextStyle(fontSize: 13)),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final action in card.actions)
+                OutlinedButton(
+                  key: Key('card-action-${action.text}'),
+                  onPressed: () => _copyLink(
+                      context, action.url.isEmpty ? card.url : action.url),
+                  child: Text(action.text.isEmpty ? '打开' : action.text),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _copyLink(BuildContext context, String url) {
+    if (url.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: url));
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text('链接已复制: $url')),
+    );
+  }
+}
+
+/// 列表/搜索用的纯文本摘要。
+String _summaryOf(LinkxContentData content) => switch (content) {
+      TextContent(:final text) => text,
+      CardContent(:final card) =>
+        card.title.isEmpty ? '[卡片]' : '[卡片] ${card.title}',
+      ImageContent() => '[图片]',
+      FileContent(:final name) => '[文件]${name.isEmpty ? '' : ' $name'}',
+      UnknownContent() => '[当前版本不支持]',
+    };
+
+/// 一条消息的气泡。按内容类型渲染:文本/卡片/图片占位/未知占位。
+///
+/// 公开成独立 widget 是为了能在 widget test 里单独泵它 —— 完整 App 需要
+/// 真连接才能出消息,卡片渲染的回归不该依赖那个。
+class MessageBubble extends StatelessWidget {
+  const MessageBubble({super.key, required this.message});
 
   final ChatMessage message;
 
@@ -711,7 +816,7 @@ class _MessageBubble extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 2),
-            Text(message.text, style: const TextStyle(fontSize: 15)),
+            _BubbleBody(message: message),
             const SizedBox(height: 2),
             Text(
               '#${message.seq} · ${_time(message.ts)}',

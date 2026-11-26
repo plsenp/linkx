@@ -31,6 +31,12 @@ const (
 	// 丢了由 GetReads 拉取兜底,塞进消息流反而会让 seq 被高频的上报打爆。
 	// 所以它的 Seq 恒为 0,客户端按 kind 分支,不看序号。
 	KindReadReceipt = "read"
+	// KindCardUpdate 标记一条卡片状态更新记录。它的 body 是
+	// linkx.msg.v1.CardUpdate,由 ingress 构造(业务系统调 UpdateCardState)。
+	//
+	// 与 revoke 同一套哲学:追加记录、不改原消息。客户端按 target_seq 找到
+	// 卡片、revision 更大才应用 —— 离线重连拉历史即可对齐状态。
+	KindCardUpdate = "card_update"
 )
 
 // ReceiptSubject 是已读回执事件的 NATS subject。

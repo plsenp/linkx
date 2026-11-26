@@ -91,7 +91,8 @@
         ],
         "allow": [
           "/linkx.ingress.v1.IngressService/SendAsService",
-          "/linkx.ingress.v1.IngressService/Revoke"
+          "/linkx.ingress.v1.IngressService/Revoke",
+          "/linkx.ingress.v1.IngressService/UpdateCardState"
         ]
       }
     }

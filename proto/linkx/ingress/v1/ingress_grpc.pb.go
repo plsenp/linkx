@@ -28,10 +28,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	IngressService_Send_FullMethodName          = "/linkx.ingress.v1.IngressService/Send"
-	IngressService_Revoke_FullMethodName        = "/linkx.ingress.v1.IngressService/Revoke"
-	IngressService_AdminRevoke_FullMethodName   = "/linkx.ingress.v1.IngressService/AdminRevoke"
-	IngressService_SendAsService_FullMethodName = "/linkx.ingress.v1.IngressService/SendAsService"
+	IngressService_Send_FullMethodName            = "/linkx.ingress.v1.IngressService/Send"
+	IngressService_Revoke_FullMethodName          = "/linkx.ingress.v1.IngressService/Revoke"
+	IngressService_AdminRevoke_FullMethodName     = "/linkx.ingress.v1.IngressService/AdminRevoke"
+	IngressService_SendAsService_FullMethodName   = "/linkx.ingress.v1.IngressService/SendAsService"
+	IngressService_UpdateCardState_FullMethodName = "/linkx.ingress.v1.IngressService/UpdateCardState"
 )
 
 // IngressServiceClient is the client API for IngressService service.
@@ -76,6 +77,15 @@ type IngressServiceClient interface {
 	//
 	// 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
 	SendAsService(ctx context.Context, in *SendAsServiceRequest, opts ...grpc.CallOption) (*SendAsServiceResponse, error)
+	// UpdateCardState 由业务调用方(OA)调用:追加一条 kind="card_update" 记录,
+	// 把卡片处理状态写进消息流(原卡片消息一个字都不改,与撤回同一套哲学)。
+	//
+	// 权限:调用方必须以服务身份通过 caller 鉴权且绑定 uid,该 uid 必须等于
+	// 被更新卡片的发送者(bot);content 白名单需含 "card_update"(或 "*")。
+	//
+	// 幂等:cmid 相同重复调用返回首次的 seq(dup=true);状态版本 revision
+	// 由业务系统保证单调,linkx 不额外维护卡片状态表。
+	UpdateCardState(ctx context.Context, in *UpdateCardStateRequest, opts ...grpc.CallOption) (*UpdateCardStateResponse, error)
 }
 
 type ingressServiceClient struct {
@@ -126,6 +136,16 @@ func (c *ingressServiceClient) SendAsService(ctx context.Context, in *SendAsServ
 	return out, nil
 }
 
+func (c *ingressServiceClient) UpdateCardState(ctx context.Context, in *UpdateCardStateRequest, opts ...grpc.CallOption) (*UpdateCardStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateCardStateResponse)
+	err := c.cc.Invoke(ctx, IngressService_UpdateCardState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // IngressServiceServer is the server API for IngressService service.
 // All implementations must embed UnimplementedIngressServiceServer
 // for forward compatibility.
@@ -168,6 +188,15 @@ type IngressServiceServer interface {
 	//
 	// 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
 	SendAsService(context.Context, *SendAsServiceRequest) (*SendAsServiceResponse, error)
+	// UpdateCardState 由业务调用方(OA)调用:追加一条 kind="card_update" 记录,
+	// 把卡片处理状态写进消息流(原卡片消息一个字都不改,与撤回同一套哲学)。
+	//
+	// 权限:调用方必须以服务身份通过 caller 鉴权且绑定 uid,该 uid 必须等于
+	// 被更新卡片的发送者(bot);content 白名单需含 "card_update"(或 "*")。
+	//
+	// 幂等:cmid 相同重复调用返回首次的 seq(dup=true);状态版本 revision
+	// 由业务系统保证单调,linkx 不额外维护卡片状态表。
+	UpdateCardState(context.Context, *UpdateCardStateRequest) (*UpdateCardStateResponse, error)
 	mustEmbedUnimplementedIngressServiceServer()
 }
 
@@ -189,6 +218,9 @@ func (UnimplementedIngressServiceServer) AdminRevoke(context.Context, *AdminRevo
 }
 func (UnimplementedIngressServiceServer) SendAsService(context.Context, *SendAsServiceRequest) (*SendAsServiceResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SendAsService not implemented")
+}
+func (UnimplementedIngressServiceServer) UpdateCardState(context.Context, *UpdateCardStateRequest) (*UpdateCardStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateCardState not implemented")
 }
 func (UnimplementedIngressServiceServer) mustEmbedUnimplementedIngressServiceServer() {}
 func (UnimplementedIngressServiceServer) testEmbeddedByValue()                        {}
@@ -283,6 +315,24 @@ func _IngressService_SendAsService_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _IngressService_UpdateCardState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateCardStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IngressServiceServer).UpdateCardState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: IngressService_UpdateCardState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IngressServiceServer).UpdateCardState(ctx, req.(*UpdateCardStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // IngressService_ServiceDesc is the grpc.ServiceDesc for IngressService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -305,6 +355,10 @@ var IngressService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SendAsService",
 			Handler:    _IngressService_SendAsService_Handler,
+		},
+		{
+			MethodName: "UpdateCardState",
+			Handler:    _IngressService_UpdateCardState_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

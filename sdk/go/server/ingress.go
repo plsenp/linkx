@@ -44,3 +44,25 @@ func (c *Client) Revoke(ctx context.Context, req *ingressv1.RevokeRequest) (*ing
 		return nil, fmt.Errorf("linkx/server: Revoke 返回了未识别的结果类型 %T", result)
 	}
 }
+
+// UpdateCardState 追加一条卡片状态更新记录(业务系统调用)。
+//
+// 原卡片消息不会被改写:linkx 用「追加记录」表达状态变化(与撤回同一套
+// 哲学),客户端按 target_seq 找到卡片、revision 更大才应用。
+//
+// caller 必须是卡片发送者(bot)本人:服务端会校验调用方绑定 uid 与卡片
+// 发送者一致,所以 oax 的 caller 配置必须是 bot 的 uid。
+func (c *Client) UpdateCardState(ctx context.Context, req *ingressv1.UpdateCardStateRequest) (*ingressv1.SendAck, error) {
+	resp, err := c.ingress.UpdateCardState(ctx, req)
+	if err != nil {
+		return nil, wrapRPC("IngressService.UpdateCardState", err)
+	}
+	switch result := resp.GetResult().(type) {
+	case *ingressv1.UpdateCardStateResponse_Ok:
+		return result.Ok, nil
+	case *ingressv1.UpdateCardStateResponse_Error:
+		return nil, &BusinessError{Code: result.Error.GetCode(), Message: result.Error.GetMsg()}
+	default:
+		return nil, fmt.Errorf("linkx/server: UpdateCardState 返回了未识别的结果类型 %T", result)
+	}
+}

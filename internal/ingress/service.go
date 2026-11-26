@@ -95,6 +95,8 @@ type ServiceConfig struct {
 	// AdminRevokePolicy 为 nil 时 AdminRevoke 返回 Unimplemented:
 	// 没接管理后台的部署不该有一条能用的删消息接口。
 	AdminRevokePolicy AdminRevokePolicy
+	// CardUpdatePolicy 判定卡片状态更新能不能发生;nil 表示不校验(本地联调)。
+	CardUpdatePolicy CardUpdatePolicy
 	SendTimeout       time.Duration // 等 seq 的上限,默认 5s
 	Logger            *slog.Logger
 }
@@ -110,6 +112,7 @@ type Service struct {
 	v       Validator
 	rp      RevokePolicy
 	arp     AdminRevokePolicy
+	cup     CardUpdatePolicy
 	timeout time.Duration
 	log     *slog.Logger
 }
@@ -126,6 +129,7 @@ func NewService(cfg ServiceConfig) *Service {
 		v:       cfg.Validator,
 		rp:      cfg.RevokePolicy,
 		arp:     cfg.AdminRevokePolicy,
+		cup:     cfg.CardUpdatePolicy,
 		timeout: cfg.SendTimeout,
 		log:     cfg.Logger,
 	}
@@ -221,6 +225,76 @@ func (s *Service) Revoke(ctx context.Context, req *ingressv1.RevokeRequest) (*in
 		return nil, err
 	}
 	return &ingressv1.RevokeResponse{Result: &ingressv1.RevokeResponse_Ok{Ok: ack}}, nil
+}
+
+// UpdateCardState 把卡片处理状态写回消息流(追加一条 kind="card_update")。
+//
+// 权限两道:
+//  1. caller 白名单(方法级):只有业务服务配了这条 RPC 才能调;
+//  2. 这里再校验 caller 的绑定 uid 必须等于卡片发送者 —— 一个服务只能更新
+//     自己 bot 发出的卡片,不能改别人的。
+//
+// validation 关闭时(本地联调)没有 caller 身份,跳过第 2 道,与 Revoke 一致。
+func (s *Service) UpdateCardState(ctx context.Context, req *ingressv1.UpdateCardStateRequest) (*ingressv1.UpdateCardStateResponse, error) {
+	// 参数再挡一次(服务可能被别的调用方直接用)。
+	if req.GetConv() == "" || req.GetTargetSeq() <= 0 || req.GetCardId() == "" || req.GetCmid() == "" {
+		return nil, status.Error(codes.InvalidArgument, "conv, target_seq, card_id and cmid are required")
+	}
+
+	// 第一步:判定目标消息。必须存在、是用户消息、且是 card_id 一致的卡片。
+	tgt := CardTarget{Seq: req.GetTargetSeq(), Sender: req.GetUpdatedBy()}
+	if s.cup != nil {
+		t, err := s.cup.Check(ctx, req)
+		if err != nil {
+			var rej *BusiRejection
+			if errors.As(err, &rej) {
+				return &ingressv1.UpdateCardStateResponse{
+					Result: &ingressv1.UpdateCardStateResponse_Error{
+						Error: &ingressv1.BusiError{Code: rej.Code, Msg: rej.Msg},
+					},
+				}, nil
+			}
+			return nil, status.Errorf(codes.Unavailable, "update card state: %v", err)
+		}
+		tgt = t
+	}
+
+	// 第二步:权限 —— caller 只能更新自己发出的卡片。
+	if id, ok := caller.FromContext(ctx); ok {
+		if id.UID <= 0 || id.UID != tgt.Sender {
+			return nil, status.Error(codes.PermissionDenied, "caller may only update cards sent by itself")
+		}
+		if !id.AllowsContent(deliver.KindCardUpdate) {
+			return nil, status.Error(codes.PermissionDenied, "caller may not write card_update")
+		}
+	}
+
+	// 第三步:构造正文并投递。revision 由业务系统保证单调,linkx 不做状态表。
+	body, err := proto.Marshal(&msgv1.CardUpdate{
+		TargetSeq:   tgt.Seq,
+		CardId:      req.GetCardId(),
+		Revision:    req.GetRevision(),
+		State:       req.GetState(),
+		Payload:     req.GetPayload(),
+		UpdatedBy:   req.GetUpdatedBy(),
+		UpdatedAtMs: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "marshal card_update: %v", err)
+	}
+	ack, err := s.deliver(ctx, deliver.Outbound{
+		Kind:   deliver.KindCardUpdate,
+		Conv:   req.GetConv(),
+		Sender: strconv.FormatInt(tgt.Sender, 10),
+		Cmid:   req.GetCmid(),
+		Body:   body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ingressv1.UpdateCardStateResponse{
+		Result: &ingressv1.UpdateCardStateResponse_Ok{Ok: ack},
+	}, nil
 }
 
 // AdminRevoke 移除一条被举报或审核漏掉的消息。

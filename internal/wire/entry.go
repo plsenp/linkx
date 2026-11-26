@@ -124,6 +124,7 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 	// 只在本地联调时用。
 	validator := ingress.Validator(ingress.Chain{&ingress.ContentRules{}})
 	var revokePolicy ingress.RevokePolicy
+	var cardUpdatePolicy ingress.CardUpdatePolicy
 	if cfg.Validation.On() {
 		validator = ingress.Chain{
 			ingress.NewRules(ingress.RulesConfig{Status: e.convStore}),
@@ -132,6 +133,10 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		revokePolicy = ingress.NewRevokeRules(ingress.RevokeRulesConfig{
 			Targets: e.msgStore,
 			Window:  cfg.RevokeWindow,
+		})
+		// 卡片状态更新:目标必须是一条已落库的卡片消息。
+		cardUpdatePolicy = ingress.NewCardUpdateRules(ingress.CardUpdateRulesConfig{
+			Targets: e.msgStore,
 		})
 	} else {
 		// 关掉校验等于「任何持有有效 token 的用户都能往任意会话发消息」。
@@ -161,6 +166,7 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		Validator:         validator,
 		RevokePolicy:      revokePolicy,
 		AdminRevokePolicy: adminRevoke,
+		CardUpdatePolicy:  cardUpdatePolicy,
 		SendTimeout:       cfg.SendTimeout,
 		Logger:            log,
 	}))

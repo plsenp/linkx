@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+// 卡片状态更新记录。
+//
+// 它是一条**追加记录**(kind="card_update"),不改写原卡片消息 —— 与撤回同一套
+// 哲学:消息是"发生过的事实",卡片状态是"新的事实",用新 seq 表达。这样:
+//   - 归档对象(不可变)不需要回写;
+//   - 多端/离线重连靠历史即可对齐状态,不需要服务端加"卡片状态表";
+//   - 客户端按 target_seq 找到卡片,revision 更大才更新。
+package linkx.msg.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/msg/v1;msgv1";
+
+// CardState 是卡片处理状态。业务系统定义语义,linkx 只透传。
+enum CardState {
+  CARD_STATE_UNSPECIFIED = 0;
+  // 待处理(卡片的初始状态,通常不需要显式推送)。
+  CARD_STATE_PENDING = 1;
+  // 已同意/已通过。
+  CARD_STATE_APPROVED = 2;
+  // 已拒绝。
+  CARD_STATE_REJECTED = 3;
+  // 已被他人处理(抢占失败):客户端置灰「已由他人处理」。
+  CARD_STATE_CLAIMED_BY_OTHER = 4;
+  // 已失效(流程撤回/任务取消)。
+  CARD_STATE_INVALIDATED = 5;
+}
+
+// CardUpdate 是 kind="card_update" 的消息体。
+message CardUpdate {
+  // 被更新的卡片消息 seq。
+  int64 target_seq = 1;
+  // 卡片业务 id(与 Content.card.card_id 一致)。
+  string card_id = 2;
+  // 状态版本,必须大于该卡片已知的 revision 才生效。
+  int64 revision = 3;
+  // 新状态。
+  CardState state = 4;
+  // 业务增量/替换载荷(业务系统定义)。
+  bytes payload = 5;
+  // 触发人(如审批人 linkx uid;系统更新填 0)。
+  int64 updated_by = 6;
+  // 更新时间(Unix 毫秒)。
+  int64 updated_at_ms = 7;
+}

@@ -11,6 +11,8 @@ syntax = "proto3";
 
 package linkx.ingress.v1;
 
+import "linkx/msg/v1/card.proto";
+
 option go_package = "github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1";
 
 // SendRequest 是网关已经完成认证后转交的上行消息。
@@ -206,4 +208,42 @@ service IngressService {
   //
   // 失败语义同 Send:gRPC status 可重试(cmid 幂等),Response.error 不可重试。
   rpc SendAsService(SendAsServiceRequest) returns (SendAsServiceResponse);
+
+  // UpdateCardState 由业务调用方(OA)调用:追加一条 kind="card_update" 记录,
+  // 把卡片处理状态写进消息流(原卡片消息一个字都不改,与撤回同一套哲学)。
+  //
+  // 权限:调用方必须以服务身份通过 caller 鉴权且绑定 uid,该 uid 必须等于
+  // 被更新卡片的发送者(bot);content 白名单需含 "card_update"(或 "*")。
+  //
+  // 幂等:cmid 相同重复调用返回首次的 seq(dup=true);状态版本 revision
+  // 由业务系统保证单调,linkx 不额外维护卡片状态表。
+  rpc UpdateCardState(UpdateCardStateRequest) returns (UpdateCardStateResponse);
+}
+
+// UpdateCardStateRequest 由业务系统发起:把卡片处理状态写回消息流。
+message UpdateCardStateRequest {
+  // 卡片所在的会话。
+  string conv = 1;
+  // 被更新的卡片消息 seq。
+  int64 target_seq = 2;
+  // 卡片业务 id(与 Content.card.card_id 一致)。
+  string card_id = 3;
+  // 状态版本,由业务系统保证单调递增;客户端按它决定是否应用。
+  int64 revision = 4;
+  // 新状态。
+  linkx.msg.v1.CardState state = 5;
+  // 业务增量载荷。
+  bytes payload = 6;
+  // 触发人(审批人 linkx uid;系统更新填 0)。
+  int64 updated_by = 7;
+  // 幂等键(业务生成,重试必须相同)。
+  string cmid = 8;
+}
+
+message UpdateCardStateResponse {
+  oneof result {
+    // 复用 SendAck:返回这条 card_update 记录的 seq。
+    SendAck ok = 1;
+    BusiError error = 2;
+  }
 }

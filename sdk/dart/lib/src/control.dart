@@ -1046,6 +1046,92 @@ class LinkxCard {
   final String cardId;
 }
 
+/// 卡片处理状态(linkx.msg.v1.CardState)。
+enum LinkxCardState {
+  unspecified,
+  pending,
+  approved,
+  rejected,
+  claimedByOther,
+  invalidated,
+}
+
+/// 卡片状态更新记录(kind="card_update" 的消息体)。
+///
+/// 它是一条**追加记录**,不修改原卡片消息:客户端按 targetSeq 找到卡片,
+/// revision 更大才应用。离线重连拉历史时同样适用。
+class LinkxCardUpdate {
+  const LinkxCardUpdate({
+    required this.targetSeq,
+    required this.cardId,
+    required this.revision,
+    required this.state,
+    this.payload,
+    this.updatedBy = 0,
+    this.updatedAtMs = 0,
+  });
+
+  final int targetSeq;
+  final String cardId;
+  final int revision;
+  final LinkxCardState state;
+  final Uint8List? payload;
+  final int updatedBy;
+  final int updatedAtMs;
+}
+
+/// 解码 kind="card_update" 的消息正文。
+///
+/// 只有服务端会写这种记录(业务系统调 IngressService.UpdateCardState),
+/// 客户端只读。
+LinkxCardUpdate decodeCardUpdate(List<int> bytes) {
+  final r = _Reader(bytes);
+  var targetSeq = 0;
+  var cardId = '';
+  var revision = 0;
+  var state = 0;
+  Uint8List? payload;
+  var updatedBy = 0;
+  var updatedAtMs = 0;
+  while (!r.done) {
+    final key = r.varint();
+    final field = key >> 3;
+    final wire = key & 7;
+    switch (field) {
+      case 1:
+        targetSeq = r.varint();
+      case 2:
+        cardId = utf8.decode(r.bytes(), allowMalformed: true);
+      case 3:
+        revision = r.varint();
+      case 4:
+        state = r.varint();
+      case 5:
+        payload = r.bytes();
+      case 6:
+        updatedBy = r.varint();
+      case 7:
+        updatedAtMs = r.varint();
+      default:
+        r.skip(wire);
+    }
+  }
+  return LinkxCardUpdate(
+    targetSeq: targetSeq,
+    cardId: cardId,
+    revision: revision,
+    state: LinkxCardState.values.firstWhere(
+      (v) =>
+          v.index ==
+          (state >= 0 && state < LinkxCardState.values.length ? state : 0),
+      orElse: () => LinkxCardState.unspecified,
+    ),
+    payload: payload,
+    updatedBy: updatedBy,
+    updatedAtMs: updatedAtMs,
+  );
+}
+
 /// 解码后的一条消息正文。
 sealed class LinkxContentData {
   const LinkxContentData();

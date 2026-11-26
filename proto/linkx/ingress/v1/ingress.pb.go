@@ -16,6 +16,7 @@
 package ingressv1
 
 import (
+	v1 "github.com/plsenp/linkx/proto/linkx/msg/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -909,11 +910,203 @@ func (*SendResponse_Ok) isSendResponse_Result() {}
 
 func (*SendResponse_Error) isSendResponse_Result() {}
 
+// UpdateCardStateRequest 由业务系统发起:把卡片处理状态写回消息流。
+type UpdateCardStateRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 卡片所在的会话。
+	Conv string `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// 被更新的卡片消息 seq。
+	TargetSeq int64 `protobuf:"varint,2,opt,name=target_seq,json=targetSeq,proto3" json:"target_seq,omitempty"`
+	// 卡片业务 id(与 Content.card.card_id 一致)。
+	CardId string `protobuf:"bytes,3,opt,name=card_id,json=cardId,proto3" json:"card_id,omitempty"`
+	// 状态版本,由业务系统保证单调递增;客户端按它决定是否应用。
+	Revision int64 `protobuf:"varint,4,opt,name=revision,proto3" json:"revision,omitempty"`
+	// 新状态。
+	State v1.CardState `protobuf:"varint,5,opt,name=state,proto3,enum=linkx.msg.v1.CardState" json:"state,omitempty"`
+	// 业务增量载荷。
+	Payload []byte `protobuf:"bytes,6,opt,name=payload,proto3" json:"payload,omitempty"`
+	// 触发人(审批人 linkx uid;系统更新填 0)。
+	UpdatedBy int64 `protobuf:"varint,7,opt,name=updated_by,json=updatedBy,proto3" json:"updated_by,omitempty"`
+	// 幂等键(业务生成,重试必须相同)。
+	Cmid          string `protobuf:"bytes,8,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateCardStateRequest) Reset() {
+	*x = UpdateCardStateRequest{}
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateCardStateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateCardStateRequest) ProtoMessage() {}
+
+func (x *UpdateCardStateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateCardStateRequest.ProtoReflect.Descriptor instead.
+func (*UpdateCardStateRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *UpdateCardStateRequest) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *UpdateCardStateRequest) GetTargetSeq() int64 {
+	if x != nil {
+		return x.TargetSeq
+	}
+	return 0
+}
+
+func (x *UpdateCardStateRequest) GetCardId() string {
+	if x != nil {
+		return x.CardId
+	}
+	return ""
+}
+
+func (x *UpdateCardStateRequest) GetRevision() int64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *UpdateCardStateRequest) GetState() v1.CardState {
+	if x != nil {
+		return x.State
+	}
+	return v1.CardState(0)
+}
+
+func (x *UpdateCardStateRequest) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *UpdateCardStateRequest) GetUpdatedBy() int64 {
+	if x != nil {
+		return x.UpdatedBy
+	}
+	return 0
+}
+
+func (x *UpdateCardStateRequest) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+type UpdateCardStateResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*UpdateCardStateResponse_Ok
+	//	*UpdateCardStateResponse_Error
+	Result        isUpdateCardStateResponse_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateCardStateResponse) Reset() {
+	*x = UpdateCardStateResponse{}
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateCardStateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateCardStateResponse) ProtoMessage() {}
+
+func (x *UpdateCardStateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_ingress_v1_ingress_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateCardStateResponse.ProtoReflect.Descriptor instead.
+func (*UpdateCardStateResponse) Descriptor() ([]byte, []int) {
+	return file_linkx_ingress_v1_ingress_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *UpdateCardStateResponse) GetResult() isUpdateCardStateResponse_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *UpdateCardStateResponse) GetOk() *SendAck {
+	if x != nil {
+		if x, ok := x.Result.(*UpdateCardStateResponse_Ok); ok {
+			return x.Ok
+		}
+	}
+	return nil
+}
+
+func (x *UpdateCardStateResponse) GetError() *BusiError {
+	if x != nil {
+		if x, ok := x.Result.(*UpdateCardStateResponse_Error); ok {
+			return x.Error
+		}
+	}
+	return nil
+}
+
+type isUpdateCardStateResponse_Result interface {
+	isUpdateCardStateResponse_Result()
+}
+
+type UpdateCardStateResponse_Ok struct {
+	// 复用 SendAck:返回这条 card_update 记录的 seq。
+	Ok *SendAck `protobuf:"bytes,1,opt,name=ok,proto3,oneof"`
+}
+
+type UpdateCardStateResponse_Error struct {
+	Error *BusiError `protobuf:"bytes,2,opt,name=error,proto3,oneof"`
+}
+
+func (*UpdateCardStateResponse_Ok) isUpdateCardStateResponse_Result() {}
+
+func (*UpdateCardStateResponse_Error) isUpdateCardStateResponse_Result() {}
+
 var File_linkx_ingress_v1_ingress_proto protoreflect.FileDescriptor
 
 const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\n" +
-	"\x1elinkx/ingress/v1/ingress.proto\x12\x10linkx.ingress.v1\"s\n" +
+	"\x1elinkx/ingress/v1/ingress.proto\x12\x10linkx.ingress.v1\x1a\x17linkx/msg/v1/card.proto\"s\n" +
 	"\vSendRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x12\n" +
@@ -962,6 +1155,21 @@ const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\fSendResponse\x12+\n" +
 	"\x02ok\x18\x01 \x01(\v2\x19.linkx.ingress.v1.SendAckH\x00R\x02ok\x123\n" +
 	"\x05error\x18\x02 \x01(\v2\x1b.linkx.ingress.v1.BusiErrorH\x00R\x05errorB\b\n" +
+	"\x06result\"\xfc\x01\n" +
+	"\x16UpdateCardStateRequest\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x1d\n" +
+	"\n" +
+	"target_seq\x18\x02 \x01(\x03R\ttargetSeq\x12\x17\n" +
+	"\acard_id\x18\x03 \x01(\tR\x06cardId\x12\x1a\n" +
+	"\brevision\x18\x04 \x01(\x03R\brevision\x12-\n" +
+	"\x05state\x18\x05 \x01(\x0e2\x17.linkx.msg.v1.CardStateR\x05state\x12\x18\n" +
+	"\apayload\x18\x06 \x01(\fR\apayload\x12\x1d\n" +
+	"\n" +
+	"updated_by\x18\a \x01(\x03R\tupdatedBy\x12\x12\n" +
+	"\x04cmid\x18\b \x01(\tR\x04cmid\"\x85\x01\n" +
+	"\x17UpdateCardStateResponse\x12+\n" +
+	"\x02ok\x18\x01 \x01(\v2\x19.linkx.ingress.v1.SendAckH\x00R\x02ok\x123\n" +
+	"\x05error\x18\x02 \x01(\v2\x1b.linkx.ingress.v1.BusiErrorH\x00R\x05errorB\b\n" +
 	"\x06result*\x86\x02\n" +
 	"\bBusiCode\x12\x19\n" +
 	"\x15BUSI_CODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
@@ -972,12 +1180,13 @@ const file_linkx_ingress_v1_ingress_proto_rawDesc = "" +
 	"\x1aBUSI_CODE_CONTENT_REJECTED\x10\x05\x12\x1b\n" +
 	"\x17BUSI_CODE_REVOKE_DENIED\x10\x06\x12\x1c\n" +
 	"\x18BUSI_CODE_REVOKE_EXPIRED\x10\a\x12\x1e\n" +
-	"\x1aBUSI_CODE_REVOKE_NOT_FOUND\x10\b2\xe2\x02\n" +
+	"\x1aBUSI_CODE_REVOKE_NOT_FOUND\x10\b2\xca\x03\n" +
 	"\x0eIngressService\x12E\n" +
 	"\x04Send\x12\x1d.linkx.ingress.v1.SendRequest\x1a\x1e.linkx.ingress.v1.SendResponse\x12K\n" +
 	"\x06Revoke\x12\x1f.linkx.ingress.v1.RevokeRequest\x1a .linkx.ingress.v1.RevokeResponse\x12Z\n" +
 	"\vAdminRevoke\x12$.linkx.ingress.v1.AdminRevokeRequest\x1a%.linkx.ingress.v1.AdminRevokeResponse\x12`\n" +
-	"\rSendAsService\x12&.linkx.ingress.v1.SendAsServiceRequest\x1a'.linkx.ingress.v1.SendAsServiceResponseB:Z8github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1b\x06proto3"
+	"\rSendAsService\x12&.linkx.ingress.v1.SendAsServiceRequest\x1a'.linkx.ingress.v1.SendAsServiceResponse\x12f\n" +
+	"\x0fUpdateCardState\x12(.linkx.ingress.v1.UpdateCardStateRequest\x1a).linkx.ingress.v1.UpdateCardStateResponseB:Z8github.com/plsenp/linkx/proto/linkx/ingress/v1;ingressv1b\x06proto3"
 
 var (
 	file_linkx_ingress_v1_ingress_proto_rawDescOnce sync.Once
@@ -992,19 +1201,22 @@ func file_linkx_ingress_v1_ingress_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_ingress_v1_ingress_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_linkx_ingress_v1_ingress_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_linkx_ingress_v1_ingress_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_linkx_ingress_v1_ingress_proto_goTypes = []any{
-	(BusiCode)(0),                 // 0: linkx.ingress.v1.BusiCode
-	(*SendRequest)(nil),           // 1: linkx.ingress.v1.SendRequest
-	(*SendAck)(nil),               // 2: linkx.ingress.v1.SendAck
-	(*SendAsServiceRequest)(nil),  // 3: linkx.ingress.v1.SendAsServiceRequest
-	(*SendAsServiceResponse)(nil), // 4: linkx.ingress.v1.SendAsServiceResponse
-	(*RevokeRequest)(nil),         // 5: linkx.ingress.v1.RevokeRequest
-	(*RevokeResponse)(nil),        // 6: linkx.ingress.v1.RevokeResponse
-	(*AdminRevokeRequest)(nil),    // 7: linkx.ingress.v1.AdminRevokeRequest
-	(*AdminRevokeResponse)(nil),   // 8: linkx.ingress.v1.AdminRevokeResponse
-	(*BusiError)(nil),             // 9: linkx.ingress.v1.BusiError
-	(*SendResponse)(nil),          // 10: linkx.ingress.v1.SendResponse
+	(BusiCode)(0),                   // 0: linkx.ingress.v1.BusiCode
+	(*SendRequest)(nil),             // 1: linkx.ingress.v1.SendRequest
+	(*SendAck)(nil),                 // 2: linkx.ingress.v1.SendAck
+	(*SendAsServiceRequest)(nil),    // 3: linkx.ingress.v1.SendAsServiceRequest
+	(*SendAsServiceResponse)(nil),   // 4: linkx.ingress.v1.SendAsServiceResponse
+	(*RevokeRequest)(nil),           // 5: linkx.ingress.v1.RevokeRequest
+	(*RevokeResponse)(nil),          // 6: linkx.ingress.v1.RevokeResponse
+	(*AdminRevokeRequest)(nil),      // 7: linkx.ingress.v1.AdminRevokeRequest
+	(*AdminRevokeResponse)(nil),     // 8: linkx.ingress.v1.AdminRevokeResponse
+	(*BusiError)(nil),               // 9: linkx.ingress.v1.BusiError
+	(*SendResponse)(nil),            // 10: linkx.ingress.v1.SendResponse
+	(*UpdateCardStateRequest)(nil),  // 11: linkx.ingress.v1.UpdateCardStateRequest
+	(*UpdateCardStateResponse)(nil), // 12: linkx.ingress.v1.UpdateCardStateResponse
+	(v1.CardState)(0),               // 13: linkx.msg.v1.CardState
 }
 var file_linkx_ingress_v1_ingress_proto_depIdxs = []int32{
 	2,  // 0: linkx.ingress.v1.SendAsServiceResponse.ok:type_name -> linkx.ingress.v1.SendAck
@@ -1016,19 +1228,24 @@ var file_linkx_ingress_v1_ingress_proto_depIdxs = []int32{
 	0,  // 6: linkx.ingress.v1.BusiError.code:type_name -> linkx.ingress.v1.BusiCode
 	2,  // 7: linkx.ingress.v1.SendResponse.ok:type_name -> linkx.ingress.v1.SendAck
 	9,  // 8: linkx.ingress.v1.SendResponse.error:type_name -> linkx.ingress.v1.BusiError
-	1,  // 9: linkx.ingress.v1.IngressService.Send:input_type -> linkx.ingress.v1.SendRequest
-	5,  // 10: linkx.ingress.v1.IngressService.Revoke:input_type -> linkx.ingress.v1.RevokeRequest
-	7,  // 11: linkx.ingress.v1.IngressService.AdminRevoke:input_type -> linkx.ingress.v1.AdminRevokeRequest
-	3,  // 12: linkx.ingress.v1.IngressService.SendAsService:input_type -> linkx.ingress.v1.SendAsServiceRequest
-	10, // 13: linkx.ingress.v1.IngressService.Send:output_type -> linkx.ingress.v1.SendResponse
-	6,  // 14: linkx.ingress.v1.IngressService.Revoke:output_type -> linkx.ingress.v1.RevokeResponse
-	8,  // 15: linkx.ingress.v1.IngressService.AdminRevoke:output_type -> linkx.ingress.v1.AdminRevokeResponse
-	4,  // 16: linkx.ingress.v1.IngressService.SendAsService:output_type -> linkx.ingress.v1.SendAsServiceResponse
-	13, // [13:17] is the sub-list for method output_type
-	9,  // [9:13] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	13, // 9: linkx.ingress.v1.UpdateCardStateRequest.state:type_name -> linkx.msg.v1.CardState
+	2,  // 10: linkx.ingress.v1.UpdateCardStateResponse.ok:type_name -> linkx.ingress.v1.SendAck
+	9,  // 11: linkx.ingress.v1.UpdateCardStateResponse.error:type_name -> linkx.ingress.v1.BusiError
+	1,  // 12: linkx.ingress.v1.IngressService.Send:input_type -> linkx.ingress.v1.SendRequest
+	5,  // 13: linkx.ingress.v1.IngressService.Revoke:input_type -> linkx.ingress.v1.RevokeRequest
+	7,  // 14: linkx.ingress.v1.IngressService.AdminRevoke:input_type -> linkx.ingress.v1.AdminRevokeRequest
+	3,  // 15: linkx.ingress.v1.IngressService.SendAsService:input_type -> linkx.ingress.v1.SendAsServiceRequest
+	11, // 16: linkx.ingress.v1.IngressService.UpdateCardState:input_type -> linkx.ingress.v1.UpdateCardStateRequest
+	10, // 17: linkx.ingress.v1.IngressService.Send:output_type -> linkx.ingress.v1.SendResponse
+	6,  // 18: linkx.ingress.v1.IngressService.Revoke:output_type -> linkx.ingress.v1.RevokeResponse
+	8,  // 19: linkx.ingress.v1.IngressService.AdminRevoke:output_type -> linkx.ingress.v1.AdminRevokeResponse
+	4,  // 20: linkx.ingress.v1.IngressService.SendAsService:output_type -> linkx.ingress.v1.SendAsServiceResponse
+	12, // 21: linkx.ingress.v1.IngressService.UpdateCardState:output_type -> linkx.ingress.v1.UpdateCardStateResponse
+	17, // [17:22] is the sub-list for method output_type
+	12, // [12:17] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_linkx_ingress_v1_ingress_proto_init() }
@@ -1052,13 +1269,17 @@ func file_linkx_ingress_v1_ingress_proto_init() {
 		(*SendResponse_Ok)(nil),
 		(*SendResponse_Error)(nil),
 	}
+	file_linkx_ingress_v1_ingress_proto_msgTypes[11].OneofWrappers = []any{
+		(*UpdateCardStateResponse_Ok)(nil),
+		(*UpdateCardStateResponse_Error)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_ingress_v1_ingress_proto_rawDesc), len(file_linkx_ingress_v1_ingress_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

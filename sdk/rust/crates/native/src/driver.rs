@@ -49,7 +49,9 @@ impl Driver {
                 .enable_all()
                 .build()
                 .expect("driver runtime");
-            rt.block_on(run(host, port, client_cfg, net_cfg, store_path, req_rx, reply_tx));
+            rt.block_on(run(
+                host, port, client_cfg, net_cfg, store_path, req_rx, reply_tx,
+            ));
         });
         Self {
             req_tx,
@@ -79,7 +81,9 @@ impl Driver {
     }
 
     pub fn provide_token(&self, token: impl Into<String>) {
-        self.post(Request::ProvideToken { token: token.into() });
+        self.post(Request::ProvideToken {
+            token: token.into(),
+        });
     }
 
     /// 取走眼下可用的 Reply(最多等 100ms 拿第一条)。
@@ -153,7 +157,19 @@ async fn run(
     let (self_tx, mut self_rx) = tokio_mp::unbounded_channel::<Request>();
 
     let init = ffi::outcome_to_replies(client.start());
-    apply(init, &mut writer, &mut read_task, &mut timers, &mut store, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+    apply(
+        init,
+        &mut writer,
+        &mut read_task,
+        &mut timers,
+        &mut store,
+        &host,
+        port,
+        &net_cfg,
+        &reply_tx,
+        &self_tx,
+    )
+    .await;
 
     loop {
         let req = tokio::select! {
@@ -168,7 +184,19 @@ async fn run(
             continue;
         }
         let replies = ffi::execute(&mut client, req);
-        apply(replies, &mut writer, &mut read_task, &mut timers, &mut store, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+        apply(
+            replies,
+            &mut writer,
+            &mut read_task,
+            &mut timers,
+            &mut store,
+            &host,
+            port,
+            &net_cfg,
+            &reply_tx,
+            &self_tx,
+        )
+        .await;
     }
 
     if let Some(h) = read_task.take() {
@@ -180,7 +208,11 @@ async fn run(
 }
 
 /// 本地库请求的直接回答。返回 true 表示已处理,不要再交给内核。
-fn answer_local(store: &mut Option<Store>, req: &Request, reply_tx: &std_mp::Sender<Reply>) -> bool {
+fn answer_local(
+    store: &mut Option<Store>,
+    req: &Request,
+    reply_tx: &std_mp::Sender<Reply>,
+) -> bool {
     match req {
         Request::QueryMessages(q) => {
             let event = match store {
@@ -192,9 +224,15 @@ fn answer_local(store: &mut Option<Store>, req: &Request, reply_tx: &std_mp::Sen
                         next_before_seq: page.next_before_seq,
                         next_before_ts: page.next_before_ts,
                     },
-                    Err(err) => Event::Error { code: 0, msg: format!("query messages: {err}") },
+                    Err(err) => Event::Error {
+                        code: 0,
+                        msg: format!("query messages: {err}"),
+                    },
                 },
-                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+                None => Event::Error {
+                    code: 0,
+                    msg: "local store is not enabled".into(),
+                },
             };
             let _ = reply_tx.send(Reply::Event(event));
             true
@@ -209,9 +247,15 @@ fn answer_local(store: &mut Option<Store>, req: &Request, reply_tx: &std_mp::Sen
                         pending_count: st.pending_count,
                         db_bytes: st.db_bytes,
                     },
-                    Err(err) => Event::Error { code: 0, msg: format!("local stats: {err}") },
+                    Err(err) => Event::Error {
+                        code: 0,
+                        msg: format!("local stats: {err}"),
+                    },
                 },
-                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+                None => Event::Error {
+                    code: 0,
+                    msg: "local store is not enabled".into(),
+                },
             };
             let _ = reply_tx.send(Reply::Event(event));
             true
@@ -220,10 +264,19 @@ fn answer_local(store: &mut Option<Store>, req: &Request, reply_tx: &std_mp::Sen
             // 清理是唯一需要可变连接(写事务)的本地操作,所以这里拿 &mut。
             let event = match store.as_mut() {
                 Some(s) => match s.clear(c) {
-                    Ok(deleted) => Event::ClearedResult { req_id: c.req_id, deleted },
-                    Err(err) => Event::Error { code: 0, msg: format!("clear local: {err}") },
+                    Ok(deleted) => Event::ClearedResult {
+                        req_id: c.req_id,
+                        deleted,
+                    },
+                    Err(err) => Event::Error {
+                        code: 0,
+                        msg: format!("clear local: {err}"),
+                    },
                 },
-                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+                None => Event::Error {
+                    code: 0,
+                    msg: "local store is not enabled".into(),
+                },
             };
             let _ = reply_tx.send(Reply::Event(event));
             true
@@ -248,12 +301,12 @@ async fn apply(
     for reply in replies {
         match reply {
             Reply::Frame { bytes } => {
-                if let Some(w) = writer.as_mut() {
-                    if w.write_all(&bytes).await.is_err() {
-                        *writer = None;
-                        if let Some(h) = read_task.take() {
-                            h.abort();
-                        }
+                if let Some(w) = writer.as_mut()
+                    && w.write_all(&bytes).await.is_err()
+                {
+                    *writer = None;
+                    if let Some(h) = read_task.take() {
+                        h.abort();
                     }
                 }
             }
@@ -267,11 +320,9 @@ async fn apply(
                 }
                 // 建连/TLS/代理握手都要有上限:否则 host 黑洞时 free 会卡在
                 // driver 的 join 里,宿主表现为"断开按钮没反应"。
-                let opened = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    net::open(host, port, net_cfg),
-                )
-                .await;
+                let opened =
+                    tokio::time::timeout(Duration::from_secs(10), net::open(host, port, net_cfg))
+                        .await;
                 match opened {
                     Ok(Ok(conn)) => {
                         let (r, w) = tokio::io::split(conn);
@@ -303,7 +354,11 @@ async fn apply(
                     h.abort();
                 }
             }
-            Reply::ScheduleTimer { id, generation, after_ms } => {
+            Reply::ScheduleTimer {
+                id,
+                generation,
+                after_ms,
+            } => {
                 if let Some(h) = timers.remove(&id) {
                     h.abort();
                 }
@@ -339,6 +394,13 @@ async fn apply(
 }
 
 #[cfg(test)]
+// 假网关是测试脚手架:if let 嵌套、loop/while let、Default 后逐字段赋值
+// 都是为了让报文构造对应到线上帧的顺序,不值得为 lint 重塑。
+#[allow(
+    clippy::collapsible_if,
+    clippy::while_let_loop,
+    clippy::field_reassign_with_default
+)]
 mod tests {
     use super::*;
     use linkx_core::control::Event;
@@ -350,7 +412,10 @@ mod tests {
     async fn network_changed_reconnects_and_reaches_ready_again() {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
                 let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr_tx.send(lis.local_addr().unwrap()).unwrap();
@@ -369,28 +434,44 @@ mod tests {
                         }
                     }
                     let ack = vec![0x08, 42];
-                    s.write_all(&codec.encode(&Frame::new(2, 0, ack)).unwrap()).await.unwrap();
+                    s.write_all(&codec.encode(&Frame::new(2, 0, ack)).unwrap())
+                        .await
+                        .unwrap();
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             });
         });
         let addr = addr_rx.recv().unwrap();
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), ClientConfig::default(), NetworkConfig::default(), None);
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            ClientConfig::default(),
+            NetworkConfig::default(),
+            None,
+        );
         let mut need_token = false;
         for _ in 0..30 {
             for r in driver.poll() {
-                if matches!(r, Reply::NeedToken) { need_token = true; }
+                if matches!(r, Reply::NeedToken) {
+                    need_token = true;
+                }
             }
-            if need_token { break; }
+            if need_token {
+                break;
+            }
         }
         assert!(need_token);
         driver.provide_token("tok");
         let mut ready = false;
         for _ in 0..50 {
             for r in driver.poll() {
-                if matches!(r, Reply::Event(Event::StateChanged { state: 4 })) { ready = true; }
+                if matches!(r, Reply::Event(Event::StateChanged { state: 4 })) {
+                    ready = true;
+                }
             }
-            if ready { break; }
+            if ready {
+                break;
+            }
         }
         assert!(ready, "首次认证未到 Ready");
 
@@ -400,11 +481,17 @@ mod tests {
         for _ in 0..80 {
             for r in driver.poll() {
                 if let Reply::Event(Event::StateChanged { state }) = r {
-                    if state == 1 { saw_disconnect = true; }
-                    if state == 4 && saw_disconnect { back_to_ready = true; }
+                    if state == 1 {
+                        saw_disconnect = true;
+                    }
+                    if state == 4 && saw_disconnect {
+                        back_to_ready = true;
+                    }
                 }
             }
-            if back_to_ready { break; }
+            if back_to_ready {
+                break;
+            }
         }
         assert!(saw_disconnect, "切网应触发 Disconnected");
         assert!(back_to_ready, "切网后应自动重连并重新 Ready");
@@ -426,7 +513,10 @@ mod tests {
 
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
                 let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr_tx.send(lis.local_addr().unwrap()).unwrap();
@@ -522,10 +612,16 @@ mod tests {
     fn spawn_gateway(
         heartbeat_ack: bool,
         pings_tx: std::sync::mpsc::Sender<u32>,
-    ) -> (std::sync::mpsc::Receiver<std::net::SocketAddr>, std::thread::JoinHandle<()>) {
+    ) -> (
+        std::sync::mpsc::Receiver<std::net::SocketAddr>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
                 let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr_tx.send(lis.local_addr().unwrap()).unwrap();
@@ -543,17 +639,24 @@ mod tests {
                         break;
                     }
                 }
-                s.write_all(&codec.encode(&Frame::new(2, 0, vec![0x08, 42])).unwrap()).await.unwrap();
+                s.write_all(&codec.encode(&Frame::new(2, 0, vec![0x08, 42])).unwrap())
+                    .await
+                    .unwrap();
                 // 处理 PING;不心跳应答时保持沉默,让死链定时器触发。
                 let mut pings = 0u32;
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
                 while tokio::time::Instant::now() < deadline {
-                    let n = match tokio::time::timeout(Duration::from_millis(120), s.read(&mut chunk)).await {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(_)) => break,
-                        Err(_) => continue,
-                    };
-                    if n == 0 { break; }
+                    let n =
+                        match tokio::time::timeout(Duration::from_millis(120), s.read(&mut chunk))
+                            .await
+                        {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(_)) => break,
+                            Err(_) => continue,
+                        };
+                    if n == 0 {
+                        break;
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                     loop {
                         match codec.decode(&buf) {
@@ -562,7 +665,11 @@ mod tests {
                                 if f.cmd == 5 {
                                     pings += 1;
                                     if heartbeat_ack {
-                                        s.write_all(&codec.encode(&Frame::new(6, 0, Vec::new())).unwrap()).await.unwrap();
+                                        s.write_all(
+                                            &codec.encode(&Frame::new(6, 0, Vec::new())).unwrap(),
+                                        )
+                                        .await
+                                        .unwrap();
                                     }
                                 }
                             }
@@ -584,14 +691,27 @@ mod tests {
         let mut session = linkx_core::session::SessionConfig::default();
         session.heartbeat_ms = 80;
         session.dead_ms = 2_000;
-        let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
+        let cfg = ClientConfig {
+            session,
+            ..ClientConfig::default()
+        };
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            cfg,
+            NetworkConfig::default(),
+            None,
+        );
         // 等 NeedToken -> 给 token。
         for _ in 0..30 {
-            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
+            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) {
+                break;
+            }
         }
         driver.provide_token("tok");
-        let pings = pings_rx.recv_timeout(Duration::from_secs(2)).expect("server result");
+        let pings = pings_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server result");
         server.join().unwrap();
         assert!(pings >= 2, "心跳应至少发 2 次, got {pings}");
     }
@@ -604,18 +724,33 @@ mod tests {
         let mut session = linkx_core::session::SessionConfig::default();
         session.heartbeat_ms = 80;
         session.dead_ms = 200;
-        let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
+        let cfg = ClientConfig {
+            session,
+            ..ClientConfig::default()
+        };
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            cfg,
+            NetworkConfig::default(),
+            None,
+        );
         for _ in 0..30 {
-            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
+            if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) {
+                break;
+            }
         }
         driver.provide_token("tok");
         let mut disconnected = false;
         for _ in 0..30 {
             for r in driver.poll() {
-                if matches!(r, Reply::Event(Event::StateChanged { state: 1 })) { disconnected = true; }
+                if matches!(r, Reply::Event(Event::StateChanged { state: 1 })) {
+                    disconnected = true;
+                }
             }
-            if disconnected { break; }
+            if disconnected {
+                break;
+            }
         }
         server.join().unwrap();
         assert!(disconnected, "无心跳应答时死链定时器应触发 Disconnected");
@@ -625,7 +760,10 @@ mod tests {
     async fn auth_deadline_fires_and_closes() {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
                 let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr_tx.send(lis.local_addr().unwrap()).unwrap();
@@ -637,8 +775,17 @@ mod tests {
         let addr = addr_rx.recv().unwrap();
         let mut session = linkx_core::session::SessionConfig::default();
         session.auth_timeout_ms = 100;
-        let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
+        let cfg = ClientConfig {
+            session,
+            ..ClientConfig::default()
+        };
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            cfg,
+            NetworkConfig::default(),
+            None,
+        );
         let mut closed = false;
         for _ in 0..30 {
             for r in driver.poll() {
@@ -648,7 +795,9 @@ mod tests {
                     closed = true;
                 }
             }
-            if closed { break; }
+            if closed {
+                break;
+            }
         }
         assert!(closed, "认证超时后 driver 应关闭连接并排重连");
     }
@@ -658,26 +807,29 @@ mod tests {
         // 监听器必须在 server 自己的 runtime 里创建:tokio 对象绑定原始 runtime 的 I/O driver。
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
-            let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            addr_tx.send(lis.local_addr().unwrap()).unwrap();
-            let (mut s, _) = lis.accept().await.unwrap();
-            let codec = Codec::gateway();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 512];
-            loop {
-                let n = s.read(&mut chunk).await.unwrap();
-                buf.extend_from_slice(&chunk[..n]);
-                if let Ok((f, _)) = codec.decode(&buf) {
-                    assert_eq!(f.cmd, 1, "AUTH");
-                    break;
+                let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(lis.local_addr().unwrap()).unwrap();
+                let (mut s, _) = lis.accept().await.unwrap();
+                let codec = Codec::gateway();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Ok((f, _)) = codec.decode(&buf) {
+                        assert_eq!(f.cmd, 1, "AUTH");
+                        break;
+                    }
                 }
-            }
-            let ack = vec![0x08, 42]; // AuthOK{uid:42}
-            let out = codec.encode(&Frame::new(2, 0, ack)).unwrap();
-            s.write_all(&out).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+                let ack = vec![0x08, 42]; // AuthOK{uid:42}
+                let out = codec.encode(&Frame::new(2, 0, ack)).unwrap();
+                s.write_all(&out).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
             });
         });
 
@@ -702,7 +854,9 @@ mod tests {
             }
         }
         assert!(need_token, "driver 没把 NeedToken 交给宿主");
-        driver.post(Request::ProvideToken { token: "tok".into() });
+        driver.post(Request::ProvideToken {
+            token: "tok".into(),
+        });
 
         let mut ready = false;
         for _ in 0..50 {

@@ -141,7 +141,16 @@ impl LinkxClient {
         let len = boxed.len();
         let data = boxed.as_mut_ptr();
         std::mem::forget(boxed);
-        unsafe { ptr::write(out, LinkxBuf { data, len, cap: len }) };
+        unsafe {
+            ptr::write(
+                out,
+                LinkxBuf {
+                    data,
+                    len,
+                    cap: len,
+                },
+            )
+        };
         LINKX_REPLY
     }
 }
@@ -154,7 +163,8 @@ thread_local! {
 
 fn set_last_error(msg: impl AsRef<str>) {
     let sanitized = msg.as_ref().replace('\0', " ");
-    let c = CString::new(sanitized).unwrap_or_else(|_| CString::new("invalid error").expect("static"));
+    let c =
+        CString::new(sanitized).unwrap_or_else(|_| CString::new("invalid error").expect("static"));
     LAST_ERROR.with(|cell| *cell.borrow_mut() = c);
 }
 
@@ -256,7 +266,9 @@ fn default_true() -> bool {
     true
 }
 
-fn parse_config(doc: ConfigDoc) -> Result<(String, u16, String, NetworkConfig, Option<String>), String> {
+fn parse_config(
+    doc: ConfigDoc,
+) -> Result<(String, u16, String, NetworkConfig, Option<String>), String> {
     if doc.host.is_empty() {
         return Err("host is empty".to_owned());
     }
@@ -305,7 +317,13 @@ fn parse_config(doc: ConfigDoc) -> Result<(String, u16, String, NetworkConfig, O
         }
         None => None,
     };
-    Ok((doc.host, doc.port, doc.device, NetworkConfig { tls, proxy }, store_path))
+    Ok((
+        doc.host,
+        doc.port,
+        doc.device,
+        NetworkConfig { tls, proxy },
+        store_path,
+    ))
 }
 
 /// C ABI 版本。调用方应当先检查并拒绝未知主版本。
@@ -344,8 +362,18 @@ pub extern "C" fn linkx_client_new(
         if !validate_host_port(host, port) {
             return ptr::null_mut();
         }
-        let device = if device.is_empty() { default_device() } else { device.to_owned() };
-        let client = LinkxClient::new(host.to_owned(), port, device, NetworkConfig::default(), None);
+        let device = if device.is_empty() {
+            default_device()
+        } else {
+            device.to_owned()
+        };
+        let client = LinkxClient::new(
+            host.to_owned(),
+            port,
+            device,
+            NetworkConfig::default(),
+            None,
+        );
         Box::into_raw(Box::new(client))
     })
 }
@@ -389,7 +417,9 @@ pub extern "C" fn linkx_client_new_with_config(config_json: *const c_char) -> *m
                 return ptr::null_mut();
             }
         };
-        Box::into_raw(Box::new(LinkxClient::new(host, port, device, net, store_path)))
+        Box::into_raw(Box::new(LinkxClient::new(
+            host, port, device, net, store_path,
+        )))
     })
 }
 
@@ -397,6 +427,11 @@ pub extern "C" fn linkx_client_new_with_config(config_json: *const c_char) -> *m
 ///
 /// 返回 `LINKX_OK` 或负数错误码。request 会被立即解码并复制,调用返回后
 /// 调用方可以释放自己的 buffer。
+///
+/// # Safety
+///
+/// `client` 必须是 `linkx_client_new*` 返回、尚未 free 的指针;`request` 必须
+/// 指向 `request_len` 个可读字节。NULL 会返回错误码而不是解引用。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn linkx_client_post(
     client: *const LinkxClient,
@@ -425,6 +460,11 @@ pub unsafe extern "C" fn linkx_client_post(
 /// 非阻塞取一条 reply:1=有,0=暂无,<0=错误。
 ///
 /// `out` 成功时由 SDK 填好,调用方必须 `linkx_reply_free`。
+///
+/// # Safety
+///
+/// `client` 必须是有效且未释放的 handle;`out` 必须指向可写的 `LinkxBuf`。
+/// 二者为 NULL 时返回错误码。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn linkx_client_next_reply(
     client: *const LinkxClient,
@@ -443,6 +483,10 @@ pub unsafe extern "C" fn linkx_client_next_reply(
 /// 最多等待 `timeout_ms` 毫秒取一条 reply:1=有,0=超时,<0=错误。
 ///
 /// `timeout_ms=0` 等价于 `linkx_client_next_reply`。
+///
+/// # Safety
+///
+/// 同 `linkx_client_next_reply`:`client` 需有效,`out` 需可写。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn linkx_client_wait_reply(
     client: *const LinkxClient,
@@ -460,6 +504,11 @@ pub unsafe extern "C" fn linkx_client_wait_reply(
 }
 
 /// 释放 reply 字节并把结构体清零。NULL 与重复调用都安全。
+///
+/// # Safety
+///
+/// `reply` 必须是 SDK 通过 `next_reply`/`wait_reply` 填好的 `LinkxBuf`,
+/// 或 NULL,或已 free 过的同一结构体(会先被清零)。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn linkx_reply_free(reply: *mut LinkxBuf) {
     guard((), || {
@@ -488,6 +537,11 @@ pub unsafe extern "C" fn linkx_reply_free(reply: *mut LinkxBuf) {
 }
 
 /// 释放 handle。必须在所有其他调用结束后调用,且只能调用一次。
+///
+/// # Safety
+///
+/// `client` 必须是 `linkx_client_new*` 的返回值(或 NULL);调用后该指针
+/// 立即失效,不得再传给任何函数。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn linkx_client_free(client: *mut LinkxClient) {
     guard((), || {

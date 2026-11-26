@@ -7,7 +7,7 @@
 use std::fmt;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::net::TcpStream;
 
 #[derive(Debug)]
 pub enum ProxyError {
@@ -50,7 +50,10 @@ pub struct ProxyConfig {
 
 impl ProxyConfig {
     pub fn new(proxy_url: impl Into<String>) -> Self {
-        Self { proxy_url: proxy_url.into(), ..Default::default() }
+        Self {
+            proxy_url: proxy_url.into(),
+            ..Default::default()
+        }
     }
 
     pub fn with_basic(mut self, user: impl Into<String>, pass: impl Into<String>) -> Self {
@@ -166,12 +169,24 @@ fn base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(TABLE[(n >> 18) as usize & 63] as char);
         out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -216,12 +231,16 @@ mod tests {
             loop {
                 let n = s.read(&mut b).await.unwrap();
                 req.extend_from_slice(&b[..n]);
-                if req.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
             }
             let text = String::from_utf8_lossy(&req);
             assert!(text.starts_with("CONNECT target.example:443 HTTP/1.1"));
             assert!(text.contains("Proxy-Authorization: Basic dTpw")); // u:p
-            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
             // 隧道:把客户端写来的字节原样回显。
             let mut buf = [0u8; 5];
             let n = s.read(&mut buf).await.unwrap();
@@ -244,7 +263,9 @@ mod tests {
             let (mut s, _) = lis.accept().await.unwrap();
             let mut b = [0u8; 256];
             let _ = s.read(&mut b).await;
-            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await.unwrap();
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
         });
         let cfg = ProxyConfig::new(format!("http://{addr}"));
         match connect(&cfg, "target.example", 443).await {

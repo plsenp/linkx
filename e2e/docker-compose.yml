@@ -1,3 +1,5 @@
+name: linkx-e2e  # 与 reset.sh 里的容器名(linkx-e2e-*)一致
+
 # linkx 端到端验证用的最小依赖。
 #
 # 端口用 5xxxx 段,避免和本机已有的 dev 服务撞上。

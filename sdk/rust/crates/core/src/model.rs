@@ -120,10 +120,7 @@ pub enum Effect {
         dup: bool,
     },
     /// 发送失败:retryable=true 时适配层用**同一个 cmid** 退避重发;false 时交给 UI。
-    SendFailed {
-        cmid: String,
-        retryable: bool,
-    },
+    SendFailed { cmid: String, retryable: bool },
     /// 游标/状态被重置(服务端要求重同步或本地状态损坏)。
     Reset,
 }

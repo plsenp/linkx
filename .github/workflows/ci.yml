@@ -1,0 +1,110 @@
+# 提交前的主检查。
+#
+# 三个 job 各自独立、可并行:
+#   go   —— 服务端:格式、生成物一致性(proto/sqlc)、build、vet、测试、
+#           带真 PG/Redis 的集成测试、Go 公共 SDK;
+#   sdk  —— Rust 客户端内核(fmt/clippy/test)与 Dart SDK(analyze/format/test)。
+#
+# e2e(需要容器与长驻进程)放在 e2e.yml,手动触发,不占用每次 PR 的时间。
+#
+# 依赖:linkx 的 go.mod 用 `replace github.com/plsenp/gwx => ../gwx`
+# (gwx 是 workspace 内的兄弟仓库),所以 go job 要把两个仓库检出成兄弟目录。
+# 若 gwx 是私有仓库,补一个 GWX_TOKEN secret(见下面 checkout 的注释)。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go(服务端 + 生成物)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: linkx_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # 集成测试:没配时自动 skip,配了就必须真跑。
+      PG_TEST_DSN: postgres://postgres:postgres@127.0.0.1:5432/linkx_test?sslmode=disable
+      REDIS_TEST_ADDR: 127.0.0.1:6379
+      # CI 里缺生成器是真问题(本地可以是"没装就跳过")。
+      CI_EXPECT_TOOLS: "1"
+    steps:
+      - name: 检出 linkx
+        uses: actions/checkout@v4
+        with:
+          path: linkx
+      # gwx 被 go.mod 的 replace 指向 ../gwx。公开仓库直接检出;
+      # 私有仓库需要 `token: ${{ secrets.GWX_TOKEN }}`。
+      - name: 检出 gwx(workspace 兄弟依赖)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/gwx
+          path: gwx
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: linkx/go.mod
+          cache-dependency-path: linkx/go.sum
+
+      - name: 安装代码生成器(buf / protoc-gen-go / sqlc)
+        working-directory: linkx
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          version: "1.71.0"
+      - uses: sqlc-dev/setup-sqlc@v1
+        with:
+          sqlc-version: "1.31.1"
+
+      - name: 运行 Go 检查
+        working-directory: linkx
+        run: ./scripts/ci.sh go
+
+  sdk:
+    name: Rust/Dart SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: linkx
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Dart 版本与本地开发一致,避免 dart format 因版本差异误报。
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.12.2"
+
+      - name: Rust SDK 检查
+        working-directory: linkx
+        run: ./scripts/ci.sh rust
+
+      - name: Dart SDK 检查
+        working-directory: linkx
+        run: ./scripts/ci.sh dart

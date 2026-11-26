@@ -78,12 +78,20 @@ impl<'a> Reader<'a> {
             0 => self.varint().map(|_| ()),
             1 => {
                 self.pos += 8;
-                if self.pos > self.buf.len() { Err(ProtoError::Truncated) } else { Ok(()) }
+                if self.pos > self.buf.len() {
+                    Err(ProtoError::Truncated)
+                } else {
+                    Ok(())
+                }
             }
             2 => self.bytes().map(|_| ()),
             5 => {
                 self.pos += 4;
-                if self.pos > self.buf.len() { Err(ProtoError::Truncated) } else { Ok(()) }
+                if self.pos > self.buf.len() {
+                    Err(ProtoError::Truncated)
+                } else {
+                    Ok(())
+                }
             }
             other => Err(ProtoError::BadWireType(other)),
         }
@@ -247,8 +255,8 @@ impl SendAck {
 /// `linkx.gateway.v1.HistoryRequest`(客户端补拉历史用)。
 ///
 /// 注意:这是**网关**的 HistoryRequest,不是 `linkx.history.v1.ListRequest`:
-///   - 网关:conv=1, direction=2, seq=3, limit=4;uid 由网关从连接取;
-///   - gRPC ListRequest:uid=1, conv=2, direction=3, seq=4, limit=5。
+/// 网关是 conv=1, direction=2, seq=3, limit=4(uid 由连接取);
+/// gRPC ListRequest 是 uid=1, conv=2, direction=3, seq=4, limit=5。
 /// 两者字段号不同,发错会让网关看到空 conv(线上表现为 `conv is required`)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HistoryRequest {

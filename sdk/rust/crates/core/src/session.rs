@@ -66,9 +66,13 @@ pub enum Cmd {
     /// 建立连接(地址/代理/TLS 由适配层按配置决定)。
     OpenSocket,
     /// 关闭当前连接;适配层必须幂等(可能早已断开)。
-    CloseSocket { reason: CloseReason },
+    CloseSocket {
+        reason: CloseReason,
+    },
     /// 写一帧 AUTH。
-    Authenticate { token: String },
+    Authenticate {
+        token: String,
+    },
     /// 写一帧 PING。
     SendPing,
     /// 向宿主要 token(下一次 AUTH 用)。适配层可通过 `provide_token` 回填。
@@ -157,9 +161,15 @@ impl Session {
         }
         self.state = State::Authenticating;
         let mut cmds = vec![Cmd::StateChanged(self.state)];
-        cmds.extend(self.schedule(TimerSlot::Auth, TimerId::AuthDeadline, self.cfg.auth_timeout_ms));
+        cmds.extend(self.schedule(
+            TimerSlot::Auth,
+            TimerId::AuthDeadline,
+            self.cfg.auth_timeout_ms,
+        ));
         match &self.token {
-            Some(token) => cmds.push(Cmd::Authenticate { token: token.clone() }),
+            Some(token) => cmds.push(Cmd::Authenticate {
+                token: token.clone(),
+            }),
             None => cmds.push(Cmd::NeedToken),
         }
         cmds
@@ -172,7 +182,11 @@ impl Session {
             return Vec::new();
         }
         let mut cmds = vec![Cmd::Authenticate { token }];
-        cmds.extend(self.schedule(TimerSlot::Auth, TimerId::AuthDeadline, self.cfg.auth_timeout_ms));
+        cmds.extend(self.schedule(
+            TimerSlot::Auth,
+            TimerId::AuthDeadline,
+            self.cfg.auth_timeout_ms,
+        ));
         cmds
     }
 
@@ -186,7 +200,11 @@ impl Session {
         self.attempt = 0;
         let mut cmds = vec![Cmd::StateChanged(self.state)];
         cmds.extend(self.cancel(TimerSlot::Auth, TimerId::AuthDeadline));
-        cmds.extend(self.schedule(TimerSlot::Heartbeat, TimerId::Heartbeat, self.cfg.heartbeat_ms));
+        cmds.extend(self.schedule(
+            TimerSlot::Heartbeat,
+            TimerId::Heartbeat,
+            self.cfg.heartbeat_ms,
+        ));
         cmds.extend(self.schedule(TimerSlot::Dead, TimerId::DeadTimeout, self.cfg.dead_ms));
         cmds
     }
@@ -227,7 +245,11 @@ impl Session {
                     return Vec::new();
                 }
                 let mut cmds = vec![Cmd::SendPing];
-                cmds.extend(self.schedule(TimerSlot::Heartbeat, TimerId::Heartbeat, self.cfg.heartbeat_ms));
+                cmds.extend(self.schedule(
+                    TimerSlot::Heartbeat,
+                    TimerId::Heartbeat,
+                    self.cfg.heartbeat_ms,
+                ));
                 cmds
             }
             TimerId::DeadTimeout => {
@@ -273,7 +295,9 @@ impl Session {
         }
         self.state = State::Kicked;
         let mut cmds = self.cancel_all();
-        cmds.push(Cmd::CloseSocket { reason: CloseReason::Kicked });
+        cmds.push(Cmd::CloseSocket {
+            reason: CloseReason::Kicked,
+        });
         cmds.push(Cmd::StateChanged(self.state));
         cmds
     }
@@ -285,7 +309,9 @@ impl Session {
         }
         self.state = State::Fatal;
         let mut cmds = self.cancel_all();
-        cmds.push(Cmd::CloseSocket { reason: CloseReason::Kicked });
+        cmds.push(Cmd::CloseSocket {
+            reason: CloseReason::Kicked,
+        });
         cmds.push(Cmd::StateChanged(self.state));
         cmds
     }
@@ -299,7 +325,9 @@ impl Session {
         self.paused = false;
         let mut cmds = Vec::new();
         if self.state != State::Disconnected {
-            cmds.push(Cmd::CloseSocket { reason: CloseReason::Lifecycle });
+            cmds.push(Cmd::CloseSocket {
+                reason: CloseReason::Lifecycle,
+            });
             cmds.extend(self.cancel_all());
             self.state = State::Disconnected;
             cmds.push(Cmd::StateChanged(self.state));
@@ -329,7 +357,11 @@ impl Session {
         self.paused = false;
         let mut cmds = Vec::new();
         if was_paused && self.state == State::Ready {
-            cmds.extend(self.schedule(TimerSlot::Heartbeat, TimerId::Heartbeat, self.cfg.heartbeat_ms));
+            cmds.extend(self.schedule(
+                TimerSlot::Heartbeat,
+                TimerId::Heartbeat,
+                self.cfg.heartbeat_ms,
+            ));
             cmds.extend(self.schedule(TimerSlot::Dead, TimerId::DeadTimeout, self.cfg.dead_ms));
         } else if self.state == State::Disconnected {
             cmds.extend(self.schedule(TimerSlot::Reconnect, TimerId::Reconnect, 0));
@@ -341,10 +373,7 @@ impl Session {
     fn fail(&mut self, reason: CloseReason) -> Vec<Cmd> {
         self.state = State::Disconnected;
         self.attempt = self.attempt.saturating_add(1);
-        let mut cmds = vec![
-            Cmd::CloseSocket { reason },
-            Cmd::StateChanged(self.state),
-        ];
+        let mut cmds = vec![Cmd::CloseSocket { reason }, Cmd::StateChanged(self.state)];
         cmds.extend(self.cancel(TimerSlot::Heartbeat, TimerId::Heartbeat));
         cmds.extend(self.cancel(TimerSlot::Dead, TimerId::DeadTimeout));
         cmds.extend(self.cancel(TimerSlot::Auth, TimerId::AuthDeadline));
@@ -381,7 +410,10 @@ impl Session {
         let mut cmds = Vec::new();
         let generation = self.next_gen();
         if let Some(old) = self.slot_mut(slot).replace(generation) {
-            cmds.push(Cmd::CancelTimer { id, generation: old });
+            cmds.push(Cmd::CancelTimer {
+                id,
+                generation: old,
+            });
         }
         cmds.push(Cmd::ScheduleTimer {
             id,
@@ -447,9 +479,11 @@ mod tests {
         cmds.iter()
             .rev()
             .find_map(|c| match c {
-                Cmd::ScheduleTimer { id: got, generation, after_ms } if *got == id => {
-                    Some((*generation, *after_ms))
-                }
+                Cmd::ScheduleTimer {
+                    id: got,
+                    generation,
+                    after_ms,
+                } if *got == id => Some((*generation, *after_ms)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no ScheduleTimer({id:?}) in {cmds:?}"))

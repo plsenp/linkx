@@ -128,7 +128,9 @@ void main() {
         0xe9, 0xa1, 0xb9, 0xe7, 0x9b, 0xae, 0xe7, 0xbb, 0x84,
       ];
       final inner = <int>[
-        0x0a, dialog.length, ...dialog,
+        0x0a,
+        dialog.length,
+        ...dialog,
       ];
       final reply = LinkxControl.decodeReply(replyEvent(15, inner));
       final event = (reply as EventReply).event as DialogsPageEvent;

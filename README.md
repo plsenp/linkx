@@ -603,8 +603,24 @@ sqlc 推导的语句直接走驱动(`pgstore` 里的 `upsertConvSeq`)。
 ## 测试
 
 ```bash
-go test -race ./...
+make test          # go test -race ./...
+make ci            # 提交前的完整检查(与 CI 同一份脚本)
 ```
+
+`make ci` 跑 `scripts/ci.sh`,内容:
+
+- **Go**:gofmt、`proto`/`sqlc` 生成物一致性(重跑生成器后工作树必须无 diff)、
+  build、vet、`go test -race`、wire 黄金帧、Go 公共 SDK(独立 module);
+- **Rust SDK**:`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`;
+- **Dart/C**:C 头文件语法检查、`dart analyze`、`dart format` 检查、`dart test`。
+
+没装 buf/sqlc/dart 时对应检查会跳过并提示(CI 里 `CI_EXPECT_TOOLS=1`,
+缺工具直接失败)。集成测试没配 `PG_TEST_DSN` / `REDIS_TEST_ADDR` 时自动 skip。
+
+CI 在 `.github/workflows/ci.yml`(三个 job 并行,Go job 带真 PG/Redis service);
+端到端套件在 `.github/workflows/e2e.yml`(手动或每日一次,起 Docker 中间件后
+跑 `e2e` 与 `e2e -s1`)。**注意** `go.mod` 用 `replace ... => ../gwx`,CI 会把
+gwx 检出成兄弟目录;gwx 若是私有仓库需要配 `GWX_TOKEN` secret。
 
 - `sequencer`:15 个用例,含崩溃重放、僵尸栅栏、去重窗口、快照失败重试。
 - `gateway`:用 gwx 的内存引擎驱动 Handler,覆盖认证、顶号、超时关连接。

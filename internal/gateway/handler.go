@@ -120,7 +120,7 @@ type HandlerConfig struct {
 	Convs Convs
 	// Profiles 为 nil 时用户资料查询返回 CodeInternal。缺了它客户端只能
 	// 显示 "uid:1001",其余功能不受影响。
-	Profiles Profiles
+	Profiles    Profiles
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	// HistoryTimeout 是单次历史查询的上限,默认 5s。
 	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。

@@ -17,7 +17,9 @@ pub const SPEC_DIR: &str = "../../../spec/conformance";
 
 #[derive(Debug, Deserialize)]
 struct Suite {
+    /// 用例目录的描述,只用于人读;保留字段是为了让拼错的目录也能被 serde 校验。
     #[serde(default)]
+    #[allow(dead_code)]
     description: String,
     cases: Vec<Case>,
 }
@@ -32,8 +34,12 @@ struct Case {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
-    Subscribe { conv: String },
-    Unsubscribe { conv: String },
+    Subscribe {
+        conv: String,
+    },
+    Unsubscribe {
+        conv: String,
+    },
     Push {
         conv: String,
         seq: i64,
@@ -135,7 +141,9 @@ pub fn run_suite(json: &str) -> Result<Vec<CaseReport>, String> {
 
 /// 读取仓库内固定路径的 suite(测试与 CLI 共用)。
 pub fn suite_path(name: &str) -> PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SPEC_DIR).join(name)
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(SPEC_DIR)
+        .join(name)
 }
 
 fn run_case(case: &Case) -> CaseReport {
@@ -186,7 +194,10 @@ fn execute(case: &Case) -> Result<(), String> {
                 has_more,
             } => sync.on_history_page(
                 conv,
-                records.iter().map(|seq| record(conv, *seq, Kind::Message)).collect(),
+                records
+                    .iter()
+                    .map(|seq| record(conv, *seq, Kind::Message))
+                    .collect(),
                 *has_more,
             ),
             Op::Send { cmid, conv } => {
@@ -215,7 +226,10 @@ fn execute(case: &Case) -> Result<(), String> {
 
     let exp = &case.expect;
     if delivered != exp.deliver {
-        return Err(format!("deliver: got {delivered:?}, want {:?}", exp.deliver));
+        return Err(format!(
+            "deliver: got {delivered:?}, want {:?}",
+            exp.deliver
+        ));
     }
     if fetched != exp.fetch {
         return Err(format!("fetch: got {fetched:?}, want {:?}", exp.fetch));
@@ -230,10 +244,16 @@ fn execute(case: &Case) -> Result<(), String> {
         return Err(format!("idle flag: got {idle}, want {}", exp.idle));
     }
     if acked != exp.send_acked {
-        return Err(format!("send_acked: got {acked:?}, want {:?}", exp.send_acked));
+        return Err(format!(
+            "send_acked: got {acked:?}, want {:?}",
+            exp.send_acked
+        ));
     }
     if failed != exp.send_failed {
-        return Err(format!("send_failed: got {failed:?}, want {:?}", exp.send_failed));
+        return Err(format!(
+            "send_failed: got {failed:?}, want {:?}",
+            exp.send_failed
+        ));
     }
     if let Some(cursor) = &exp.cursor {
         let got = sync.last_seq(&cursor.conv);
@@ -271,6 +291,7 @@ fn record(conv: &str, seq: i64, kind: Kind) -> Record {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // 断言收集器,参数就是各类期望的出口
 fn collect(
     effects: Vec<Effect>,
     delivered: &mut Vec<i64>,
@@ -306,7 +327,9 @@ fn collect(
                     acked.push(cmid);
                 }
             }
-            Effect::SendFailed { cmid, retryable } => failed.push(SendFailExpect { cmid, retryable }),
+            Effect::SendFailed { cmid, retryable } => {
+                failed.push(SendFailExpect { cmid, retryable })
+            }
             Effect::SendStart { .. } | Effect::Cursor { .. } => {}
         }
     }
@@ -329,6 +352,10 @@ mod tests {
             failures.len(),
             failures
         );
-        assert!(reports.len() >= 15, "suite too small: {} cases", reports.len());
+        assert!(
+            reports.len() >= 15,
+            "suite too small: {} cases",
+            reports.len()
+        );
     }
 }

@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
+.PHONY: proto sqlc gen test build bench ci sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -21,6 +21,17 @@ gen: proto sqlc
 
 test:
 	go test -race ./...
+
+# 提交前的完整检查,与 CI(.github/workflows/ci.yml)跑的是同一份脚本。
+# 用法:make ci | make ci-go | make ci-rust | make ci-dart
+ci:
+	./scripts/ci.sh all
+ci-go:
+	./scripts/ci.sh go
+ci-rust:
+	./scripts/ci.sh rust
+ci-dart:
+	./scripts/ci.sh dart
 
 build:
 	go build ./...

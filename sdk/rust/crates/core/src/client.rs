@@ -83,16 +83,41 @@ pub enum ClientEvent {
     /// 宿主需要提供 token(第一次连接或刷新)。
     NeedToken,
     Deliver(Record),
-    Cursor { conv: String, last_seq: i64, max_seq: i64 },
-    RecordRevoked { conv: String, target_seq: i64, revoke_seq: i64 },
-    SendAcked { cmid: String, seq: i64, dup: bool },
-    SendFailed { cmid: String, retryable: bool },
+    Cursor {
+        conv: String,
+        last_seq: i64,
+        max_seq: i64,
+    },
+    RecordRevoked {
+        conv: String,
+        target_seq: i64,
+        revoke_seq: i64,
+    },
+    SendAcked {
+        cmid: String,
+        seq: i64,
+        dup: bool,
+    },
+    SendFailed {
+        cmid: String,
+        retryable: bool,
+    },
     /// 服务端错误帧(网关本地错误;业务拒绝不在这个通道)。
-    Error { code: i32, msg: String },
-    Kicked { reason: String },
-    Fatal { reason: String },
+    Error {
+        code: i32,
+        msg: String,
+    },
+    Kicked {
+        reason: String,
+    },
+    Fatal {
+        reason: String,
+    },
     /// 已发起补拉(适配层不需要处理,仅可观测)。
-    HistoryRequested { conv: String, from_seq: i64 },
+    HistoryRequested {
+        conv: String,
+        from_seq: i64,
+    },
 
     // ---- 宿主主动查询/操作的结果(2026-11-26 追加) ----
     /// 主动拉取的历史页(不推进 Sync 游标)。
@@ -104,18 +129,35 @@ pub enum ClientEvent {
         older: i32,
     },
     /// 已读上报结果:last_seq 是落库后的位置,可能比请求大。
-    ReadAcked { conv: String, last_seq: i64 },
-    ReadQueryResult { reads: Vec<proto::ReadState> },
-    DialogsPage { dialogs: Vec<proto::Dialog> },
-    ConvOpDone { req_id: u32, ok: bool },
+    ReadAcked {
+        conv: String,
+        last_seq: i64,
+    },
+    ReadQueryResult {
+        reads: Vec<proto::ReadState>,
+    },
+    DialogsPage {
+        dialogs: Vec<proto::Dialog>,
+    },
+    ConvOpDone {
+        req_id: u32,
+        ok: bool,
+    },
     MembersPage {
         req_id: u32,
         members: Vec<proto::ConvMember>,
         info: Option<proto::ConvInfo>,
     },
-    ProfilesPage { req_id: u32, profiles: Vec<proto::Profile> },
+    ProfilesPage {
+        req_id: u32,
+        profiles: Vec<proto::Profile>,
+    },
     /// 冷数据导出结果:payload 是网关原样的结果字节,SDK 不解析。
-    ExportResult { req_id: u32, ok: bool, payload: Vec<u8> },
+    ExportResult {
+        req_id: u32,
+        ok: bool,
+        payload: Vec<u8>,
+    },
 }
 
 /// 一条在途请求(用连接内 seq 关联响应)。
@@ -196,43 +238,67 @@ impl Client {
 
     /// 启动连接。
     pub fn start(&mut self) -> Outcome {
-        { let cmds = self.session.start(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.start();
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_connected(&mut self) -> Outcome {
-        { let cmds = self.session.on_connected(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_connected();
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn provide_token(&mut self, token: String) -> Outcome {
-        { let cmds = self.session.provide_token(token); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.provide_token(token);
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_timer(&mut self, id: TimerId, generation: u64) -> Outcome {
-        { let cmds = self.session.on_timer(id, generation); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_timer(id, generation);
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_socket_closed(&mut self) -> Outcome {
         self.inbuf.clear();
-        { let cmds = self.session.on_socket_closed(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_socket_closed();
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_network_changed(&mut self) -> Outcome {
         self.inbuf.clear();
-        { let cmds = self.session.on_network_changed(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_network_changed();
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_background(&mut self) -> Outcome {
-        { let cmds = self.session.on_background(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_background();
+            self.session_outcome(cmds)
+        }
     }
 
     pub fn on_foreground(&mut self) -> Outcome {
-        { let cmds = self.session.on_foreground(); self.session_outcome(cmds) }
+        {
+            let cmds = self.session.on_foreground();
+            self.session_outcome(cmds)
+        }
     }
 
     /// 订阅会话:补拉积压、开始交付。
     pub fn subscribe(&mut self, conv: &str) -> Outcome {
         let effects = self.sync.subscribe(conv);
-        self.from_effects(effects)
+        self.effects_to_outcome(effects)
     }
 
     pub fn unsubscribe(&mut self, conv: &str) -> Outcome {
@@ -266,7 +332,8 @@ impl Client {
                 }
                 .encode();
                 let seq = self.next_conn_seq();
-                out.cmds.push(ClientCmd::SendFrame(self.frame(CMD_SEND, seq, payload)));
+                out.cmds
+                    .push(ClientCmd::SendFrame(self.frame(CMD_SEND, seq, payload)));
             }
             _ => unreachable!("on_send only yields SendStart"),
         }
@@ -498,7 +565,10 @@ impl Client {
                         reason: format!("协议错误: {err}"),
                     });
                     self.inbuf.clear();
-                    out.push({ let cmds = self.session.on_unsupported_proto(); self.session_outcome(cmds) });
+                    out.push({
+                        let cmds = self.session.on_unsupported_proto();
+                        self.session_outcome(cmds)
+                    });
                     break;
                 }
             }
@@ -507,25 +577,40 @@ impl Client {
     }
 
     fn on_frame(&mut self, frame: Frame) -> Outcome {
-        let mut out = { let cmds = self.session.on_activity(); self.session_outcome(cmds) };
+        let mut out = {
+            let cmds = self.session.on_activity();
+            self.session_outcome(cmds)
+        };
         match frame.cmd {
             CMD_AUTH_OK => match proto::AuthOK::decode(&frame.payload) {
-                Ok(ack) => out.push({ let cmds = self.session.on_auth_ok(ack.uid); self.session_outcome(cmds) }),
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Ok(ack) => out.push({
+                    let cmds = self.session.on_auth_ok(ack.uid);
+                    self.session_outcome(cmds)
+                }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_SEND_ACK => match proto::SendAck::decode(&frame.payload) {
                 Ok(ack) => {
                     let effects = self.sync.on_send_ack(&ack.cmid, ack.seq, ack.dup);
-                    out.push(self.from_effects(effects));
+                    out.push(self.effects_to_outcome(effects));
                 }
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_ERROR => match proto::Error::decode(&frame.payload) {
                 Ok(err) => out.events.push(ClientEvent::Error {
                     code: err.code,
                     msg: err.msg,
                 }),
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_PUSH => match proto::Push::decode(&frame.payload) {
                 Ok(push) => {
@@ -550,16 +635,22 @@ impl Client {
                         record,
                         revoke_target,
                     });
-                    out.push(self.from_effects(effects));
+                    out.push(self.effects_to_outcome(effects));
                 }
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_KICK => {
                 let reason = proto::Kick::decode(&frame.payload)
                     .map(|k| k.reason)
                     .unwrap_or_default();
                 out.events.push(ClientEvent::Kicked { reason });
-                out.push({ let cmds = self.session.on_kick(); self.session_outcome(cmds) });
+                out.push({
+                    let cmds = self.session.on_kick();
+                    self.session_outcome(cmds)
+                });
                 self.inbuf.clear();
             }
             CMD_HISTORY_RESULT => {
@@ -604,11 +695,15 @@ impl Client {
                                     payload: m.body,
                                 })
                                 .collect();
-                            let effects = self.sync.on_history_page(&conv, records, result.has_more);
-                            out.push(self.from_effects(effects));
+                            let effects =
+                                self.sync.on_history_page(&conv, records, result.has_more);
+                            out.push(self.effects_to_outcome(effects));
                         }
                     }
-                    Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                    Err(err) => out.events.push(ClientEvent::Error {
+                        code: 0,
+                        msg: err.to_string(),
+                    }),
                 }
             }
             CMD_PONG => {}
@@ -617,15 +712,28 @@ impl Client {
                     conv: ack.conv,
                     last_seq: ack.last_seq,
                 }),
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_READ_QUERY_RESULT => match proto::ReadQueryResult::decode(&frame.payload) {
-                Ok(rs) => out.events.push(ClientEvent::ReadQueryResult { reads: rs.reads }),
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Ok(rs) => out
+                    .events
+                    .push(ClientEvent::ReadQueryResult { reads: rs.reads }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_DIALOGS_RESULT => match proto::DialogsResult::decode(&frame.payload) {
-                Ok(d) => out.events.push(ClientEvent::DialogsPage { dialogs: d.dialogs }),
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Ok(d) => out
+                    .events
+                    .push(ClientEvent::DialogsPage { dialogs: d.dialogs }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_CONV_OP_RESULT => {
                 let req_id = self
@@ -633,7 +741,8 @@ impl Client {
                     .remove(&frame.seq)
                     .map(|r| r.req_id)
                     .unwrap_or(0);
-                out.events.push(ClientEvent::ConvOpDone { req_id, ok: true });
+                out.events
+                    .push(ClientEvent::ConvOpDone { req_id, ok: true });
             }
             CMD_CONV_MEMBERS_RESULT => match proto::ConvMembersResult::decode(&frame.payload) {
                 Ok(m) => {
@@ -648,7 +757,10 @@ impl Client {
                         info: m.info,
                     });
                 }
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_PROFILES_RESULT => match proto::ProfilesResult::decode(&frame.payload) {
                 Ok(p) => {
@@ -662,7 +774,10 @@ impl Client {
                         profiles: p.profiles,
                     });
                 }
-                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
+                }),
             },
             CMD_HISTORY_EXPORT_CREATE_RESULT | CMD_HISTORY_EXPORT_GET_RESULT => {
                 let req_id = self
@@ -693,30 +808,34 @@ impl Client {
                         proto: self.cfg.proto_version,
                     }
                     .encode();
-                    out.cmds.push(ClientCmd::SendFrame(self.frame(CMD_AUTH, 0, payload)));
+                    out.cmds
+                        .push(ClientCmd::SendFrame(self.frame(CMD_AUTH, 0, payload)));
                 }
                 session::Cmd::SendPing => {
-                    out.cmds.push(ClientCmd::SendFrame(self.frame(CMD_PING, 0, Vec::new())));
+                    out.cmds
+                        .push(ClientCmd::SendFrame(self.frame(CMD_PING, 0, Vec::new())));
                 }
                 session::Cmd::NeedToken => out.events.push(ClientEvent::NeedToken),
-                session::Cmd::StateChanged(state) => out.events.push(ClientEvent::StateChanged(state)),
+                session::Cmd::StateChanged(state) => {
+                    out.events.push(ClientEvent::StateChanged(state))
+                }
                 other => out.cmds.push(ClientCmd::Session(other)),
             }
         }
         out
     }
 
-    fn from_effects(&mut self, effects: Vec<Effect>) -> Outcome {
+    fn effects_to_outcome(&mut self, effects: Vec<Effect>) -> Outcome {
         let mut out = Outcome::default();
         for effect in effects {
             match effect {
                 Effect::Deliver(mut record) => {
                     // 推送不带 cmid;若是自己刚发的这条,用 ack 时记下的
                     // (conv,seq) 映射补上,本地库才能按 cmid 查。
-                    if record.cmid.is_empty() {
-                        if let Some(cmid) = self.acked.remove(&(record.conv.clone(), record.seq)) {
-                            record.cmid = cmid;
-                        }
+                    if record.cmid.is_empty()
+                        && let Some(cmid) = self.acked.remove(&(record.conv.clone(), record.seq))
+                    {
+                        record.cmid = cmid;
                     }
                     out.events.push(ClientEvent::Deliver(record))
                 }
@@ -738,7 +857,12 @@ impl Client {
                     target_seq,
                     revoke_seq,
                 }),
-                Effect::SendAcked { cmid, conv, seq, dup } => {
+                Effect::SendAcked {
+                    cmid,
+                    conv,
+                    seq,
+                    dup,
+                } => {
                     if !conv.is_empty() {
                         if self.acked.len() >= 256 {
                             self.acked.clear();
@@ -773,7 +897,8 @@ impl Client {
                     .encode();
                     let seq = self.next_conn_seq();
                     self.history_inflight.insert(seq, conv);
-                    out.cmds.push(ClientCmd::SendFrame(self.frame(CMD_HISTORY, seq, payload)));
+                    out.cmds
+                        .push(ClientCmd::SendFrame(self.frame(CMD_HISTORY, seq, payload)));
                 }
                 Effect::HistoryIdle { conv } => {
                     // 适配层可用退避定时器重试;P2 先只上报,不自动重排。

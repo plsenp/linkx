@@ -22,6 +22,6 @@ pub mod wire;
 
 pub use client::{Client, ClientCmd, ClientConfig, ClientEvent, Outcome};
 pub use model::{Effect, Kind, PendingSend, Push, Record};
-pub use session::{Cmd, CloseReason, Session, SessionConfig, State, TimerId};
+pub use session::{CloseReason, Cmd, Session, SessionConfig, State, TimerId};
 pub use sync::Sync;
 pub use wire::{Codec, CodecConfig, ConfigError, Frame, WireError, lookup_ext};

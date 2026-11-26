@@ -34,7 +34,11 @@ struct LinkxBuf {
 
 impl LinkxBuf {
     fn zeroed() -> Self {
-        Self { data: ptr::null_mut(), len: 0, cap: 0 }
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
     }
 }
 
@@ -46,11 +50,8 @@ unsafe extern "C" {
     fn linkx_client_new_with_config(config_json: *const c_char) -> *mut c_void;
     fn linkx_client_post(client: *const c_void, request: *const u8, request_len: usize) -> c_int;
     fn linkx_client_next_reply(client: *const c_void, out: *mut LinkxBuf) -> c_int;
-    fn linkx_client_wait_reply(
-        client: *const c_void,
-        timeout_ms: u32,
-        out: *mut LinkxBuf,
-    ) -> c_int;
+    fn linkx_client_wait_reply(client: *const c_void, timeout_ms: u32, out: *mut LinkxBuf)
+    -> c_int;
     fn linkx_reply_free(reply: *mut LinkxBuf);
     fn linkx_client_free(client: *mut c_void);
 }
@@ -114,7 +115,8 @@ fn spawn_gateway(one_push: bool) -> (u16, thread::JoinHandle<()>) {
     let port = lis.local_addr().expect("addr").port();
     let handle = thread::spawn(move || {
         let (mut sock, _) = lis.accept().expect("accept");
-        sock.set_read_timeout(Some(Duration::from_millis(100))).expect("read timeout");
+        sock.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("read timeout");
         let codec = Codec::gateway();
         let mut inbuf = Vec::new();
         let mut saw_auth = false;
@@ -130,8 +132,7 @@ fn spawn_gateway(one_push: bool) -> (u16, thread::JoinHandle<()>) {
                 }
                 Err(_) => break,
             }
-            loop {
-                let Ok((frame, used)) = codec.decode(&inbuf) else { break };
+            while let Ok((frame, used)) = codec.decode(&inbuf) {
                 inbuf.drain(..used);
                 match frame.cmd {
                     CMD_AUTH => {
@@ -148,7 +149,12 @@ fn spawn_gateway(one_push: bool) -> (u16, thread::JoinHandle<()>) {
                         assert_eq!(req.conv, "p:1001:1002");
                         assert_eq!(req.cmid, "m1");
                         assert!(!req.body.is_empty(), "content 不能为空");
-                        let ack = proto::SendAck { cmid: req.cmid, seq: 7, dup: false }.encode();
+                        let ack = proto::SendAck {
+                            cmid: req.cmid,
+                            seq: 7,
+                            dup: false,
+                        }
+                        .encode();
                         send_frame(&mut sock, &codec, Frame::new(CMD_SEND_ACK, frame.seq, ack));
                         if one_push {
                             let push = proto::Push {
@@ -185,7 +191,8 @@ fn spawn_push_gateway(pushes: usize) -> (u16, thread::JoinHandle<()>) {
     let port = lis.local_addr().expect("addr").port();
     let handle = thread::spawn(move || {
         let (mut sock, _) = lis.accept().expect("accept");
-        sock.set_read_timeout(Some(Duration::from_millis(100))).expect("read timeout");
+        sock.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("read timeout");
         let codec = Codec::gateway();
         let mut inbuf = Vec::new();
         let mut auth = false;
@@ -205,8 +212,7 @@ fn spawn_push_gateway(pushes: usize) -> (u16, thread::JoinHandle<()>) {
                 }
                 Err(_) => break,
             }
-            loop {
-                let Ok((frame, used)) = codec.decode(&inbuf) else { break };
+            while let Ok((frame, used)) = codec.decode(&inbuf) {
                 inbuf.drain(..used);
                 match frame.cmd {
                     CMD_AUTH => {
@@ -219,7 +225,12 @@ fn spawn_push_gateway(pushes: usize) -> (u16, thread::JoinHandle<()>) {
                     }
                     CMD_SEND if auth && !triggered => {
                         triggered = true;
-                        let ack = proto::SendAck { cmid: "go".into(), seq: 0, dup: false }.encode();
+                        let ack = proto::SendAck {
+                            cmid: "go".into(),
+                            seq: 0,
+                            dup: false,
+                        }
+                        .encode();
                         send_frame(&mut sock, &codec, Frame::new(CMD_SEND_ACK, frame.seq, ack));
                         for n in 1..=pushes {
                             let push = proto::Push {
@@ -271,15 +282,24 @@ fn c_abi_smoke_end_to_end() {
 
     // 非法 Request 必须被拒绝,且不能把半解码状态喂给状态机。
     let bad = [0xffu8];
-    assert_eq!(unsafe { linkx_client_post(client, bad.as_ptr(), bad.len()) }, -2);
+    assert_eq!(
+        unsafe { linkx_client_post(client, bad.as_ptr(), bad.len()) },
+        -2
+    );
     assert!(
         last_error().contains("invalid Request"),
         "last_error={}",
         last_error()
     );
 
-    let token = Request::ProvideToken { token: "tk-alice".into() }.encode();
-    assert_eq!(unsafe { linkx_client_post(client, token.as_ptr(), token.len()) }, 0);
+    let token = Request::ProvideToken {
+        token: "tk-alice".into(),
+    }
+    .encode();
+    assert_eq!(
+        unsafe { linkx_client_post(client, token.as_ptr(), token.len()) },
+        0
+    );
 
     let ready = Reply::Event(Event::StateChanged { state: 4 }).encode();
     assert!(
@@ -288,8 +308,14 @@ fn c_abi_smoke_end_to_end() {
         last_error()
     );
 
-    let sub = Request::Subscribe { conv: "p:1001:1002".into() }.encode();
-    assert_eq!(unsafe { linkx_client_post(client, sub.as_ptr(), sub.len()) }, 0);
+    let sub = Request::Subscribe {
+        conv: "p:1001:1002".into(),
+    }
+    .encode();
+    assert_eq!(
+        unsafe { linkx_client_post(client, sub.as_ptr(), sub.len()) },
+        0
+    );
 
     // Content{text:{text:"hi"}} 的线格式。
     let content = vec![0x0a, 0x04, 0x0a, 0x02, b'h', b'i'];
@@ -299,7 +325,10 @@ fn c_abi_smoke_end_to_end() {
         content,
     }
     .encode();
-    assert_eq!(unsafe { linkx_client_post(client, send.as_ptr(), send.len()) }, 0);
+    assert_eq!(
+        unsafe { linkx_client_post(client, send.as_ptr(), send.len()) },
+        0
+    );
 
     let acked = Reply::Event(Event::SendAcked {
         cmid: "m1".into(),
@@ -343,9 +372,15 @@ fn c_abi_smoke_end_to_end() {
 
     // 参数校验
     let mut out = LinkxBuf::zeroed();
-    assert_eq!(unsafe { linkx_client_next_reply(ptr::null(), &mut out) }, -1);
+    assert_eq!(
+        unsafe { linkx_client_next_reply(ptr::null(), &mut out) },
+        -1
+    );
     assert_eq!(unsafe { linkx_client_post(client, ptr::null(), 0) }, -1);
-    assert_eq!(unsafe { linkx_client_next_reply(client, ptr::null_mut()) }, -1);
+    assert_eq!(
+        unsafe { linkx_client_next_reply(client, ptr::null_mut()) },
+        -1
+    );
 
     // 重复 free:第一次释放真实 reply 后,第二次应是 no-op。
     let mut reply = LinkxBuf::zeroed();
@@ -381,11 +416,19 @@ fn c_abi_handle_is_thread_safe() {
     assert!(!client.is_null(), "new failed: {}", last_error());
 
     assert!(
-        wait_for(client, |b| b == Reply::NeedToken.encode(), Duration::from_secs(3)).is_some(),
+        wait_for(
+            client,
+            |b| b == Reply::NeedToken.encode(),
+            Duration::from_secs(3)
+        )
+        .is_some(),
         "no NeedToken"
     );
     let token = Request::ProvideToken { token: "tk".into() }.encode();
-    assert_eq!(unsafe { linkx_client_post(client, token.as_ptr(), token.len()) }, 0);
+    assert_eq!(
+        unsafe { linkx_client_post(client, token.as_ptr(), token.len()) },
+        0
+    );
     assert!(
         wait_for(
             client,
@@ -396,7 +439,10 @@ fn c_abi_handle_is_thread_safe() {
         "no Ready"
     );
     let sub = Request::Subscribe { conv: "c1".into() }.encode();
-    assert_eq!(unsafe { linkx_client_post(client, sub.as_ptr(), sub.len()) }, 0);
+    assert_eq!(
+        unsafe { linkx_client_post(client, sub.as_ptr(), sub.len()) },
+        0
+    );
 
     // 触发假网关的推送。
     let go = Request::Send {
@@ -405,7 +451,10 @@ fn c_abi_handle_is_thread_safe() {
         content: vec![0x0a, 0x01, b'x'],
     }
     .encode();
-    assert_eq!(unsafe { linkx_client_post(client, go.as_ptr(), go.len()) }, 0);
+    assert_eq!(
+        unsafe { linkx_client_post(client, go.as_ptr(), go.len()) },
+        0
+    );
 
     let received = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
@@ -440,7 +489,8 @@ fn c_abi_handle_is_thread_safe() {
         handles.push(thread::spawn(move || {
             let req = Request::Foreground.encode();
             for _ in 0..200 {
-                let rc = unsafe { linkx_client_post(addr as *const c_void, req.as_ptr(), req.len()) };
+                let rc =
+                    unsafe { linkx_client_post(addr as *const c_void, req.as_ptr(), req.len()) };
                 assert_eq!(rc, 0, "post failed: {}", last_error());
             }
         }));

@@ -12,8 +12,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 #[derive(Debug)]
 pub enum TlsError {
@@ -205,7 +205,10 @@ mod tests {
         if cfg!(debug_assertions) {
             assert!(client_config(&cfg).is_ok());
         } else {
-            assert!(matches!(client_config(&cfg), Err(TlsError::InsecureDisabled)));
+            assert!(matches!(
+                client_config(&cfg),
+                Err(TlsError::InsecureDisabled)
+            ));
         }
     }
 }

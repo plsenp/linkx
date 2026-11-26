@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
+use linkx_core::client::ClientConfig;
 use linkx_core::control::{Reply, Request};
 use linkx_native::driver::Driver;
 use linkx_native::net::NetworkConfig;
 use linkx_native::proxy::ProxyConfig;
 use linkx_native::tls::TlsConfig;
-use linkx_core::client::ClientConfig;
 
 // C ABI(Dart FFI / cgo)。手写导出与头文件,不经过 UniFFI 的命名/类型系统。
 pub mod c_abi;
@@ -126,9 +126,13 @@ impl LinkxClient {
             Err(err) => {
                 // 保持旧行为:解码失败时用一个空 token 的 ProvideToken 占位,
                 // 不把非法字节交给状态机。调用方应优先使用 C ABI 的明确错误码。
-                let _ = self.driver.lock().expect("driver lock").post(Request::ProvideToken {
-                    token: String::new(),
-                });
+                let _ = self
+                    .driver
+                    .lock()
+                    .expect("driver lock")
+                    .post(Request::ProvideToken {
+                        token: String::new(),
+                    });
                 let _ = err;
             }
         }

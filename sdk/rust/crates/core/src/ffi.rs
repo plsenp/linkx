@@ -5,8 +5,8 @@
 
 use crate::client::{Client, ClientCmd, ClientEvent, Outcome};
 use crate::control::{
-    ConvInfoEntry, ConvMemberEntry, DialogEntry, Event, HistoryRecord, ProfileEntry, ReadStateEntry,
-    Reply, Request, StoreCmd,
+    ConvInfoEntry, ConvMemberEntry, DialogEntry, Event, HistoryRecord, ProfileEntry,
+    ReadStateEntry, Reply, Request, StoreCmd,
 };
 use crate::session::{CloseReason, State, TimerId};
 
@@ -15,7 +15,11 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
     let outcome = match req {
         Request::Connect { .. } => Outcome::default(),
         Request::ProvideToken { token } => client.provide_token(token),
-        Request::Send { conv, cmid, content } => client.send(&conv, &cmid, content),
+        Request::Send {
+            conv,
+            cmid,
+            content,
+        } => client.send(&conv, &cmid, content),
         Request::Revoke { .. } => Outcome::default(), // 待 Client 暴露 Revoke
         Request::Subscribe { conv } => client.subscribe(&conv),
         Request::Unsubscribe { conv } => client.unsubscribe(&conv),
@@ -27,22 +31,34 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
         Request::TimerFired { id, generation } => client.on_timer(timer_id(id), generation),
         Request::Connected => client.on_connected(),
         Request::Close => Outcome::default(),
-        Request::History { conv, direction, seq, limit, req_id } => {
-            client.history(&conv, direction, seq, limit, req_id)
-        }
+        Request::History {
+            conv,
+            direction,
+            seq,
+            limit,
+            req_id,
+        } => client.history(&conv, direction, seq, limit, req_id),
         Request::MarkRead { conv, seq } => client.mark_read(&conv, seq),
         Request::ReadQuery { conv, uids } => client.read_query(&conv, uids),
         Request::Dialogs => client.dialogs(),
         Request::ConvOp { op } => client.conv_op(op),
-        Request::Export { conv, direction, seq, limit, req_id } => {
-            client.export_create(&conv, direction, seq, limit, req_id)
-        }
-        Request::SyncStateLoaded { cursors, tombstones, pending } => {
-            client.sync_state_loaded(cursors, tombstones, pending)
-        }
-        Request::Members { conv, include_left, req_id } => {
-            client.members(&conv, include_left, req_id)
-        }
+        Request::Export {
+            conv,
+            direction,
+            seq,
+            limit,
+            req_id,
+        } => client.export_create(&conv, direction, seq, limit, req_id),
+        Request::SyncStateLoaded {
+            cursors,
+            tombstones,
+            pending,
+        } => client.sync_state_loaded(cursors, tombstones, pending),
+        Request::Members {
+            conv,
+            include_left,
+            req_id,
+        } => client.members(&conv, include_left, req_id),
         Request::Profiles { uids, req_id } => client.profiles(uids, req_id),
         // 本地库查询不经过内核:它们由 native 壳在 driver 线程里直接回答。
         // 走到这里说明适配层漏了拦截 —— 回一个明确错误而不是静默吞掉。
@@ -73,17 +89,33 @@ pub fn outcome_to_replies(outcome: Outcome) -> Vec<Reply> {
         // 同步状态的变化同时是存储指令:游标/墓碑/pending 必须落盘,否则崩溃后重放
         // 会退化成"从零重同步"。存储指令与业务事件走两条通道。
         match &event {
-            ClientEvent::Cursor { conv, last_seq, max_seq } => {
+            ClientEvent::Cursor {
+                conv,
+                last_seq,
+                max_seq,
+            } => {
                 replies.push(Reply::StoreCmd {
                     id: store_id,
-                    cmd: StoreCmd::PersistCursor { conv: conv.clone(), last_seq: *last_seq, max_seq: *max_seq },
+                    cmd: StoreCmd::PersistCursor {
+                        conv: conv.clone(),
+                        last_seq: *last_seq,
+                        max_seq: *max_seq,
+                    },
                 });
                 store_id += 1;
             }
-            ClientEvent::RecordRevoked { conv, target_seq, revoke_seq } => {
+            ClientEvent::RecordRevoked {
+                conv,
+                target_seq,
+                revoke_seq,
+            } => {
                 replies.push(Reply::StoreCmd {
                     id: store_id,
-                    cmd: StoreCmd::PersistTombstone { conv: conv.clone(), target_seq: *target_seq, revoke_seq: *revoke_seq },
+                    cmd: StoreCmd::PersistTombstone {
+                        conv: conv.clone(),
+                        target_seq: *target_seq,
+                        revoke_seq: *revoke_seq,
+                    },
                 });
                 store_id += 1;
             }
@@ -124,7 +156,11 @@ fn session_cmd_to_reply(cmd: crate::session::Cmd) -> Reply {
         crate::session::Cmd::CloseSocket { reason } => Reply::CloseSocket {
             reason: close_reason(reason),
         },
-        crate::session::Cmd::ScheduleTimer { id, generation, after_ms } => Reply::ScheduleTimer {
+        crate::session::Cmd::ScheduleTimer {
+            id,
+            generation,
+            after_ms,
+        } => Reply::ScheduleTimer {
             id: timer_code(id),
             generation,
             after_ms,
@@ -157,7 +193,15 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
             cmid: record.cmid,
             payload: record.payload,
         },
-        ClientEvent::Cursor { conv, last_seq, max_seq } => Event::Cursor { conv, last_seq, max_seq },
+        ClientEvent::Cursor {
+            conv,
+            last_seq,
+            max_seq,
+        } => Event::Cursor {
+            conv,
+            last_seq,
+            max_seq,
+        },
         ClientEvent::RecordRevoked {
             conv,
             target_seq,
@@ -175,7 +219,13 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
         ClientEvent::HistoryRequested { conv, from_seq } => {
             Event::HistoryRequested { conv, from_seq }
         }
-        ClientEvent::HistoryPage { req_id, conv, records, has_more, older } => Event::HistoryPage {
+        ClientEvent::HistoryPage {
+            req_id,
+            conv,
+            records,
+            has_more,
+            older,
+        } => Event::HistoryPage {
             req_id,
             conv,
             records: records
@@ -223,7 +273,11 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
             code: 0,
             msg: String::new(),
         },
-        ClientEvent::MembersPage { req_id, members, info } => Event::MembersPage {
+        ClientEvent::MembersPage {
+            req_id,
+            members,
+            info,
+        } => Event::MembersPage {
             req_id,
             members: members
                 .into_iter()
@@ -257,9 +311,15 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
                 })
                 .collect(),
         },
-        ClientEvent::ExportResult { req_id, ok, payload } => {
-            Event::ExportResult { req_id, ok, payload }
-        }
+        ClientEvent::ExportResult {
+            req_id,
+            ok,
+            payload,
+        } => Event::ExportResult {
+            req_id,
+            ok,
+            payload,
+        },
     };
     vec![Reply::Event(ev)]
 }
@@ -319,11 +379,26 @@ mod tests {
     #[test]
     fn provide_token_produces_auth_frame() {
         let mut c = Client::new(ClientConfig::default());
-        execute(&mut c, Request::Connect { device: "ios".into(), proto_version: 1 });
+        execute(
+            &mut c,
+            Request::Connect {
+                device: "ios".into(),
+                proto_version: 1,
+            },
+        );
         c.start();
         c.on_connected();
-        let replies = execute(&mut c, Request::ProvideToken { token: "tok".into() });
-        assert!(replies.iter().any(|r| matches!(r, Reply::Frame { bytes } if !bytes.is_empty())));
+        let replies = execute(
+            &mut c,
+            Request::ProvideToken {
+                token: "tok".into(),
+            },
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|r| matches!(r, Reply::Frame { bytes } if !bytes.is_empty()))
+        );
     }
 
     #[test]
@@ -344,9 +419,13 @@ mod tests {
         };
         let replies = outcome_to_replies(outcome);
         let stored = replies.iter().find_map(|r| match r {
-            Reply::StoreCmd { cmd: StoreCmd::UpsertMsgs { conv, seq, payload, .. }, .. } => {
-                Some((conv.clone(), *seq, payload.clone()))
-            }
+            Reply::StoreCmd {
+                cmd:
+                    StoreCmd::UpsertMsgs {
+                        conv, seq, payload, ..
+                    },
+                ..
+            } => Some((conv.clone(), *seq, payload.clone())),
             _ => None,
         });
         assert_eq!(stored, Some(("c1".into(), 7, b"hi".to_vec())));
@@ -360,16 +439,34 @@ mod tests {
         let outcome = Outcome {
             cmds: Vec::new(),
             events: vec![
-                ClientEvent::RecordRevoked { conv: "c1".into(), target_seq: 1, revoke_seq: 2 },
-                ClientEvent::SendFailed { cmid: "m1".into(), retryable: true },
-                ClientEvent::Error { code: 4, msg: "timeout".into() },
-                ClientEvent::Fatal { reason: "bad proto".into() },
-                ClientEvent::HistoryRequested { conv: "c1".into(), from_seq: 3 },
+                ClientEvent::RecordRevoked {
+                    conv: "c1".into(),
+                    target_seq: 1,
+                    revoke_seq: 2,
+                },
+                ClientEvent::SendFailed {
+                    cmid: "m1".into(),
+                    retryable: true,
+                },
+                ClientEvent::Error {
+                    code: 4,
+                    msg: "timeout".into(),
+                },
+                ClientEvent::Fatal {
+                    reason: "bad proto".into(),
+                },
+                ClientEvent::HistoryRequested {
+                    conv: "c1".into(),
+                    from_seq: 3,
+                },
             ],
         };
         let replies = outcome_to_replies(outcome);
         assert_eq!(
-            replies.iter().filter(|r| matches!(r, Reply::Event(_))).count(),
+            replies
+                .iter()
+                .filter(|r| matches!(r, Reply::Event(_)))
+                .count(),
             5
         );
         // RecordRevoked 同时产生持久化指令(墓碑),事件与存储是两条通道。
@@ -384,7 +481,11 @@ mod tests {
         use crate::client::{ClientEvent, Outcome};
         let outcome = Outcome {
             cmds: Vec::new(),
-            events: vec![ClientEvent::Cursor { conv: "c1".into(), last_seq: 5, max_seq: 9 }],
+            events: vec![ClientEvent::Cursor {
+                conv: "c1".into(),
+                last_seq: 5,
+                max_seq: 9,
+            }],
         };
         let replies = outcome_to_replies(outcome);
         assert!(replies.iter().any(|r| matches!(r, Reply::StoreCmd { .. })));
@@ -394,12 +495,23 @@ mod tests {
     #[test]
     fn open_socket_maps_to_reply() {
         let mut c = Client::new(ClientConfig::default());
-        let replies = execute(&mut c, Request::Connect { device: "ios".into(), proto_version: 1 });
+        let replies = execute(
+            &mut c,
+            Request::Connect {
+                device: "ios".into(),
+                proto_version: 1,
+            },
+        );
         let _ = replies;
-        let replies = c.start().cmds.iter().map(|cmd| match cmd {
-            ClientCmd::Session(crate::session::Cmd::OpenSocket) => Reply::OpenSocket,
-            _ => Reply::NeedToken,
-        }).collect::<Vec<_>>();
+        let replies = c
+            .start()
+            .cmds
+            .iter()
+            .map(|cmd| match cmd {
+                ClientCmd::Session(crate::session::Cmd::OpenSocket) => Reply::OpenSocket,
+                _ => Reply::NeedToken,
+            })
+            .collect::<Vec<_>>();
         assert!(replies.contains(&Reply::OpenSocket));
     }
 }

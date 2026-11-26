@@ -35,7 +35,12 @@ fn spec_lines() -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn assert_roundtrip<T>(name: &str, bytes: &[u8], decode: impl Fn(&[u8]) -> Result<T, proto::ProtoError>, encode: impl Fn(&T) -> Vec<u8>) -> T {
+fn assert_roundtrip<T>(
+    name: &str,
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Result<T, proto::ProtoError>,
+    encode: impl Fn(&T) -> Vec<u8>,
+) -> T {
     let decoded = decode(bytes).unwrap_or_else(|e| panic!("{name}: decode: {e}"));
     let re = encode(&decoded);
     assert_eq!(re, bytes, "{name}: re-encode mismatch");

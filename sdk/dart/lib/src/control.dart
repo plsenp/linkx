@@ -243,9 +243,14 @@ class MarkReadRequest extends LinkxRequest {
   final int seq;
 
   @override
-  Uint8List encode() =>
-      (_Writer()..message(18, (_Writer()..string(1, conv)..uint(2, seq)).take()))
-          .take();
+  Uint8List encode() => (_Writer()
+        ..message(
+            18,
+            (_Writer()
+                  ..string(1, conv)
+                  ..uint(2, seq))
+                .take()))
+      .take();
 }
 
 /// 已读查询。uids 为空表示查自己。
@@ -315,7 +320,8 @@ class ExportCreateRequest extends LinkxRequest {
 
 /// 启动时回灌同步状态的一条会话游标。
 class ConvCursor {
-  const ConvCursor({required this.conv, required this.lastSeq, required this.maxSeq});
+  const ConvCursor(
+      {required this.conv, required this.lastSeq, required this.maxSeq});
   final String conv;
   final int lastSeq;
   final int maxSeq;
@@ -323,7 +329,8 @@ class ConvCursor {
 
 /// 回灌的一条墓碑。
 class SyncTombstone {
-  const SyncTombstone({required this.conv, required this.targetSeq, required this.revokeSeq});
+  const SyncTombstone(
+      {required this.conv, required this.targetSeq, required this.revokeSeq});
   final String conv;
   final int targetSeq;
   final int revokeSeq;
@@ -331,7 +338,8 @@ class SyncTombstone {
 
 /// 回灌的一条待发送消息。
 class PendingSendState {
-  const PendingSendState({required this.cmid, required this.conv, required this.content});
+  const PendingSendState(
+      {required this.cmid, required this.conv, required this.content});
   final String cmid;
   final String conv;
   final List<int> content;
@@ -384,7 +392,8 @@ class SyncStateLoadedRequest extends LinkxRequest {
 
 /// 拉群成员列表。
 class MembersRequest extends LinkxRequest {
-  const MembersRequest({required this.conv, this.includeLeft = false, required this.reqId});
+  const MembersRequest(
+      {required this.conv, this.includeLeft = false, required this.reqId});
   final String conv;
   final bool includeLeft;
   final int reqId;
@@ -751,14 +760,16 @@ class ConvOpDoneEvent extends LinkxEvent {
 }
 
 class ExportResultEvent extends LinkxEvent {
-  const ExportResultEvent({required this.reqId, required this.ok, required this.payload});
+  const ExportResultEvent(
+      {required this.reqId, required this.ok, required this.payload});
   final int reqId;
   final bool ok;
   final Uint8List payload;
 }
 
 class ReadReceiptEvent extends LinkxEvent {
-  const ReadReceiptEvent({required this.conv, required this.readerUid, required this.lastSeq});
+  const ReadReceiptEvent(
+      {required this.conv, required this.readerUid, required this.lastSeq});
   final String conv;
   final int readerUid;
   final int lastSeq;
@@ -799,7 +810,8 @@ class ConvInfoItem {
 }
 
 class MembersPageEvent extends LinkxEvent {
-  const MembersPageEvent({required this.reqId, required this.members, this.info});
+  const MembersPageEvent(
+      {required this.reqId, required this.members, this.info});
   final int reqId;
   final List<ConvMemberItem> members;
   final ConvInfoItem? info;
@@ -1283,7 +1295,9 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
         return HistoryPageEvent(
           reqId: _messageUint(inner, 1),
           conv: _messageString(inner, 2),
-          records: _messages(inner, 3).map(_decodeHistoryRecord).toList(growable: false),
+          records: _messages(inner, 3)
+              .map(_decodeHistoryRecord)
+              .toList(growable: false),
           hasMore: _messageUint(inner, 4) != 0,
           older: _messageUint(inner, 5).toSigned(32),
         );
@@ -1303,7 +1317,8 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
         );
       case 15:
         return DialogsPageEvent(
-          dialogs: _messages(inner, 1).map(_decodeDialog).toList(growable: false),
+          dialogs:
+              _messages(inner, 1).map(_decodeDialog).toList(growable: false),
         );
       case 16:
         return ConvOpDoneEvent(
@@ -1327,18 +1342,24 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
       case 19:
         return MembersPageEvent(
           reqId: _messageUint(inner, 1),
-          members: _messages(inner, 2).map(_decodeMember).toList(growable: false),
-          info: _messages(inner, 3).isEmpty ? null : _decodeConvInfo(_messages(inner, 3).first),
+          members:
+              _messages(inner, 2).map(_decodeMember).toList(growable: false),
+          info: _messages(inner, 3).isEmpty
+              ? null
+              : _decodeConvInfo(_messages(inner, 3).first),
         );
       case 20:
         return ProfilesPageEvent(
           reqId: _messageUint(inner, 1),
-          profiles: _messages(inner, 2).map(_decodeProfile).toList(growable: false),
+          profiles:
+              _messages(inner, 2).map(_decodeProfile).toList(growable: false),
         );
       case 21:
         return MessageQueryPageEvent(
           reqId: _messageUint(inner, 1),
-          records: _messages(inner, 2).map(_decodeStoredMessage).toList(growable: false),
+          records: _messages(inner, 2)
+              .map(_decodeStoredMessage)
+              .toList(growable: false),
           hasMore: _messageUint(inner, 3) != 0,
           nextBeforeSeq: _messageUint(inner, 4),
           nextBeforeTs: _messageUint(inner, 5),

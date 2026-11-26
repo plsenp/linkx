@@ -43,12 +43,12 @@ const (
 	cmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)
 	cmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)
 
-	cmdConvOp          = uint16(gatewayv1.Cmd_CMD_CONV_OP)
-	cmdConvOpResult    = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT)
-	cmdConvMembers     = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS)
+	cmdConvOp            = uint16(gatewayv1.Cmd_CMD_CONV_OP)
+	cmdConvOpResult      = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT)
+	cmdConvMembers       = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS)
 	cmdConvMembersResult = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS_RESULT)
-	cmdProfiles        = uint16(gatewayv1.Cmd_CMD_PROFILES)
-	cmdProfilesResult  = uint16(gatewayv1.Cmd_CMD_PROFILES_RESULT)
+	cmdProfiles          = uint16(gatewayv1.Cmd_CMD_PROFILES)
+	cmdProfilesResult    = uint16(gatewayv1.Cmd_CMD_PROFILES_RESULT)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。

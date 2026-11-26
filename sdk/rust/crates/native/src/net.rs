@@ -60,6 +60,10 @@ pub struct NetworkConfig {
 }
 
 /// 已建立的连接。实现 AsyncRead/AsyncWrite,可直接套 `FramePump`。
+///
+/// TLS 变体比 Plain 大得多,但这里刻意不 Box:TLS 是最常见的生产路径,
+/// 每次读写都多一次指针跳转,而 enum 本身只在连接建立时构造一次。
+#[allow(clippy::large_enum_variant)]
 pub enum Connection {
     Plain(TcpStream),
     Tls(TlsStream<TcpStream>),

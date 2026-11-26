@@ -70,8 +70,7 @@ class LinkxConfig {
   /// 路径由宿主决定(桌面一般是应用数据目录);目录不存在会自动创建。
   final String? storePath;
 
-  bool get needsJsonConfig =>
-      tls != null || proxy != null || storePath != null;
+  bool get needsJsonConfig => tls != null || proxy != null || storePath != null;
 
   /// 传给 `linkx_client_new_with_config` 的 JSON。
   String toJson() => jsonEncode({

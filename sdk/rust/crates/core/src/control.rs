@@ -101,18 +101,42 @@ impl<'a> R<'a> {
 /// 宿主 -> 内核。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Connect { device: String, proto_version: u32 },
-    ProvideToken { token: String },
-    Send { conv: String, cmid: String, content: Vec<u8> },
-    Revoke { conv: String, cmid: String, target_seq: i64 },
-    Subscribe { conv: String },
-    Unsubscribe { conv: String },
+    Connect {
+        device: String,
+        proto_version: u32,
+    },
+    ProvideToken {
+        token: String,
+    },
+    Send {
+        conv: String,
+        cmid: String,
+        content: Vec<u8>,
+    },
+    Revoke {
+        conv: String,
+        cmid: String,
+        target_seq: i64,
+    },
+    Subscribe {
+        conv: String,
+    },
+    Unsubscribe {
+        conv: String,
+    },
     NetworkChanged,
     Foreground,
     Background,
-    SocketData { bytes: Vec<u8> },
-    SocketClosed { reason: String },
-    TimerFired { id: u32, generation: u64 },
+    SocketData {
+        bytes: Vec<u8>,
+    },
+    SocketClosed {
+        reason: String,
+    },
+    TimerFired {
+        id: u32,
+        generation: u64,
+    },
     Connected,
     Close,
 
@@ -127,14 +151,22 @@ pub enum Request {
         req_id: u32,
     },
     /// 上报已读位置。结果会更新本地已读水位(多端可能更靠前)。
-    MarkRead { conv: String, seq: i64 },
+    MarkRead {
+        conv: String,
+        seq: i64,
+    },
     /// 查某个会话里若干 uid 的已读位置。uids 为空表示查自己。
-    ReadQuery { conv: String, uids: Vec<i64> },
+    ReadQuery {
+        conv: String,
+        uids: Vec<i64>,
+    },
     /// 拉群会话列表(含群资料/未读)。
     Dialogs,
     /// 群管理操作。op 是 gateway 原样的 ConvOpRequest 字节 ——
     /// 协议形状由 gateway 定义,内核不做二次建模。
-    ConvOp { op: Vec<u8> },
+    ConvOp {
+        op: Vec<u8>,
+    },
     /// 冷数据导出(历史翻到热表尽头之后)。
     Export {
         conv: String,
@@ -157,12 +189,17 @@ pub enum Request {
         req_id: u32,
     },
     /// 批量取用户资料。
-    Profiles { uids: Vec<i64>, req_id: u32 },
+    Profiles {
+        uids: Vec<i64>,
+        req_id: u32,
+    },
     /// 本地消息查询。这条请求**不经过内核**:native 壳的本地库直接回答,
     /// core 收到它只会返回一个"由宿主库处理"的错误(不可能发生,防御用)。
     QueryMessages(QueryMessagesReq),
     /// 本地库统计。
-    LocalStats { req_id: u32 },
+    LocalStats {
+        req_id: u32,
+    },
     /// 清理本地库。
     ClearLocal(ClearLocalReq),
 }
@@ -245,7 +282,10 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let mut inner = Vec::new();
         let tag = match self {
-            Self::Connect { device, proto_version } => {
+            Self::Connect {
+                device,
+                proto_version,
+            } => {
                 put_string(&mut inner, 1, device);
                 put_uint(&mut inner, 2, *proto_version as u64);
                 1
@@ -254,13 +294,21 @@ impl Request {
                 put_string(&mut inner, 1, token);
                 2
             }
-            Self::Send { conv, cmid, content } => {
+            Self::Send {
+                conv,
+                cmid,
+                content,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_string(&mut inner, 2, cmid);
                 put_bytes(&mut inner, 3, content);
                 3
             }
-            Self::Revoke { conv, cmid, target_seq } => {
+            Self::Revoke {
+                conv,
+                cmid,
+                target_seq,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_string(&mut inner, 2, cmid);
                 put_uint(&mut inner, 3, *target_seq as u64);
@@ -292,7 +340,13 @@ impl Request {
             }
             Self::Connected => 16,
             Self::Close => 15,
-            Self::History { conv, direction, seq, limit, req_id } => {
+            Self::History {
+                conv,
+                direction,
+                seq,
+                limit,
+                req_id,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *direction as u64);
                 put_uint(&mut inner, 3, *seq as u64);
@@ -315,7 +369,13 @@ impl Request {
                 put_bytes(&mut inner, 1, op);
                 21
             }
-            Self::Export { conv, direction, seq, limit, req_id } => {
+            Self::Export {
+                conv,
+                direction,
+                seq,
+                limit,
+                req_id,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *direction as u64);
                 put_uint(&mut inner, 3, *seq as u64);
@@ -323,7 +383,11 @@ impl Request {
                 put_uint(&mut inner, 5, *req_id as u64);
                 22
             }
-            Self::SyncStateLoaded { cursors, tombstones, pending } => {
+            Self::SyncStateLoaded {
+                cursors,
+                tombstones,
+                pending,
+            } => {
                 for c in cursors {
                     let mut b = Vec::new();
                     put_string(&mut b, 1, &c.conv);
@@ -347,7 +411,11 @@ impl Request {
                 }
                 23
             }
-            Self::Members { conv, include_left, req_id } => {
+            Self::Members {
+                conv,
+                include_left,
+                req_id,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *include_left as u64);
                 put_uint(&mut inner, 3, *req_id as u64);
@@ -412,9 +480,14 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::Connect { device, proto_version })
+                Ok(Self::Connect {
+                    device,
+                    proto_version,
+                })
             }
-            2 => Ok(Self::ProvideToken { token: first_string(inner)? }),
+            2 => Ok(Self::ProvideToken {
+                token: first_string(inner)?,
+            }),
             3 => {
                 let (mut conv, mut cmid, mut content) = (String::new(), String::new(), Vec::new());
                 while let Some((f, w)) = r.next()? {
@@ -425,7 +498,11 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::Send { conv, cmid, content })
+                Ok(Self::Send {
+                    conv,
+                    cmid,
+                    content,
+                })
             }
             4 => {
                 let (mut conv, mut cmid, mut target_seq) = (String::new(), String::new(), 0i64);
@@ -437,10 +514,18 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::Revoke { conv, cmid, target_seq })
+                Ok(Self::Revoke {
+                    conv,
+                    cmid,
+                    target_seq,
+                })
             }
-            5 => Ok(Self::Subscribe { conv: first_string(inner)? }),
-            6 => Ok(Self::Unsubscribe { conv: first_string(inner)? }),
+            5 => Ok(Self::Subscribe {
+                conv: first_string(inner)?,
+            }),
+            6 => Ok(Self::Unsubscribe {
+                conv: first_string(inner)?,
+            }),
             8 => Ok(Self::NetworkChanged),
             9 => Ok(Self::Foreground),
             10 => Ok(Self::Background),
@@ -454,7 +539,9 @@ impl Request {
                 }
                 Ok(Self::SocketData { bytes })
             }
-            12 => Ok(Self::SocketClosed { reason: first_string(inner)? }),
+            12 => Ok(Self::SocketClosed {
+                reason: first_string(inner)?,
+            }),
             13 => {
                 let (mut id, mut generation) = (0u32, 0u64);
                 while let Some((f, w)) = r.next()? {
@@ -481,7 +568,13 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::History { conv, direction, seq, limit, req_id })
+                Ok(Self::History {
+                    conv,
+                    direction,
+                    seq,
+                    limit,
+                    req_id,
+                })
             }
             18 => {
                 let (mut conv, mut seq) = (String::new(), 0i64);
@@ -532,7 +625,13 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::Export { conv, direction, seq, limit, req_id })
+                Ok(Self::Export {
+                    conv,
+                    direction,
+                    seq,
+                    limit,
+                    req_id,
+                })
             }
             23 => {
                 let (mut cursors, mut tombstones, mut pending) =
@@ -545,7 +644,11 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::SyncStateLoaded { cursors, tombstones, pending })
+                Ok(Self::SyncStateLoaded {
+                    cursors,
+                    tombstones,
+                    pending,
+                })
             }
             24 => {
                 let (mut conv, mut include_left, mut req_id) = (String::new(), false, 0u32);
@@ -557,7 +660,11 @@ impl Request {
                         _ => r.skip(w)?,
                     }
                 }
-                Ok(Self::Members { conv, include_left, req_id })
+                Ok(Self::Members {
+                    conv,
+                    include_left,
+                    req_id,
+                })
             }
             25 => {
                 let (mut uids, mut req_id) = (Vec::new(), 0u32);
@@ -648,7 +755,11 @@ fn decode_cursor(b: &[u8]) -> Result<ConvCursor, ProtoError> {
             _ => r.skip(w)?,
         }
     }
-    Ok(ConvCursor { conv: c, last_seq, max_seq })
+    Ok(ConvCursor {
+        conv: c,
+        last_seq,
+        max_seq,
+    })
 }
 
 fn decode_tombstone(b: &[u8]) -> Result<Tombstone, ProtoError> {
@@ -662,7 +773,11 @@ fn decode_tombstone(b: &[u8]) -> Result<Tombstone, ProtoError> {
             _ => r.skip(w)?,
         }
     }
-    Ok(Tombstone { conv: c, target_seq, revoke_seq })
+    Ok(Tombstone {
+        conv: c,
+        target_seq,
+        revoke_seq,
+    })
 }
 
 fn decode_pending(b: &[u8]) -> Result<PendingSendState, ProtoError> {
@@ -676,7 +791,11 @@ fn decode_pending(b: &[u8]) -> Result<PendingSendState, ProtoError> {
             _ => r.skip(w)?,
         }
     }
-    Ok(PendingSendState { cmid, conv, content })
+    Ok(PendingSendState {
+        cmid,
+        conv,
+        content,
+    })
 }
 
 fn first_string(inner: &[u8]) -> Result<String, ProtoError> {
@@ -693,20 +812,36 @@ fn first_string(inner: &[u8]) -> Result<String, ProtoError> {
 /// 内核 -> 宿主。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    Frame { bytes: Vec<u8> },
+    Frame {
+        bytes: Vec<u8>,
+    },
     OpenSocket,
-    CloseSocket { reason: u32 },
-    ScheduleTimer { id: u32, generation: u64, after_ms: u64 },
-    CancelTimer { id: u32, generation: u64 },
+    CloseSocket {
+        reason: u32,
+    },
+    ScheduleTimer {
+        id: u32,
+        generation: u64,
+        after_ms: u64,
+    },
+    CancelTimer {
+        id: u32,
+        generation: u64,
+    },
     NeedToken,
     Event(Event),
-    StoreCmd { id: u64, cmd: StoreCmd },
+    StoreCmd {
+        id: u64,
+        cmd: StoreCmd,
+    },
 }
 
 /// 业务事件(子集)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    StateChanged { state: u32 },
+    StateChanged {
+        state: u32,
+    },
     /// 一条按序交付的消息。字段与 `linkx.sdk.v1.Record` 一致:
     /// payload 是业务 protobuf(普通消息为 `linkx.msg.v1.Content`)。
     Deliver {
@@ -718,14 +853,39 @@ pub enum Event {
         cmid: String,
         payload: Vec<u8>,
     },
-    Cursor { conv: String, last_seq: i64, max_seq: i64 },
-    SendAcked { cmid: String, seq: i64, dup: bool },
-    Revoked { conv: String, target_seq: i64, revoke_seq: i64 },
-    SendFailed { cmid: String, retryable: bool },
-    Error { code: i32, msg: String },
-    Kicked { reason: String },
-    Fatal { reason: String },
-    HistoryRequested { conv: String, from_seq: i64 },
+    Cursor {
+        conv: String,
+        last_seq: i64,
+        max_seq: i64,
+    },
+    SendAcked {
+        cmid: String,
+        seq: i64,
+        dup: bool,
+    },
+    Revoked {
+        conv: String,
+        target_seq: i64,
+        revoke_seq: i64,
+    },
+    SendFailed {
+        cmid: String,
+        retryable: bool,
+    },
+    Error {
+        code: i32,
+        msg: String,
+    },
+    Kicked {
+        reason: String,
+    },
+    Fatal {
+        reason: String,
+    },
+    HistoryRequested {
+        conv: String,
+        from_seq: i64,
+    },
 
     // ---- 宿主主动查询/操作的结果(2026-11-26 追加) ----
     /// 主动拉取的历史页。与内核补拉的结果分开:这里只给宿主看,不动游标。
@@ -737,16 +897,43 @@ pub enum Event {
         older: i32,
     },
     /// 已读上报的结果。last_seq 是**落库后**的位置,可能比请求大。
-    ReadAcked { conv: String, last_seq: i64 },
-    ReadQueryResult { reads: Vec<ReadStateEntry> },
-    DialogsPage { dialogs: Vec<DialogEntry> },
+    ReadAcked {
+        conv: String,
+        last_seq: i64,
+    },
+    ReadQueryResult {
+        reads: Vec<ReadStateEntry>,
+    },
+    DialogsPage {
+        dialogs: Vec<DialogEntry>,
+    },
     /// 群管理操作的受理确认。业务失败走 Error 事件(与网关一致)。
-    ConvOpDone { req_id: u32, ok: bool, code: i32, msg: String },
-    ExportResult { req_id: u32, ok: bool, payload: Vec<u8> },
+    ConvOpDone {
+        req_id: u32,
+        ok: bool,
+        code: i32,
+        msg: String,
+    },
+    ExportResult {
+        req_id: u32,
+        ok: bool,
+        payload: Vec<u8>,
+    },
     /// 单聊对方的已读回执(不占 seq,由服务端推送)。
-    ReadReceipt { conv: String, reader_uid: i64, last_seq: i64 },
-    MembersPage { req_id: u32, members: Vec<ConvMemberEntry>, info: Option<ConvInfoEntry> },
-    ProfilesPage { req_id: u32, profiles: Vec<ProfileEntry> },
+    ReadReceipt {
+        conv: String,
+        reader_uid: i64,
+        last_seq: i64,
+    },
+    MembersPage {
+        req_id: u32,
+        members: Vec<ConvMemberEntry>,
+        info: Option<ConvInfoEntry>,
+    },
+    ProfilesPage {
+        req_id: u32,
+        profiles: Vec<ProfileEntry>,
+    },
 
     // ---- 本地库(native 壳回答,2026-11-26 追加) ----
     /// 本地消息查询结果。分页游标回给宿主,下一次请求带回来。
@@ -766,7 +953,10 @@ pub enum Event {
         pending_count: i64,
         db_bytes: i64,
     },
-    ClearedResult { req_id: u32, deleted: i64 },
+    ClearedResult {
+        req_id: u32,
+        deleted: i64,
+    },
 }
 
 /// 历史页里的一条记录(与 `linkx.history.v1.Message` 对齐的展示字段)。
@@ -840,7 +1030,11 @@ impl Reply {
                 put_uint(&mut inner, 1, *reason as u64);
                 3
             }
-            Self::ScheduleTimer { id, generation, after_ms } => {
+            Self::ScheduleTimer {
+                id,
+                generation,
+                after_ms,
+            } => {
                 put_uint(&mut inner, 1, *id as u64);
                 put_uint(&mut inner, 2, *generation);
                 put_uint(&mut inner, 3, *after_ms);
@@ -864,7 +1058,15 @@ impl Reply {
                         put_uint(&mut ev, 1, *state as u64);
                         1
                     }
-                    Event::Deliver { conv, seq, ts, sender, kind, cmid, payload } => {
+                    Event::Deliver {
+                        conv,
+                        seq,
+                        ts,
+                        sender,
+                        kind,
+                        cmid,
+                        payload,
+                    } => {
                         // Event.delivered 的 payload 本身就是 Record 消息;
                         // 外层 put_bytes(field=3) 已经负责 oneof 包装,这里
                         // 不能再包一层,否则 Record 会变成 Record{Record{...}}。
@@ -877,7 +1079,11 @@ impl Reply {
                         put_bytes(&mut ev, 7, payload);
                         3
                     }
-                    Event::Cursor { conv, last_seq, max_seq } => {
+                    Event::Cursor {
+                        conv,
+                        last_seq,
+                        max_seq,
+                    } => {
                         put_string(&mut ev, 1, conv);
                         put_uint(&mut ev, 2, *last_seq as u64);
                         put_uint(&mut ev, 3, *max_seq as u64);
@@ -889,7 +1095,11 @@ impl Reply {
                         put_uint(&mut ev, 3, *dup as u64);
                         6
                     }
-                    Event::Revoked { conv, target_seq, revoke_seq } => {
+                    Event::Revoked {
+                        conv,
+                        target_seq,
+                        revoke_seq,
+                    } => {
                         put_string(&mut ev, 1, conv);
                         put_uint(&mut ev, 2, *target_seq as u64);
                         put_uint(&mut ev, 3, *revoke_seq as u64);
@@ -918,7 +1128,13 @@ impl Reply {
                         put_uint(&mut ev, 2, *from_seq as u64);
                         11
                     }
-                    Event::HistoryPage { req_id, conv, records, has_more, older } => {
+                    Event::HistoryPage {
+                        req_id,
+                        conv,
+                        records,
+                        has_more,
+                        older,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         put_string(&mut ev, 2, conv);
                         for rec in records {
@@ -964,26 +1180,43 @@ impl Reply {
                         }
                         15
                     }
-                    Event::ConvOpDone { req_id, ok, code, msg } => {
+                    Event::ConvOpDone {
+                        req_id,
+                        ok,
+                        code,
+                        msg,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         put_uint(&mut ev, 2, *ok as u64);
                         put_uint(&mut ev, 3, *code as u64);
                         put_string(&mut ev, 4, msg);
                         16
                     }
-                    Event::ExportResult { req_id, ok, payload } => {
+                    Event::ExportResult {
+                        req_id,
+                        ok,
+                        payload,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         put_uint(&mut ev, 2, *ok as u64);
                         put_bytes(&mut ev, 3, payload);
                         17
                     }
-                    Event::ReadReceipt { conv, reader_uid, last_seq } => {
+                    Event::ReadReceipt {
+                        conv,
+                        reader_uid,
+                        last_seq,
+                    } => {
                         put_string(&mut ev, 1, conv);
                         put_uint(&mut ev, 2, *reader_uid as u64);
                         put_uint(&mut ev, 3, *last_seq as u64);
                         18
                     }
-                    Event::MembersPage { req_id, members, info } => {
+                    Event::MembersPage {
+                        req_id,
+                        members,
+                        info,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         for m in members {
                             let mut b = Vec::new();
@@ -1019,7 +1252,13 @@ impl Reply {
                         }
                         20
                     }
-                    Event::MessageQueryPage { req_id, records, has_more, next_before_seq, next_before_ts } => {
+                    Event::MessageQueryPage {
+                        req_id,
+                        records,
+                        has_more,
+                        next_before_seq,
+                        next_before_ts,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         for r in records {
                             let mut b = Vec::new();
@@ -1037,7 +1276,13 @@ impl Reply {
                         put_uint(&mut ev, 5, *next_before_ts as u64);
                         21
                     }
-                    Event::LocalStatsResult { req_id, msg_count, conv_count, pending_count, db_bytes } => {
+                    Event::LocalStatsResult {
+                        req_id,
+                        msg_count,
+                        conv_count,
+                        pending_count,
+                        db_bytes,
+                    } => {
                         put_uint(&mut ev, 1, *req_id as u64);
                         put_uint(&mut ev, 2, *msg_count as u64);
                         put_uint(&mut ev, 3, *conv_count as u64);
@@ -1080,7 +1325,10 @@ mod tests {
             proto_version: 2,
         };
         assert_eq!(Request::decode(&req.encode()).unwrap(), req);
-        assert_eq!(Request::decode(&Request::Foreground.encode()).unwrap(), Request::Foreground);
+        assert_eq!(
+            Request::decode(&Request::Foreground.encode()).unwrap(),
+            Request::Foreground
+        );
     }
 
     #[test]
@@ -1091,8 +1339,13 @@ mod tests {
                 cmid: "m1".into(),
                 target_seq: 42,
             },
-            Request::SocketData { bytes: vec![0, 1, 2, 255] },
-            Request::TimerFired { id: 4, generation: 99 },
+            Request::SocketData {
+                bytes: vec![0, 1, 2, 255],
+            },
+            Request::TimerFired {
+                id: 4,
+                generation: 99,
+            },
         ];
         for req in cases {
             assert_eq!(Request::decode(&req.encode()).unwrap(), req);
@@ -1109,10 +1362,18 @@ mod tests {
                 limit: 20,
                 req_id: 7,
             },
-            Request::MarkRead { conv: "g:1".into(), seq: 10 },
-            Request::ReadQuery { conv: "p:1:2".into(), uids: vec![1, 2] },
+            Request::MarkRead {
+                conv: "g:1".into(),
+                seq: 10,
+            },
+            Request::ReadQuery {
+                conv: "p:1:2".into(),
+                uids: vec![1, 2],
+            },
             Request::Dialogs,
-            Request::ConvOp { op: vec![0x0a, 0x01, b'x'] },
+            Request::ConvOp {
+                op: vec![0x0a, 0x01, b'x'],
+            },
             Request::Export {
                 conv: "g:1".into(),
                 direction: 1,
@@ -1121,16 +1382,31 @@ mod tests {
                 req_id: 8,
             },
             Request::SyncStateLoaded {
-                cursors: vec![ConvCursor { conv: "g:1".into(), last_seq: 5, max_seq: 9 }],
-                tombstones: vec![Tombstone { conv: "g:1".into(), target_seq: 3, revoke_seq: 4 }],
+                cursors: vec![ConvCursor {
+                    conv: "g:1".into(),
+                    last_seq: 5,
+                    max_seq: 9,
+                }],
+                tombstones: vec![Tombstone {
+                    conv: "g:1".into(),
+                    target_seq: 3,
+                    revoke_seq: 4,
+                }],
                 pending: vec![PendingSendState {
                     cmid: "m1".into(),
                     conv: "g:1".into(),
                     content: vec![1, 2, 3],
                 }],
             },
-            Request::Members { conv: "g:1".into(), include_left: true, req_id: 9 },
-            Request::Profiles { uids: vec![1, 2, 3], req_id: 10 },
+            Request::Members {
+                conv: "g:1".into(),
+                include_left: true,
+                req_id: 9,
+            },
+            Request::Profiles {
+                uids: vec![1, 2, 3],
+                req_id: 10,
+            },
         ];
         for req in cases {
             assert_eq!(Request::decode(&req.encode()).unwrap(), req);
@@ -1139,7 +1415,9 @@ mod tests {
 
     #[test]
     fn reply_frame_roundtrip() {
-        let reply = Reply::Frame { bytes: vec![0xde, 0xad] };
+        let reply = Reply::Frame {
+            bytes: vec![0xde, 0xad],
+        };
         assert_eq!(reply.encode(), vec![0x0a, 0x04, 0x0a, 0x02, 0xde, 0xad]);
     }
 
@@ -1153,7 +1431,10 @@ mod tests {
             vec![0x3a, 0x04, 0x0a, 0x02, 0x08, 0x04],
             "Reply.event 必须包含 StateChanged{{state=4}}"
         );
-        let reply = Reply::Event(Event::Error { code: 4, msg: "timeout".into() });
+        let reply = Reply::Event(Event::Error {
+            code: 4,
+            msg: "timeout".into(),
+        });
         assert!(reply.encode().len() > 2);
 
         // 回归:Deliver 的事件 payload 是 Record,不能再套一层 Record。
@@ -1195,7 +1476,8 @@ mod tests {
                 0x10, 0x01, // seq
                 0x18, 0x05, // ts
                 0x20, 0xe9, 0x07, // sender=1001
-                0x2a, 0x0b, b'c', b'a', b'r', b'd', b'_', b'u', b'p', b'd', b'a', b't', b'e', // kind
+                0x2a, 0x0b, b'c', b'a', b'r', b'd', b'_', b'u', b'p', b'd', b'a', b't',
+                b'e', // kind
                 0x32, 0x02, b'm', b'1', // cmid
                 0x3a, 0x02, b'h', b'i', // payload
             ]
@@ -1206,10 +1488,24 @@ mod tests {
 /// 存储通道指令(宿主执行后回 `StoreResult`;P2 先覆盖同步状态落盘)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreCmd {
-    PersistCursor { conv: String, last_seq: i64, max_seq: i64 },
-    PersistTombstone { conv: String, target_seq: i64, revoke_seq: i64 },
-    PersistPending { cmid: String, conv: String, content: Vec<u8> },
-    RemovePending { cmid: String },
+    PersistCursor {
+        conv: String,
+        last_seq: i64,
+        max_seq: i64,
+    },
+    PersistTombstone {
+        conv: String,
+        target_seq: i64,
+        revoke_seq: i64,
+    },
+    PersistPending {
+        cmid: String,
+        conv: String,
+        content: Vec<u8>,
+    },
+    RemovePending {
+        cmid: String,
+    },
     /// 把一条已交付的消息写进本地库。主键是 (conv, seq),重复交付幂等。
     UpsertMsgs {
         conv: String,
@@ -1226,19 +1522,31 @@ impl StoreCmd {
     pub fn encode(&self, id: u64) -> Vec<u8> {
         let mut inner = Vec::new();
         let tag = match self {
-            Self::PersistCursor { conv, last_seq, max_seq } => {
+            Self::PersistCursor {
+                conv,
+                last_seq,
+                max_seq,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *last_seq as u64);
                 put_uint(&mut inner, 3, *max_seq as u64);
                 1
             }
-            Self::PersistTombstone { conv, target_seq, revoke_seq } => {
+            Self::PersistTombstone {
+                conv,
+                target_seq,
+                revoke_seq,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *target_seq as u64);
                 put_uint(&mut inner, 3, *revoke_seq as u64);
                 2
             }
-            Self::PersistPending { cmid, conv, content } => {
+            Self::PersistPending {
+                cmid,
+                conv,
+                content,
+            } => {
                 put_string(&mut inner, 1, cmid);
                 put_string(&mut inner, 2, conv);
                 put_bytes(&mut inner, 3, content);
@@ -1248,7 +1556,15 @@ impl StoreCmd {
                 put_string(&mut inner, 1, cmid);
                 4
             }
-            Self::UpsertMsgs { conv, seq, ts, sender, kind, cmid, payload } => {
+            Self::UpsertMsgs {
+                conv,
+                seq,
+                ts,
+                sender,
+                kind,
+                cmid,
+                payload,
+            } => {
                 put_string(&mut inner, 1, conv);
                 put_uint(&mut inner, 2, *seq as u64);
                 put_uint(&mut inner, 3, *ts as u64);

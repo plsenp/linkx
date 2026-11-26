@@ -1,0 +1,93 @@
+# 端到端联调(需要 Docker + 容器内中间件 + 长驻进程)。
+#
+# 不放在每次 PR 的 CI 里:完整跑一轮约 3–5 分钟,而且 GitHub 托管的 runner
+# 起 Kafka/SeaweedFS 有随机抖动。这里用「手动触发 + 每日一次」的节奏,
+# 覆盖那些单测/契约测试碰不到的层(协议在两端解释一致、异步链路时序)。
+#
+# 手动跑:仓库页面 → Actions → e2e → Run workflow。
+name: e2e
+
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC 18:00 = 北京时间 02:00,避开工作日高峰。
+    - cron: "0 18 * * *"
+
+jobs:
+  e2e:
+    name: 形态 A + S1 套件
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: linkx/e2e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: linkx
+      # go.mod 的 replace 指向 ../gwx;私有仓库需 token: ${{ secrets.GWX_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/gwx
+          path: gwx
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: linkx/go.mod
+          cache-dependency-path: linkx/go.sum
+
+      - name: 起中间件(PG/Redis/NATS/Kafka/SeaweedFS)
+        run: docker compose -p linkx-e2e up -d
+
+      - name: 等 Kafka 可接受连接
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec linkx-e2e-kafka-1 /opt/kafka/bin/kafka-topics.sh \
+                 --bootstrap-server localhost:29092 --list >/dev/null 2>&1; then
+              echo "Kafka ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Kafka 未就绪" >&2
+          docker compose -p linkx-e2e logs kafka | tail -50 >&2
+          exit 1
+
+      - name: 编译进程
+        run: |
+          go build -o bin/core      ../cmd/core
+          go build -o bin/gateway   ../cmd/gateway
+          go build -o bin/authmock  ../cmd/authmock
+          go build -o bin/media     ../cmd/media
+          go build -o bin/e2e       .
+
+      - name: 重置环境(建表/建 topic/生成证书)
+        run: ./reset.sh --keep
+
+      - name: 起形态 A 进程
+        run: |
+          mkdir -p logs
+          nohup ./bin/authmock -config authmock.json > logs/authmock.log 2>&1 &
+          nohup ./bin/media    -config media.json    > logs/media.log    2>&1 &
+          sleep 2
+          nohup ./bin/core    -config core.json    > logs/core.log    2>&1 &
+          sleep 5
+          nohup ./bin/gateway -config gateway.json > logs/gateway.log 2>&1 &
+          sleep 4
+
+      - name: 标准套件(52 条)
+        run: ./bin/e2e
+
+      - name: S1 客户端能力套件(16 条)
+        run: ./bin/e2e -s1
+
+      - name: 失败时打印进程日志
+        if: failure()
+        run: |
+          for f in logs/*.log; do
+            echo "===== $f ====="
+            tail -80 "$f"
+          done
+
+      - name: 停中间件
+        if: always()
+        run: docker compose -p linkx-e2e down -v

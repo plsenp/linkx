@@ -9,7 +9,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc as tokio_mpsc;
 
 /// 起一个读任务。返回的句柄由 driver 在关闭连接时 abort。
-pub fn spawn_reader<R>(mut read: R, tx: tokio_mpsc::UnboundedSender<Request>) -> tokio::task::JoinHandle<()>
+pub fn spawn_reader<R>(
+    mut read: R,
+    tx: tokio_mpsc::UnboundedSender<Request>,
+) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -18,14 +21,20 @@ where
         loop {
             match read.read(&mut buf).await {
                 Ok(0) => {
-                    let _ = tx.send(Request::SocketClosed { reason: "eof".into() });
+                    let _ = tx.send(Request::SocketClosed {
+                        reason: "eof".into(),
+                    });
                     return;
                 }
                 Ok(n) => {
-                    let _ = tx.send(Request::SocketData { bytes: buf[..n].to_vec() });
+                    let _ = tx.send(Request::SocketData {
+                        bytes: buf[..n].to_vec(),
+                    });
                 }
                 Err(e) => {
-                    let _ = tx.send(Request::SocketClosed { reason: e.to_string() });
+                    let _ = tx.send(Request::SocketClosed {
+                        reason: e.to_string(),
+                    });
                     return;
                 }
             }

@@ -17,11 +17,9 @@
 
 use std::path::Path;
 
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use linkx_core::control::{
-    ClearLocalReq, QueryMessagesReq, StoredMessage, StoreCmd,
-};
+use linkx_core::control::{ClearLocalReq, QueryMessagesReq, StoreCmd, StoredMessage};
 
 /// schema 版本。每次改表结构 +1,`migrate` 里按版本顺序补。
 const SCHEMA_VERSION: i64 = 1;
@@ -88,12 +86,12 @@ pub struct Store {
 impl Store {
     /// 打开(不存在则创建)本地库。父目录会按需创建。
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir).map_err(|e| {
-                    rusqlite::Error::InvalidParameterName(format!("create store dir: {e}"))
-                })?;
-            }
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                rusqlite::Error::InvalidParameterName(format!("create store dir: {e}"))
+            })?;
         }
         let conn = Connection::open(path)?;
         Self::init(conn)
@@ -122,7 +120,11 @@ impl Store {
     /// 不 panic:本地库损坏不应该把整个 SDK 拖死。
     pub fn apply(&mut self, cmd: &StoreCmd) -> rusqlite::Result<()> {
         match cmd {
-            StoreCmd::PersistCursor { conv, last_seq, max_seq } => {
+            StoreCmd::PersistCursor {
+                conv,
+                last_seq,
+                max_seq,
+            } => {
                 // 游标只前进:乱序到达的旧值不能把它拉回去。
                 self.conn.execute(
                     "INSERT INTO conv_state (conv, last_seq, max_seq) VALUES (?1, ?2, ?3)
@@ -132,14 +134,22 @@ impl Store {
                     params![conv, last_seq, max_seq],
                 )?;
             }
-            StoreCmd::PersistTombstone { conv, target_seq, revoke_seq } => {
+            StoreCmd::PersistTombstone {
+                conv,
+                target_seq,
+                revoke_seq,
+            } => {
                 self.conn.execute(
                     "INSERT OR REPLACE INTO tombstone (conv, target_seq, revoke_seq)
                      VALUES (?1, ?2, ?3)",
                     params![conv, target_seq, revoke_seq],
                 )?;
             }
-            StoreCmd::PersistPending { cmid, conv, content } => {
+            StoreCmd::PersistPending {
+                cmid,
+                conv,
+                content,
+            } => {
                 self.conn.execute(
                     "INSERT OR REPLACE INTO pending (cmid, conv, body, created, attempts)
                      VALUES (?1, ?2, ?3, ?4, 0)",
@@ -150,7 +160,15 @@ impl Store {
                 self.conn
                     .execute("DELETE FROM pending WHERE cmid = ?1", params![cmid])?;
             }
-            StoreCmd::UpsertMsgs { conv, seq, ts, sender, kind, cmid, payload } => {
+            StoreCmd::UpsertMsgs {
+                conv,
+                seq,
+                ts,
+                sender,
+                kind,
+                cmid,
+                payload,
+            } => {
                 // 重投/补拉的重复交付在这里幂等:主键 (conv,seq) 覆盖写。
                 self.conn.execute(
                     "INSERT INTO msg (conv, seq, ts, sender, kind, cmid, body)
@@ -220,7 +238,10 @@ impl Store {
             "ORDER BY ts DESC, conv, seq"
         };
         // 多取一条判断 has_more。
-        let sql = format!("SELECT conv, seq, ts, sender, kind, cmid, body FROM msg {where_sql} {order} LIMIT {}", limit + 1);
+        let sql = format!(
+            "SELECT conv, seq, ts, sender, kind, cmid, body FROM msg {where_sql} {order} LIMIT {}",
+            limit + 1
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |row| {
             Ok(StoredMessage {
@@ -258,9 +279,9 @@ impl Store {
         let msg_count: i64 = self
             .conn
             .query_row("SELECT count(*) FROM msg", [], |r| r.get(0))?;
-        let conv_count: i64 = self
-            .conn
-            .query_row("SELECT count(DISTINCT conv) FROM msg", [], |r| r.get(0))?;
+        let conv_count: i64 =
+            self.conn
+                .query_row("SELECT count(DISTINCT conv) FROM msg", [], |r| r.get(0))?;
         let pending_count: i64 = self
             .conn
             .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
@@ -350,10 +371,18 @@ mod tests {
         let mut s = Store::open_memory().unwrap();
         s.apply(&msg("c1", 1, 100, 7, b"a")).unwrap();
         s.apply(&msg("c1", 1, 100, 7, b"a")).unwrap(); // 重复交付
-        s.apply(&StoreCmd::PersistCursor { conv: "c1".into(), last_seq: 5, max_seq: 9 })
-            .unwrap();
-        s.apply(&StoreCmd::PersistCursor { conv: "c1".into(), last_seq: 3, max_seq: 4 })
-            .unwrap(); // 旧值不能拉回
+        s.apply(&StoreCmd::PersistCursor {
+            conv: "c1".into(),
+            last_seq: 5,
+            max_seq: 9,
+        })
+        .unwrap();
+        s.apply(&StoreCmd::PersistCursor {
+            conv: "c1".into(),
+            last_seq: 3,
+            max_seq: 4,
+        })
+        .unwrap(); // 旧值不能拉回
         assert_eq!(s.cursor("c1").unwrap(), Some((5, 9)));
         assert_eq!(s.stats().unwrap().msg_count, 1);
     }
@@ -365,9 +394,16 @@ mod tests {
             s.apply(&msg("c1", seq, 100 + seq, 7, b"x")).unwrap();
         }
         let page = s
-            .query(&QueryMessagesReq { conv: "c1".into(), limit: 2, ..Default::default() })
+            .query(&QueryMessagesReq {
+                conv: "c1".into(),
+                limit: 2,
+                ..Default::default()
+            })
             .unwrap();
-        assert_eq!(page.records.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(
+            page.records.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
         assert!(page.has_more);
         assert_eq!(page.next_before_seq, 4);
 
@@ -379,7 +415,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(page2.records.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            page2.records.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
     }
 
     #[test]
@@ -390,18 +429,29 @@ mod tests {
         s.apply(&msg("c2", 2, 300, 7, b"hi")).unwrap();
 
         let all = s
-            .query(&QueryMessagesReq { limit: 10, ..Default::default() })
+            .query(&QueryMessagesReq {
+                limit: 10,
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(all.records.len(), 3);
         assert_eq!(all.records.last().unwrap().ts, 300);
 
         let by_sender = s
-            .query(&QueryMessagesReq { sender: 7, limit: 10, ..Default::default() })
+            .query(&QueryMessagesReq {
+                sender: 7,
+                limit: 10,
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(by_sender.records.len(), 2);
 
         let search = s
-            .query(&QueryMessagesReq { query: "hi".into(), limit: 10, ..Default::default() })
+            .query(&QueryMessagesReq {
+                query: "hi".into(),
+                limit: 10,
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(search.records.len(), 2);
     }
@@ -416,13 +466,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.stats().unwrap().pending_count, 1);
-        s.apply(&StoreCmd::RemovePending { cmid: "m1".into() }).unwrap();
+        s.apply(&StoreCmd::RemovePending { cmid: "m1".into() })
+            .unwrap();
         assert_eq!(s.stats().unwrap().pending_count, 0);
 
         s.apply(&msg("c1", 1, 100, 7, b"a")).unwrap();
         s.apply(&msg("c2", 1, 200, 7, b"b")).unwrap();
         let cleared = s
-            .clear(&ClearLocalReq { scope: 2, conv: "c1".into(), ..Default::default() })
+            .clear(&ClearLocalReq {
+                scope: 2,
+                conv: "c1".into(),
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(cleared, 1);
         // 清消息不动游标。

@@ -10,10 +10,10 @@
 use std::fmt;
 
 pub mod driver;
-pub mod store;
 pub mod net;
 pub mod proxy;
 pub mod reader;
+pub mod store;
 pub mod tls;
 
 use linkx_core::wire::{Codec, Frame, WireError};
@@ -131,10 +131,15 @@ mod tests {
         let f1 = pump.recv().await.unwrap().expect("frame 1");
         assert_eq!((f1.cmd, f1.seq, f1.payload.clone()), (1, 10, b"a".to_vec()));
         let f2 = pump.recv().await.unwrap().expect("frame 2");
-        assert_eq!((f2.cmd, f2.seq, f2.payload.clone()), (3, 11, b"bb".to_vec()));
+        assert_eq!(
+            (f2.cmd, f2.seq, f2.payload.clone()),
+            (3, 11, b"bb".to_vec())
+        );
 
         // 反向:帧泵写,服务端用自己的 Decode 解。
-        pump.send(&Frame::new(5, 0, b"ping".to_vec())).await.unwrap();
+        pump.send(&Frame::new(5, 0, b"ping".to_vec()))
+            .await
+            .unwrap();
         let mut buf = vec![0u8; 64];
         let n = server_side.read(&mut buf).await.unwrap();
         let (got, used) = codec.decode(&buf[..n]).unwrap();

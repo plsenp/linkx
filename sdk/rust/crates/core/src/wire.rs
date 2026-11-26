@@ -179,18 +179,13 @@ impl Codec {
         let fixed = VERSION_SIZE + cfg.cmd_size + cfg.seq_size + EXT_LEN_SIZE;
         let header = LENGTH_FIELD_SIZE + fixed;
         // 32 位目标(wasm32)上 usize 只有 4GB,最大帧长必须能表示。
-        let max_frame = header
+        // checked_add 失败就说明当前 usize 表示不下:32 位目标(wasm32)
+        // 上这是真实的失败路径,不需要再和 usize::MAX 比一次(恒假)。
+        header
             .checked_add(MAX_EXT_LEN)
             .and_then(|v| v.checked_add(cfg.max_payload))
             .ok_or(ConfigError::FrameTooLargeForPlatform)?;
-        if max_frame > usize::MAX {
-            return Err(ConfigError::FrameTooLargeForPlatform);
-        }
-        Ok(Self {
-            cfg,
-            fixed,
-            header,
-        })
+        Ok(Self { cfg, fixed, header })
     }
 
     /// 网关配置的快捷构造(默认配置)。
@@ -237,9 +232,7 @@ impl Codec {
                 max: self.cfg.max_payload,
             });
         }
-        LENGTH_FIELD_SIZE
-            .checked_add(n)
-            .ok_or(WireError::Malformed)
+        LENGTH_FIELD_SIZE.checked_add(n).ok_or(WireError::Malformed)
     }
 
     /// 解一帧。返回帧与消耗的字节数:
@@ -374,7 +367,10 @@ mod tests {
         let f = frame(1, 0, b"hello");
         let enc = c.encode(&f).expect("encode");
         assert_eq!(c.decode(&enc[..3]).unwrap_err(), WireError::Incomplete);
-        assert_eq!(c.decode(&enc[..enc.len() - 1]).unwrap_err(), WireError::Incomplete);
+        assert_eq!(
+            c.decode(&enc[..enc.len() - 1]).unwrap_err(),
+            WireError::Incomplete
+        );
         assert_eq!(c.decode(&[]).unwrap_err(), WireError::Incomplete);
     }
 
@@ -485,7 +481,9 @@ mod tests {
                 ext: vec![0x01, 0x02, 0xAA, 0xBB],
                 payload,
             };
-            let enc = c.encode(&f).unwrap_or_else(|e| panic!("len {payload_len}: {e}"));
+            let enc = c
+                .encode(&f)
+                .unwrap_or_else(|e| panic!("len {payload_len}: {e}"));
             let (got, used) = c
                 .decode(&enc)
                 .unwrap_or_else(|e| panic!("len {payload_len}: {e}"));

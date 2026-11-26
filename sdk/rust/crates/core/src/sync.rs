@@ -147,9 +147,8 @@ impl Sync {
                 fetch_from = Some(st.last_seq);
             }
         }
-        if fetch_from.is_some() {
-            // 释放 st 的借用后再 &mut self。
-            let from = fetch_from.expect("checked");
+        // 释放 st 的借用后再 &mut self(用 if let,不再 expect after is_some)。
+        if let Some(from) = fetch_from {
             return self.request_history(&conv, from);
         }
         let drained = self.drain_gap(&conv);
@@ -161,17 +160,21 @@ impl Sync {
     }
 
     /// 补拉返回一页(已按 seq 升序)。返回连续交付批次与后续请求。
-    pub fn on_history_page(&mut self, conv: &str, records: Vec<Record>, has_more: bool) -> Vec<Effect> {
+    pub fn on_history_page(
+        &mut self,
+        conv: &str,
+        records: Vec<Record>,
+        has_more: bool,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let mut before = 0i64;
         let mut need_fetch = None;
         let mut idle = false;
+        let Some(before) = self.convs.get(conv).map(|st| st.last_seq) else {
+            return effects;
+        };
         {
-            let Some(st) = self.convs.get_mut(conv) else {
-                return effects;
-            };
+            let st = self.convs.get_mut(conv).expect("convs 已在上面确认存在");
             st.fetching_from = None;
-            before = st.last_seq;
             // 只接受严格大于游标的记录;页面内按序尝试连接。
             for rec in records {
                 if !rec.kind.has_seq() || rec.seq <= st.last_seq {
@@ -412,7 +415,11 @@ mod tests {
         s.subscribe("c1");
         s.on_push(push("c1", 5));
         let effects = s.on_history_page("c1", vec![], false);
-        assert!(effects.iter().any(|e| matches!(e, Effect::HistoryIdle { .. })));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::HistoryIdle { .. }))
+        );
         assert_eq!(s.last_seq("c1"), 0);
     }
 
@@ -513,7 +520,11 @@ mod tests {
                 retryable: true
             }]
         );
-        assert_eq!(s.pending().count(), 1, "可重试失败必须保留 pending,用同一 cmid 重发");
+        assert_eq!(
+            s.pending().count(),
+            1,
+            "可重试失败必须保留 pending,用同一 cmid 重发"
+        );
 
         s.on_send_failed("m1", false);
         assert_eq!(s.pending().count(), 0);
@@ -545,7 +556,10 @@ mod tests {
         let mut s = Sync::new();
         s.restore_cursor("c1", 5, 9);
         s.subscribe("c1");
-        assert_eq!(fetch_requests(&s.subscribe("c1")), Vec::<(String, i64)>::new());
+        assert_eq!(
+            fetch_requests(&s.subscribe("c1")),
+            Vec::<(String, i64)>::new()
+        );
         let effects = s.on_history_page("c1", vec![rec("c1", 6), rec("c1", 7)], true);
         assert_eq!(delivered(&effects), vec![6, 7]);
         let effects = s.on_history_page("c1", vec![rec("c1", 8), rec("c1", 9)], false);

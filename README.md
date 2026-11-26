@@ -669,6 +669,8 @@ gwx 检出成兄弟目录;gwx 若是私有仓库需要配 `GWX_TOKEN` secret。
   独立消费组。含四类业务的落位与实施分期。
 - [`docs/offline-push.md`](docs/offline-push.md):**离线触达契约**。linkx 与
   推送网关之间的 `OfflineEvent`(NATS subject、字段语义、推送网关的职责)。
+- [`docs/web-wasm.md`](docs/web-wasm.md):**Web/WASM(P5)可行性评估**。core
+  已可编译 wasm32、网关已支持 wss;剩余 wasm 壳与 JS 胶水的拆分与风险。
 - [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
 
 ## 工作区

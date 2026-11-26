@@ -931,12 +931,17 @@ impl ExportCreateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExportGetRequest {
     pub task_id: String,
+    /// 任务已就绪且下载令牌过期时,让服务端重签。
+    pub refresh: bool,
 }
 
 impl ExportGetRequest {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         put_string(&mut out, 1, &self.task_id);
+        if self.refresh {
+            put_varint_field(&mut out, 2, 1);
+        }
         out
     }
 }

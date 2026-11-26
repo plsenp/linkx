@@ -20,7 +20,8 @@
 | **L8** 已读回执 | ✅ 完成(2026-11-26) | core:`Effect::ReadReceipt` → `ClientEvent::ReadReceipt` → 控制协议 Event 18(加 `ts`);不再混进 Deliver;契约 spec 按条数断言 |
 | **L9** @ 提醒 | ✅ 完成(2026-11-26) | Dart `LinkxContentData.mentions(uid)` 扩展(纯客户端判定,免打扰策略留在宿主) |
 | **L10** 离线触达 | ✅ 完成(2026-11-26) | `proto/linkx/offline/v1`:OfflineEvent;pusher 在收件人离线时发 NATS 事件(`linkx.push.offline`);preview/@/sender 字段;`pusher_offline_events_total` |
-| L11 | ⬜ | S4 |
+| **L11** 冷数据导出 | ✅ 完成(2026-11-26) | 控制协议 Request 29 `ExportGet`(Rust+Dart);Dart `LinkxExport`(建任务/轮询/下载解析/410 处理);`Tool` probe 真实网关联调 |
+| **P5 Web/WASM** | 📋 评估完成(未实施) | `docs/web-wasm.md`:core 已可编译 wasm32,网关已支持 wss;剩余为 wasm 壳+JS 胶水(≈2 周) |
 
 验证命令(本轮全绿):
 
@@ -37,6 +38,9 @@ cd sdk/dart && dart test
 - `./bin/e2e -s1` 16 条全过:建群带名、Dialogs 群名、改名权限、
   `CMD_CONV_MEMBERS`(成员/群资料/非成员拒绝)、`CMD_PROFILES`(批量/未知 uid/
   空请求)、参数校验与 NOT_FOUND;
+- `sdk/dart/tool/s4_export_probe.dart`(S4,真实网关 + 归档器):客户端协议建群
+  → 建导出任务(task_id)→ 轮询到 READY(冷区空 rows=0、无下载地址)→
+  `ExportGet` 回查一致 → 不存在的任务被网关拒(code=9);
 - `./bin/e2e -offline`(S3,9 条):bob 离线 → alice 发 @bob 文本 → NATS 收到
   `OfflineEvent`(uid/conv/seq/preview/mention/sender/ts/count 全对);bob 上线
   后再发 → 无事件;撤回(revoke)不产生触达;
@@ -445,6 +449,21 @@ message OfflinePushEvent {
 客户端协议补 `Export` 请求(CMD_HISTORY_EXPORT_*),让"翻到 90 天以前"能下载归档对象。
 S2 之后再做。
 
+**落地实现(2026-11-26)**:
+
+- 控制协议:`Export`(建任务,编号 22)此前已有;补 `ExportGet`(轮询/重签,
+  编号 29,Rust + Dart),带 `refresh` 标记;
+- Dart 高层 `LinkxExport`:建任务 → `waitReady` 轮询(PENDING/RUNNING 间隔
+  1 秒,FAILED 抛错) → `download`(GET 下载端点 + gzip 解压 + JSON 行解析);
+  `ExportTask` 的 12 个字段全部建模;410(对象过期)给出可识别异常;
+- 下载文件格式:`gzip(JSON lines)`,每行 `{seq,ts,sender,kind,body}`,
+  body 是 base64 的 `Content` 字节,可直接 `LinkxContent.decode`;
+- 与宿主事件泵互斥:导出期间 `LinkxExport` 直接消费 `nextReply()`,
+  文档写明(导出是低频操作,建议在"加载更早历史"界面独占);
+- 验证:`test/export_test.dart` 10 条(任务解析/轮询/失败/重签/下载解析/410);
+  `tool/s4_export_probe.dart` 对真实网关 + 归档器全通(建群 → 建任务 →
+  轮询 READY → 冷区空 rows=0 → 错误路径)。
+
 ## 3. 分期
 
 | 阶段 | 内容 | 产出 | 预估 |
@@ -452,7 +471,7 @@ S2 之后再做。
 | **S1 客户端能直连** | L1 + L2 + **L3** + L4 + L5 + L6 | 历史/已读/建群/群资料/成员/用户资料全部打通,且本地消息库就绪,oax 客户端不需要 BFF 代理 | 14–17 天 |
 | **S2 体验完整** | L7 + L8 + L9 | 图片/文件消息、已读回执、@ | 4–5 天 |
 | **S3 触达** | L10 ✅ | 离线推送事件(厂商通道另立项;契约见 `docs/offline-push.md`) | 1.5 天 |
-| **S4 完整** | L11 + Web/WASM(P5) | 冷数据、浏览器端 | 按需 |
+| **S4 完整** | L11 ✅ + Web/WASM(P5,📋 评估完成) | 冷数据、浏览器端 | 按需 |
 
 > S1 完成之前,oax 侧**不要**开始做客户端;oax 只做三件不依赖 SDK 的事:
 > 图形验证码图片、`authbridge`、通讯录接口与审批通知。这三件与 S1 并行不冲突。

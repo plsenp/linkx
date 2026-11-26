@@ -512,13 +512,14 @@ impl Client {
         out
     }
 
-    /// 轮询冷数据导出任务。
-    pub fn export_get(&mut self, task_id: &str, req_id: u32) -> Outcome {
+    /// 轮询冷数据导出任务。`refresh=true` 时顺带重签下载令牌。
+    pub fn export_get(&mut self, task_id: &str, refresh: bool, req_id: u32) -> Outcome {
         if self.session.state() != State::Ready {
             return Self::not_ready();
         }
         let payload = proto::ExportGetRequest {
             task_id: task_id.to_owned(),
+            refresh,
         }
         .encode();
         let (conn, out) = self.send_now(CMD_HISTORY_EXPORT_GET, payload);

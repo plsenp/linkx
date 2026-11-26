@@ -49,6 +49,11 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
             limit,
             req_id,
         } => client.export_create(&conv, direction, seq, limit, req_id),
+        Request::ExportGet {
+            task_id,
+            refresh,
+            req_id,
+        } => client.export_get(&task_id, refresh, req_id),
         Request::SyncStateLoaded {
             cursors,
             tombstones,

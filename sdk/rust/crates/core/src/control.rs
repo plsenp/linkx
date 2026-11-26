@@ -202,6 +202,13 @@ pub enum Request {
     },
     /// 清理本地库。
     ClearLocal(ClearLocalReq),
+    /// 轮询/重签冷数据导出任务。与 Export(建任务)分开:轮询是高频短请求。
+    ExportGet {
+        task_id: String,
+        /// true 时若任务已就绪且下载令牌过期,服务端重签一个。
+        refresh: bool,
+        req_id: u32,
+    },
 }
 
 /// 本地消息查询参数(v1)。
@@ -449,6 +456,16 @@ impl Request {
                 put_uint(&mut inner, 3, c.before_ts as u64);
                 put_uint(&mut inner, 4, c.req_id as u64);
                 28
+            }
+            Self::ExportGet {
+                task_id,
+                refresh,
+                req_id,
+            } => {
+                put_string(&mut inner, 1, task_id);
+                put_uint(&mut inner, 2, *refresh as u64);
+                put_uint(&mut inner, 3, *req_id as u64);
+                29
             }
         };
         let mut out = Vec::new();
@@ -719,6 +736,22 @@ impl Request {
                     }
                 }
                 Ok(Self::ClearLocal(c))
+            }
+            29 => {
+                let (mut task_id, mut refresh, mut req_id) = (String::new(), false, 0u32);
+                while let Some((f, w)) = r.next()? {
+                    match (f, w) {
+                        (1, 2) => task_id = r.string()?,
+                        (2, 0) => refresh = r.varint()? != 0,
+                        (3, 0) => req_id = r.varint()? as u32,
+                        _ => r.skip(w)?,
+                    }
+                }
+                Ok(Self::ExportGet {
+                    task_id,
+                    refresh,
+                    req_id,
+                })
             }
             other => Err(ProtoError::BadWireType(other as u8)),
         }
@@ -1383,6 +1416,11 @@ mod tests {
                 seq: 0,
                 limit: 500,
                 req_id: 8,
+            },
+            Request::ExportGet {
+                task_id: "task-1".into(),
+                refresh: true,
+                req_id: 9,
             },
             Request::SyncStateLoaded {
                 cursors: vec![ConvCursor {

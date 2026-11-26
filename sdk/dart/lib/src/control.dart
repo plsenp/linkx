@@ -318,6 +318,29 @@ class ExportCreateRequest extends LinkxRequest {
   }
 }
 
+/// 冷数据导出:轮询任务状态 / 重签下载令牌。
+class ExportGetRequest extends LinkxRequest {
+  const ExportGetRequest({
+    required this.taskId,
+    this.refresh = false,
+    required this.reqId,
+  });
+  final String taskId;
+
+  /// true 时若任务已就绪且下载令牌过期,服务端重签一个。
+  final bool refresh;
+  final int reqId;
+
+  @override
+  Uint8List encode() {
+    final inner = _Writer()
+      ..string(1, taskId)
+      ..uint(2, refresh ? 1 : 0)
+      ..uint(3, reqId);
+    return (_Writer()..message(29, inner.take())).take();
+  }
+}
+
 /// 启动时回灌同步状态的一条会话游标。
 class ConvCursor {
   const ConvCursor(

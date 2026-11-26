@@ -106,11 +106,25 @@ message Card {
   string url       = 3;
   string thumb_url = 4;
   repeated CardAction actions = 5;
+
+  // 业务扩展(阶段二)。linkx 只透传这三个字段,不解析内容 ——
+  // 卡片的业务语义(比如 OA 审批)归业务系统,IM 不该长成流程引擎。
+  //
+  // schema 标识业务形态,如 "oa.approval.v1";payload 是业务不透明字节
+  // (约定 JSON);card_id 供业务回写卡片状态时定位(幂等键)。
+  string schema = 6;
+  bytes payload = 7;
+  string card_id = 8;
 }
 
 message CardAction {
   string text = 1;
   string url  = 2;
+
+  // 动作标识(如 "approve" / "reject")。非空时客户端应把点击回调给业务
+  // 系统而不是打开 url;payload 是动作的附加参数(业务不透明字节)。
+  string action = 3;
+  bytes payload = 4;
 }
 
 enum CallMedia {

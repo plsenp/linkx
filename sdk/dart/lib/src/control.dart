@@ -1001,9 +1001,21 @@ class UnknownEvent extends LinkxEvent {
 
 /// 卡片按钮。url 为空表示"暂不支持的按钮形态",渲染时禁用。
 class LinkxCardAction {
-  const LinkxCardAction({required this.text, this.url = ''});
+  const LinkxCardAction({
+    required this.text,
+    this.url = '',
+    this.action = '',
+    this.payload,
+  });
   final String text;
   final String url;
+
+  /// 动作标识(如 "approve"/"reject")。非空时客户端应把点击回调给业务系统,
+  /// 而不是打开 [url]。
+  final String action;
+
+  /// 动作附加参数(业务不透明字节)。
+  final Uint8List? payload;
 }
 
 /// 交互卡片(linkx.msg.v1.Card 的客户端关切字段)。
@@ -1014,12 +1026,24 @@ class LinkxCard {
     this.url = '',
     this.thumbUrl = '',
     this.actions = const [],
+    this.schema = '',
+    this.payload,
+    this.cardId = '',
   });
   final String title;
   final String desc;
   final String url;
   final String thumbUrl;
   final List<LinkxCardAction> actions;
+
+  /// 业务形态标识(如 "oa.approval.v1");空 = 纯展示卡片。
+  final String schema;
+
+  /// 业务不透明参数(约定 JSON)。
+  final Uint8List? payload;
+
+  /// 业务卡片 id(回写状态时定位)。
+  final String cardId;
 }
 
 /// 解码后的一条消息正文。
@@ -1138,13 +1162,16 @@ abstract final class LinkxContent {
       ..string(3, card.url)
       ..string(4, card.thumbUrl);
     for (final action in card.actions) {
-      body.message(
-          5,
-          (_Writer()
-                ..string(1, action.text)
-                ..string(2, action.url))
-              .take());
+      final w = _Writer()
+        ..string(1, action.text)
+        ..string(2, action.url);
+      if (action.action.isNotEmpty) w.string(3, action.action);
+      if (action.payload != null) w.bytes(4, action.payload!);
+      body.message(5, w.take());
     }
+    if (card.schema.isNotEmpty) body.string(6, card.schema);
+    if (card.payload != null) body.bytes(7, card.payload!);
+    if (card.cardId.isNotEmpty) body.string(8, card.cardId);
     return (_Writer()..message(7, body.take())).take();
   }
 
@@ -1201,8 +1228,13 @@ abstract final class LinkxContent {
                   .map((b) => LinkxCardAction(
                         text: _messageString(b, 1),
                         url: _messageString(b, 2),
+                        action: _messageString(b, 3),
+                        payload: _optionalBytes(b, 4),
                       ))
                   .toList(growable: false),
+              schema: _messageString(body, 6),
+              payload: _optionalBytes(body, 7),
+              cardId: _messageString(body, 8),
             ),
           );
         default:
@@ -1467,6 +1499,19 @@ Uint8List _messageBytes(List<int> message, int wantField) {
     r.skip(wire);
   }
   return Uint8List(0);
+}
+
+/// 同 [_messageBytes],但字段不存在时返回 null(区分"没带"与"空字节")。
+Uint8List? _optionalBytes(List<int> message, int wantField) {
+  final r = _Reader(message);
+  while (!r.done) {
+    final key = r.varint();
+    final field = key >> 3;
+    final wire = key & 7;
+    if (field == wantField && wire == 2) return r.bytes();
+    r.skip(wire);
+  }
+  return null;
 }
 
 List<Uint8List> _messages(List<int> message, int wantField) {

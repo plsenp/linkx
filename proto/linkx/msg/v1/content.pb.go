@@ -779,12 +779,20 @@ func (x *Location) GetAddress() string {
 // 业务不必为每种卡片加一个类型,而 title/desc 仍然可审核。
 // 需要任意结构的场景走 Custom。
 type Card struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Title         string                 `protobuf:"bytes,1,opt,name=title,proto3" json:"title,omitempty"`
-	Desc          string                 `protobuf:"bytes,2,opt,name=desc,proto3" json:"desc,omitempty"`
-	Url           string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`
-	ThumbUrl      string                 `protobuf:"bytes,4,opt,name=thumb_url,json=thumbUrl,proto3" json:"thumb_url,omitempty"`
-	Actions       []*CardAction          `protobuf:"bytes,5,rep,name=actions,proto3" json:"actions,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Title    string                 `protobuf:"bytes,1,opt,name=title,proto3" json:"title,omitempty"`
+	Desc     string                 `protobuf:"bytes,2,opt,name=desc,proto3" json:"desc,omitempty"`
+	Url      string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`
+	ThumbUrl string                 `protobuf:"bytes,4,opt,name=thumb_url,json=thumbUrl,proto3" json:"thumb_url,omitempty"`
+	Actions  []*CardAction          `protobuf:"bytes,5,rep,name=actions,proto3" json:"actions,omitempty"`
+	// 业务扩展(阶段二)。linkx 只透传这三个字段,不解析内容 ——
+	// 卡片的业务语义(比如 OA 审批)归业务系统,IM 不该长成流程引擎。
+	//
+	// schema 标识业务形态,如 "oa.approval.v1";payload 是业务不透明字节
+	// (约定 JSON);card_id 供业务回写卡片状态时定位(幂等键)。
+	Schema        string `protobuf:"bytes,6,opt,name=schema,proto3" json:"schema,omitempty"`
+	Payload       []byte `protobuf:"bytes,7,opt,name=payload,proto3" json:"payload,omitempty"`
+	CardId        string `protobuf:"bytes,8,opt,name=card_id,json=cardId,proto3" json:"card_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -854,10 +862,35 @@ func (x *Card) GetActions() []*CardAction {
 	return nil
 }
 
+func (x *Card) GetSchema() string {
+	if x != nil {
+		return x.Schema
+	}
+	return ""
+}
+
+func (x *Card) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *Card) GetCardId() string {
+	if x != nil {
+		return x.CardId
+	}
+	return ""
+}
+
 type CardAction struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
-	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Text  string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
+	Url   string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	// 动作标识(如 "approve" / "reject")。非空时客户端应把点击回调给业务
+	// 系统而不是打开 url;payload 是动作的附加参数(业务不透明字节)。
+	Action        string `protobuf:"bytes,3,opt,name=action,proto3" json:"action,omitempty"`
+	Payload       []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -904,6 +937,20 @@ func (x *CardAction) GetUrl() string {
 		return x.Url
 	}
 	return ""
+}
+
+func (x *CardAction) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
+func (x *CardAction) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
 }
 
 // Call 是一条通话记录,由通话服务在通话结束后写入 —— 不是客户端发的。
@@ -1096,17 +1143,22 @@ const file_linkx_msg_v1_content_proto_rawDesc = "" +
 	"\x03lat\x18\x01 \x01(\x01R\x03lat\x12\x10\n" +
 	"\x03lng\x18\x02 \x01(\x01R\x03lng\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x18\n" +
-	"\aaddress\x18\x04 \x01(\tR\aaddress\"\x93\x01\n" +
+	"\aaddress\x18\x04 \x01(\tR\aaddress\"\xde\x01\n" +
 	"\x04Card\x12\x14\n" +
 	"\x05title\x18\x01 \x01(\tR\x05title\x12\x12\n" +
 	"\x04desc\x18\x02 \x01(\tR\x04desc\x12\x10\n" +
 	"\x03url\x18\x03 \x01(\tR\x03url\x12\x1b\n" +
 	"\tthumb_url\x18\x04 \x01(\tR\bthumbUrl\x122\n" +
-	"\aactions\x18\x05 \x03(\v2\x18.linkx.msg.v1.CardActionR\aactions\"2\n" +
+	"\aactions\x18\x05 \x03(\v2\x18.linkx.msg.v1.CardActionR\aactions\x12\x16\n" +
+	"\x06schema\x18\x06 \x01(\tR\x06schema\x12\x18\n" +
+	"\apayload\x18\a \x01(\fR\apayload\x12\x17\n" +
+	"\acard_id\x18\b \x01(\tR\x06cardId\"d\n" +
 	"\n" +
 	"CardAction\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12\x10\n" +
-	"\x03url\x18\x02 \x01(\tR\x03url\"\xc5\x01\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n" +
+	"\x06action\x18\x03 \x01(\tR\x06action\x12\x18\n" +
+	"\apayload\x18\x04 \x01(\fR\apayload\"\xc5\x01\n" +
 	"\x04Call\x12-\n" +
 	"\x05media\x18\x01 \x01(\x0e2\x17.linkx.msg.v1.CallMediaR\x05media\x120\n" +
 	"\x06result\x18\x02 \x01(\x0e2\x18.linkx.msg.v1.CallResultR\x06result\x12\x1f\n" +

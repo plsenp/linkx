@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:linkx/linkx.dart';
@@ -88,6 +89,46 @@ void main() {
       expect(decoded.card.actions, hasLength(1));
       expect(decoded.card.actions.first.text, '去处理');
       expect(decoded.card.url, 'https://oa/tasks?task=1');
+    });
+
+    test('card 的业务扩展字段往返(schema/payload/card_id/动作)', () {
+      final actionPayload = Uint8List.fromList([1, 2, 3]);
+      final payload = Uint8List.fromList(utf8.encode('{"task_id":"t-1"}'));
+      final bytes = LinkxContent.card(LinkxCard(
+        title: '待审批 · 请假',
+        desc: '张三提交',
+        schema: 'oa.approval.v1',
+        payload: payload,
+        cardId: 'card-1',
+        actions: [
+          LinkxCardAction(
+            text: '同意',
+            action: 'approve',
+            payload: actionPayload,
+          ),
+          const LinkxCardAction(text: '拒绝', action: 'reject'),
+          const LinkxCardAction(text: '详情', url: 'https://oa/tasks/1'),
+        ],
+      ));
+      final decoded = LinkxContent.decode(bytes) as CardContent;
+      expect(decoded.card.schema, 'oa.approval.v1');
+      expect(decoded.card.cardId, 'card-1');
+      expect(decoded.card.payload, payload);
+      expect(decoded.card.actions, hasLength(3));
+      expect(decoded.card.actions[0].action, 'approve');
+      expect(decoded.card.actions[0].payload, actionPayload);
+      expect(decoded.card.actions[1].action, 'reject');
+      expect(decoded.card.actions[1].payload, isNull);
+      expect(decoded.card.actions[2].action, isEmpty);
+    });
+
+    test('纯展示卡片的业务扩展字段为空(schema/payload/card_id 缺省)', () {
+      final bytes =
+          LinkxContent.card(const LinkxCard(title: '公告', desc: '今天下午放假'));
+      final decoded = LinkxContent.decode(bytes) as CardContent;
+      expect(decoded.card.schema, isEmpty);
+      expect(decoded.card.payload, isNull);
+      expect(decoded.card.cardId, isEmpty);
     });
 
     test('unknown content type is reported, not thrown', () {

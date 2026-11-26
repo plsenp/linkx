@@ -82,6 +82,16 @@
         "allow": [
           "/linkx.ingress.v1.IngressService/SendAsService"
         ]
+      },
+      "oax": {
+        "token": "tk-oax",
+        "uid": 2001,
+        "content": [
+          "*"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
       }
     }
   },

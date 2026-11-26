@@ -67,6 +67,7 @@ func main() {
 	admin := flag.Bool("admin", false, "后台撤回与管理端权限边界(先 reset.sh)")
 	svc := flag.Bool("service", false, "服务端身份写入:bot 消息与通话记录(先 reset.sh)")
 	rd := flag.Bool("read", false, "已读位置与未读数(先 reset.sh)")
+	s1 := flag.Bool("s1", false, "S1 客户端能力:群资料/成员列表/用户资料(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
@@ -117,6 +118,12 @@ func main() {
 	}
 	if *rd {
 		if !runRead() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *s1 {
+		if !runS1() {
 			os.Exit(1)
 		}
 		return

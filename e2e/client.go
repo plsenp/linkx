@@ -43,8 +43,12 @@ const (
 	cmdDialogs         = uint16(gatewayv1.Cmd_CMD_DIALOGS)
 	cmdDialogsResult   = uint16(gatewayv1.Cmd_CMD_DIALOGS_RESULT)
 
-	cmdConvOp       = uint16(gatewayv1.Cmd_CMD_CONV_OP)
-	cmdConvOpResult = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT)
+	cmdConvOp          = uint16(gatewayv1.Cmd_CMD_CONV_OP)
+	cmdConvOpResult    = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT)
+	cmdConvMembers     = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS)
+	cmdConvMembersResult = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS_RESULT)
+	cmdProfiles        = uint16(gatewayv1.Cmd_CMD_PROFILES)
+	cmdProfilesResult  = uint16(gatewayv1.Cmd_CMD_PROFILES_RESULT)
 )
 
 // client 是网关协议的最小客户端:裸 TCP + LengthField 分帧 + protobuf payload。
@@ -780,6 +784,54 @@ func (c *client) expectConvEvent(conv string, d time.Duration) *convv1.ConvEvent
 		return &convv1.ConvEvent{}
 	}
 	return &ce
+}
+
+// ---- 群成员 / 用户资料(2026-11-26 新增的客户端命令) ----
+
+// convMembers 拉群成员列表。
+func (c *client) convMembers(conv string, includeLeft bool) *gatewayv1.ConvMembersResult {
+	seq := c.send(cmdConvMembers, mustMarshal(&gatewayv1.ConvMembersRequest{
+		Conv:        conv,
+		IncludeLeft: includeLeft,
+	}))
+	f := c.expect(cmdConvMembersResult, seq, 5*time.Second)
+	if f == nil || f.Cmd != cmdConvMembersResult {
+		fail("convMembers: 没有拿到 ConvMembersResult(cmd=%v)", f)
+		return &gatewayv1.ConvMembersResult{}
+	}
+	var out gatewayv1.ConvMembersResult
+	if err := proto.Unmarshal(f.Payload, &out); err != nil {
+		fail("解 ConvMembersResult: %v", err)
+	}
+	return &out
+}
+
+// convMembersErr 拉成员列表并期望被拒。
+func (c *client) convMembersErr(conv string) gatewayv1.ErrorCode {
+	seq := c.send(cmdConvMembers, mustMarshal(&gatewayv1.ConvMembersRequest{Conv: conv}))
+	f := c.expect(cmdError, seq, 5*time.Second)
+	if f == nil || f.Cmd != cmdError {
+		fail("convMembers 期望错误帧,拿到 cmd=%v", f)
+		return gatewayv1.ErrorCode_ERROR_CODE_UNSPECIFIED
+	}
+	var e gatewayv1.Error
+	_ = proto.Unmarshal(f.Payload, &e)
+	return e.Code
+}
+
+// profiles 批量查用户资料。
+func (c *client) profiles(uids []int64) *gatewayv1.ProfilesResult {
+	seq := c.send(cmdProfiles, mustMarshal(&gatewayv1.ProfilesRequest{Uids: uids}))
+	f := c.expect(cmdProfilesResult, seq, 5*time.Second)
+	if f == nil || f.Cmd != cmdProfilesResult {
+		fail("profiles: 没有拿到 ProfilesResult(cmd=%v)", f)
+		return &gatewayv1.ProfilesResult{}
+	}
+	var out gatewayv1.ProfilesResult
+	if err := proto.Unmarshal(f.Payload, &out); err != nil {
+		fail("解 ProfilesResult: %v", err)
+	}
+	return &out
 }
 
 // sendMsgErr 发消息并期望被拒,返回业务错误码。

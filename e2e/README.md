@@ -152,6 +152,23 @@ docker exec linkx-e2e-redis-1 redis-cli HTTL online:1001 FIELDS 1 <sid>
 - **连接关闭后 key 立刻消失**(走 HDEL,不等 TTL):全客户端退出后 `DBSIZE` = 0。
 - **`kill -9` 网关后 TTL 兜底**:在线记录在约 12s 后消失(TTL 10s)。
 
+## S1 客户端能力套件（`./bin/e2e -s1`）
+
+标准拓扑(形态 A 或 B)起来后可选跑,验 2026-11-26 新增的三条客户端命令:
+
+- `CMD_CONV_MEMBERS`:群成员列表(含群资料),成员可看、非成员被拒;
+- `CMD_PROFILES`:批量用户资料(先经 gRPC `UpsertProfiles` 写入,断言
+  客户端读到昵称/头像、未同步 uid 被跳过、空请求回空);
+- `ConvOp.update_info` + `ConvOpCreate.name`:改名/公告、群主可改、
+  普通成员被拒、改名后另一个成员的 `Dialogs` 也能看到新名字。
+
+```bash
+./bin/e2e -s1
+```
+
+它同时验了网关的权限映射(非成员 FORBIDDEN、空参数 BAD_REQUEST、
+不存在的群 NOT_FOUND)。
+
 ## 多网关 + 崩溃套件（`./bin/e2e -multi`）
 
 在标准套件之外,可选地跑一组双网关 + 进程崩溃的断言。前提:标准拓扑之外

@@ -8,6 +8,9 @@
 ///     --conv p:1001:1002 --ca ../e2e/tls/cert.pem
 ///
 /// `--ca` 为空时使用系统/Mozilla 根证书;e2e 网关用自签证书,必须传 --ca。
+///
+/// `--store <path>` 非空时额外验证本地消息库:落盘 -> QueryMessages ->
+/// LocalStats -> ClearLocal -> 再查为空。
 library;
 
 import 'dart:async';
@@ -38,6 +41,7 @@ Future<void> main(List<String> argv) async {
         : caPem == null
             ? const LinkxTlsConfig(webpkiRoots: true)
             : LinkxTlsConfig(webpkiRoots: false, caPem: caPem),
+    storePath: args.storePath,
   );
   stdout.writeln('[probe] config: $config');
 
@@ -118,6 +122,10 @@ Future<void> main(List<String> argv) async {
     final deliveredEvent = delivered.event as DeliveredEvent;
     stdout.writeln(
         '[probe] Delivered conv=${deliveredEvent.conv} seq=${deliveredEvent.seq}');
+
+    if (args.storePath != null && args.storePath!.isNotEmpty) {
+      await _verifyLocalStore(client, waitFor, args.conv, cmid);
+    }
     stdout.writeln('[probe] OK');
   } on TimeoutException catch (err) {
     stderr.writeln('[probe] TIMEOUT: ${err.message}');
@@ -132,6 +140,69 @@ Future<void> main(List<String> argv) async {
   }
 }
 
+/// 本地消息库验证:消息已经由 native 壳落盘,这里走控制协议查询。
+Future<void> _verifyLocalStore(
+  LinkxClient client,
+  Future<T> Function<T extends LinkxReply>(bool Function(T), String) waitFor,
+  String conv,
+  String cmid,
+) async {
+  // 1. QueryMessages:刚发出的那条应当在库里。
+  client.postRequest(QueryMessagesRequest(conv: conv, limit: 20, reqId: 101));
+  final page = await waitFor<EventReply>(
+    (r) =>
+        r.event is MessageQueryPageEvent &&
+        (r.event as MessageQueryPageEvent).reqId == 101,
+    'MessageQueryPage(101)',
+  );
+  final records = (page.event as MessageQueryPageEvent).records;
+  final hit = records.where((m) => m.cmid == cmid).toList();
+  if (hit.isEmpty) {
+    throw StateError('本地库没有找到 cmid=$cmid(共 ${records.length} 条)');
+  }
+  stdout.writeln('[probe] QueryMessages: ${records.length} 条,命中 cmid=$cmid');
+
+  // 2. LocalStats:消息数与库大小非零。
+  client.postRequest(const LocalStatsRequest(reqId: 102));
+  final stats = await waitFor<EventReply>(
+    (r) =>
+        r.event is LocalStatsResultEvent &&
+        (r.event as LocalStatsResultEvent).reqId == 102,
+    'LocalStatsResult(102)',
+  );
+  final st = stats.event as LocalStatsResultEvent;
+  if (st.msgCount < 1 || st.dbBytes <= 0) {
+    throw StateError('LocalStats 异常: count=${st.msgCount} bytes=${st.dbBytes}');
+  }
+  stdout.writeln('[probe] LocalStats: messages=${st.msgCount} '
+      'convs=${st.convCount} bytes=${st.dbBytes} pending=${st.pendingCount}');
+
+  // 3. ClearLocal(按会话)-> 再查为空。
+  client.postRequest(ClearLocalRequest(scope: 2, conv: conv, reqId: 103));
+  final cleared = await waitFor<EventReply>(
+    (r) =>
+        r.event is ClearedResultEvent &&
+        (r.event as ClearedResultEvent).reqId == 103,
+    'ClearedResult(103)',
+  );
+  final deleted = (cleared.event as ClearedResultEvent).deleted;
+  if (deleted < 1) {
+    throw StateError('ClearLocal 删除 $deleted 条,want >= 1');
+  }
+  client.postRequest(QueryMessagesRequest(conv: conv, limit: 20, reqId: 104));
+  final emptyPage = await waitFor<EventReply>(
+    (r) =>
+        r.event is MessageQueryPageEvent &&
+        (r.event as MessageQueryPageEvent).reqId == 104,
+    'MessageQueryPage(104)',
+  );
+  final left = (emptyPage.event as MessageQueryPageEvent).records;
+  if (left.isNotEmpty) {
+    throw StateError('ClearLocal 后仍有 ${left.length} 条');
+  }
+  stdout.writeln('[probe] ClearLocal: 删除 $deleted 条,再查为空');
+}
+
 class _Args {
   _Args({
     required this.host,
@@ -141,6 +212,7 @@ class _Args {
     required this.conv,
     required this.message,
     required this.caPath,
+    required this.storePath,
     required this.insecure,
     required this.timeout,
   });
@@ -152,6 +224,7 @@ class _Args {
   final String conv;
   final String message;
   final String? caPath;
+  final String? storePath;
   final bool insecure;
   final Duration timeout;
 
@@ -163,6 +236,7 @@ class _Args {
     var conv = 'p:1001:1002';
     var message = 'hello from dart';
     String? caPath = Platform.environment['LINKX_CA'];
+    String? storePath = Platform.environment['LINKX_STORE'];
     var insecure = false;
     var timeout = const Duration(seconds: 12);
 
@@ -195,6 +269,9 @@ class _Args {
         case '--ca':
           caPath = valueAfter(arg, i);
           i++;
+        case '--store':
+          storePath = valueAfter(arg, i);
+          i++;
         case '--insecure':
           insecure = true;
         case '--timeout':
@@ -220,6 +297,7 @@ class _Args {
       conv: conv,
       message: message,
       caPath: caPath,
+      storePath: storePath,
       insecure: insecure,
       timeout: timeout,
     );

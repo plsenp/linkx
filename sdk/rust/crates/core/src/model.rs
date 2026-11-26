@@ -110,8 +110,12 @@ pub enum Effect {
     /// 通知适配层真正把这条发送发出去(重发时仍是同一 cmid)。
     SendStart { cmid: String, conv: String },
     /// 发送确认(cmid 维度,与 push 的 seq 无关)。
+    ///
+    /// conv 一并带出来:适配层要用 (conv,seq) 把"自己发的这条"与稍后
+    /// 到达的 Push 关联起来,补上 push 里没有的 cmid。
     SendAcked {
         cmid: String,
+        conv: String,
         seq: i64,
         dup: bool,
     },

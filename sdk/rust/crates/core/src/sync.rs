@@ -227,9 +227,16 @@ impl Sync {
 
     /// 发送确认。dup=true 表示命中去重,seq 是首次分配的值。
     pub fn on_send_ack(&mut self, cmid: &str, seq: i64, dup: bool) -> Vec<Effect> {
-        self.pending.remove(cmid);
+        // conv 必须在 remove 之前取出:push 不带 cmid,适配层靠 (conv,seq)
+        // 把确认过的发送与稍后到达的推送对上。
+        let conv = self
+            .pending
+            .remove(cmid)
+            .map(|p| p.conv)
+            .unwrap_or_default();
         vec![Effect::SendAcked {
             cmid: cmid.to_owned(),
+            conv,
             seq,
             dup,
         }]
@@ -482,6 +489,7 @@ mod tests {
             effects,
             vec![Effect::SendAcked {
                 cmid: "m1".into(),
+                conv: "c1".into(),
                 seq: 9,
                 dup: false
             }]

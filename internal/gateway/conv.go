@@ -67,6 +67,7 @@ func (h *Handler) handleConvOp(c gwx.Conn, f *gwx.Frame) error {
 		_, err := h.convs.CreateConv(ctx, &convv1.CreateConvRequest{
 			ConvId:   op.Create.GetConv(),
 			OwnerUid: actor,
+			Name:     op.Create.GetName(),
 		})
 		h.finishConvOp(c, f, err, "create conv", op.Create.GetConv())
 	case *gatewayv1.ConvOpRequest_Add:

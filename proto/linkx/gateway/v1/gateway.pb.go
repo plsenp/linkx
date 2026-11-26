@@ -1705,8 +1705,12 @@ func (x *ConvOpUpdateInfo) GetAnnouncement() string {
 // 网关回 ALREADY_EXISTS —— 客户端把它理解为成功。群 id 不能用 "p:" 前缀,
 // 那会被投递路径当成单聊(服务端会拒,BAD_REQUEST)。
 type ConvOpCreate struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	// name 是群名。与 ConvService.CreateConv 的同名字段对齐 —— 客户端在
+	// 建群时就能给名字,而不是建完再调一次 update_info(那会发两条命令,
+	// 中途失败就留下一个没名字的群)。空串表示未命名。
+	Name          string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1744,6 +1748,13 @@ func (*ConvOpCreate) Descriptor() ([]byte, []int) {
 func (x *ConvOpCreate) GetConv() string {
 	if x != nil {
 		return x.Conv
+	}
+	return ""
+}
+
+func (x *ConvOpCreate) GetName() string {
+	if x != nil {
+		return x.Name
 	}
 	return ""
 }
@@ -2234,9 +2245,10 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\fannouncement\x18\x04 \x01(\tH\x02R\fannouncement\x88\x01\x01B\a\n" +
 	"\x05_nameB\t\n" +
 	"\a_avatarB\x0f\n" +
-	"\r_announcement\"\"\n" +
+	"\r_announcement\"6\n" +
 	"\fConvOpCreate\x12\x12\n" +
-	"\x04conv\x18\x01 \x01(\tR\x04conv\"1\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"1\n" +
 	"\tConvOpAdd\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
 	"\x03uid\x18\x02 \x01(\x03R\x03uid\"4\n" +

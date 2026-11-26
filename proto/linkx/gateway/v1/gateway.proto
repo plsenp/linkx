@@ -352,6 +352,10 @@ message ConvOpUpdateInfo {
 // 那会被投递路径当成单聊(服务端会拒,BAD_REQUEST)。
 message ConvOpCreate {
   string conv = 1;
+  // name 是群名。与 ConvService.CreateConv 的同名字段对齐 —— 客户端在
+  // 建群时就能给名字,而不是建完再调一次 update_info(那会发两条命令,
+  // 中途失败就留下一个没名字的群)。空串表示未命名。
+  string name = 2;
 }
 
 // ConvOpAdd 加一个人。要求操作者是管理员或群主。

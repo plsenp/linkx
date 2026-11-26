@@ -442,3 +442,70 @@ fn members_request_returns_page() {
         .expect("members page");
     assert_eq!(got, (9, 1, Some("项目组".to_string())));
 }
+
+/// 自己发的消息:推送里没有 cmid,交付时必须用 SendAck 时记下的
+/// (conv,seq) 把它补回来 —— 否则本地库无法按 cmid 查询/去重。
+#[test]
+fn delivered_own_message_carries_cmid() {
+    let mut c = ready_client();
+    c.subscribe("c1");
+    let _ = c.send("c1", "m1", b"hi".to_vec());
+
+    // 服务端确认:cmid=m1, seq=1(刚订阅的会话第一条,不会触发补拉)
+    let out = c.on_data(&inbound(
+        4,
+        linkx_core::proto::SendAck { cmid: "m1".into(), seq: 1, dup: false }.encode(),
+    ));
+    assert!(out.events.iter().any(|e| matches!(
+        e,
+        ClientEvent::SendAcked { cmid, seq: 1, .. } if cmid == "m1"
+    )));
+
+    // 同一 seq 的推送到达:cmid 应被补上。
+    let out = c.on_data(&inbound(
+        8,
+        linkx_core::proto::Push {
+            conv: "c1".into(),
+            seq: 1,
+            body: b"hi".to_vec(),
+            sender: "42".into(),
+            ts: 100,
+            kind: String::new(),
+        }
+        .encode(),
+    ));
+    let deliver = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::Deliver(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("deliver");
+    assert_eq!(deliver.cmid, "m1");
+    assert_eq!(deliver.seq, 1);
+
+    // 别的会话里同序号的消息:没有 ack 关联,cmid 保持空。
+    c.subscribe("c2");
+    let out = c.on_data(&inbound(
+        8,
+        linkx_core::proto::Push {
+            conv: "c2".into(),
+            seq: 1,
+            body: b"x".to_vec(),
+            sender: "7".into(),
+            ts: 101,
+            kind: String::new(),
+        }
+        .encode(),
+    ));
+    let deliver = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::Deliver(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("deliver c2");
+    assert!(deliver.cmid.is_empty());
+}

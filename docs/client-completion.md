@@ -24,8 +24,20 @@
 go build ./... && go vet ./...
 go test ./internal/gateway/ ./internal/conv/ ./internal/read/ ./internal/profile/ ./cmd/gateway/
 cd sdk/rust && cargo test
-cd sdk/dart && dart test        # 15 passed
+cd sdk/dart && dart test
 ```
+
+**e2e 联调(2026-11-26,形态 A 真实网关)**:
+
+- `./bin/e2e` 标准套件 52 条全过(无回归);
+- `./bin/e2e -s1` 16 条全过:建群带名、Dialogs 群名、改名权限、
+  `CMD_CONV_MEMBERS`(成员/群资料/非成员拒绝)、`CMD_PROFILES`(批量/未知 uid/
+  空请求)、参数校验与 NOT_FOUND;
+- Dart SDK 对真实网关(`sdk/dart/tool/real_gateway_probe.dart --store ...`):
+  AUTH → Send → Delivered → 本地 SQLite 落盘 → `QueryMessages` 命中 cmid →
+  `LocalStats` → `ClearLocal` 清空,全通。联调中发现并修复两个缺口:
+  `ConvOpCreate` 没有 name 字段(客户端建群无法带名);推送不带 cmid
+  (核心现在用 SendAck 的 `(conv,seq)` 给随后到达的 Deliver 补 cmid)。
 
 ## 0. 结论:缺口集中在四层
 

@@ -59,7 +59,9 @@
       "e2e": {
         "token": "tk-e2e",
         "allow": [
-          "/linkx.conv.v1.ConvService/*"
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.profile.v1.ProfileService/UpsertProfiles",
+          "/linkx.profile.v1.ProfileService/BatchGetProfiles"
         ]
       },
       "bot": {

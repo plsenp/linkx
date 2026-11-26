@@ -161,6 +161,13 @@ pub struct Client {
     history_inflight: std::collections::HashMap<u32, String>,
     /// 宿主主动请求的在途表(历史页/导出/成员/资料)。
     req_inflight: std::collections::HashMap<u32, ReqInflight>,
+    /// 自己刚确认的发送:(conv,seq) -> cmid。
+    ///
+    /// 服务端的 Push 不带 cmid(协议里它是「客户端消息 id」,只在 Send/SendAck
+    /// 上出现),所以收到自己的推送时用这张表把 cmid 补回去,本地库才能
+    /// 按 cmid 去重/查询。只保留最近若干条:没订阅的会话永远等不到推送,
+    /// 不设上限会慢慢涨。
+    acked: std::collections::HashMap<(String, i64), String>,
 }
 
 impl Client {
@@ -174,6 +181,7 @@ impl Client {
             conn_seq: 0,
             history_inflight: std::collections::HashMap::new(),
             req_inflight: std::collections::HashMap::new(),
+            acked: std::collections::HashMap::new(),
             cfg,
         }
     }
@@ -702,7 +710,16 @@ impl Client {
         let mut out = Outcome::default();
         for effect in effects {
             match effect {
-                Effect::Deliver(record) => out.events.push(ClientEvent::Deliver(record)),
+                Effect::Deliver(mut record) => {
+                    // 推送不带 cmid;若是自己刚发的这条,用 ack 时记下的
+                    // (conv,seq) 映射补上,本地库才能按 cmid 查。
+                    if record.cmid.is_empty() {
+                        if let Some(cmid) = self.acked.remove(&(record.conv.clone(), record.seq)) {
+                            record.cmid = cmid;
+                        }
+                    }
+                    out.events.push(ClientEvent::Deliver(record))
+                }
                 Effect::Cursor {
                     conv,
                     last_seq,
@@ -721,7 +738,13 @@ impl Client {
                     target_seq,
                     revoke_seq,
                 }),
-                Effect::SendAcked { cmid, seq, dup } => {
+                Effect::SendAcked { cmid, conv, seq, dup } => {
+                    if !conv.is_empty() {
+                        if self.acked.len() >= 256 {
+                            self.acked.clear();
+                        }
+                        self.acked.insert((conv, seq), cmid.clone());
+                    }
                     out.events.push(ClientEvent::SendAcked { cmid, seq, dup })
                 }
                 Effect::SendFailed { cmid, retryable } => {

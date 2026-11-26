@@ -15,7 +15,7 @@
 | **L4** 群资料/成员 | ✅ 完成 | `migrations/0003`(直接改建表语句,不做 ALTER)、`ConvService.UpdateConvInfo/ListMembers`、`Dialogs` 带 name/avatar/member_count/owner、`CMD_CONV_MEMBERS`(26/27) |
 | **L5** 用户资料 | ✅ 完成 | `migrations/0013_user_profile`、`ProfileService`(Upsert/BatchGet)、`CMD_PROFILES`(28/29)、core/ingress 装配与 caller 示例 |
 | **L6** Dart 编解码 | ✅ 完成 | `LinkxContent.image/file/card` + `decode()`,未知类型返回 `UnknownContent`;15 条 Dart 测试 |
-| **L3** 消息库 | ⬜ 未开始 | 下一轮:rusqlite store、`StoreCmd::UpsertMsgs` 串联、查询协议(26/27/28)、C ABI/Dart 封装 |
+| **L3** 消息库 | ✅ 完成 | native 壳 `store.rs`(rusqlite/bundled,单文件 SQLite);core 交付时发 `StoreCmd::UpsertMsgs`;查询/统计/清理走 Request 26/27/28(Event 21/22/23);C ABI 配置 `store.path`;Dart 请求/事件封装 |
 | L7–L11 | ⬜ | S2/S3 |
 
 验证命令(本轮全绿):
@@ -217,6 +217,20 @@ CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);  -- schema 版本等
 
 **工作量**:store 2 天,core StoreCmd 串联 1 天,C ABI/查询协议 1 天,Dart 封装 1 天,
 测试 1 天 ≈ 5–6 天。
+
+**落地实现(2026-11-26)**:
+
+- **单文件 SQLite**(不是上面写的 sync.db + messages.db):收到消息要同时写消息
+  并推进游标,拆两个文件就得两段提交,崩溃后会留下"消息在、游标没动"或反向的
+  裂缝。一个文件、一个事务更简单。WAL + `synchronous=NORMAL`。
+- 位置:`sdk/rust/crates/native/src/store.rs`;driver 在 `apply` 里拦截
+  `Reply::StoreCmd` 自己落盘(宿主无感),没有配 `store.path` 时保持旧行为转交宿主。
+- 查询:`Request 26/27/28` → `Event 21/22/23`;`QueryMessages` 支持
+  conv 内分页(before_seq)/跨会话分页(before_ts)/时间窗/sender/kind/子串。
+- C ABI:`linkx_client_new_with_config` 的 JSON 增加 `store.path`(目录自动创建);
+  `linkx_client_new` 三参数版不落库。
+- **未做**:`StoreResult` 回执与 FTS。写库失败当前静默(driver 不阻断交付,
+  下次重拉幂等覆盖);全文检索仍是 `CAST(body AS TEXT) LIKE`,与文档既有取舍一致。
 
 ### L4 群资料与成员列表(服务端真空缺)
 

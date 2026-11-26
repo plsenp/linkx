@@ -16,11 +16,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc as tokio_mp;
 
 use linkx_core::client::{Client, ClientConfig};
-use linkx_core::control::{Reply, Request};
+use linkx_core::control::{Event, Reply, Request};
 use linkx_core::ffi;
 
 use crate::net::{self, Connection, NetworkConfig};
 use crate::reader;
+use crate::store::Store;
 
 type Writer = tokio::io::WriteHalf<Connection>;
 
@@ -34,7 +35,13 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn spawn(host: String, port: u16, client_cfg: ClientConfig, net_cfg: NetworkConfig) -> Self {
+    pub fn spawn(
+        host: String,
+        port: u16,
+        client_cfg: ClientConfig,
+        net_cfg: NetworkConfig,
+        store_path: Option<String>,
+    ) -> Self {
         let (req_tx, req_rx) = tokio_mp::unbounded_channel::<Request>();
         let (reply_tx, reply_rx) = std_mp::channel::<Reply>();
         let thread = std::thread::spawn(move || {
@@ -42,7 +49,7 @@ impl Driver {
                 .enable_all()
                 .build()
                 .expect("driver runtime");
-            rt.block_on(run(host, port, client_cfg, net_cfg, req_rx, reply_tx));
+            rt.block_on(run(host, port, client_cfg, net_cfg, store_path, req_rx, reply_tx));
         });
         Self {
             req_tx,
@@ -118,9 +125,25 @@ async fn run(
     port: u16,
     client_cfg: ClientConfig,
     net_cfg: NetworkConfig,
+    store_path: Option<String>,
     mut host_rx: tokio_mp::UnboundedReceiver<Request>,
     reply_tx: std_mp::Sender<Reply>,
 ) {
+    // 本地库打开失败不阻止连接:消息仍然能收发,只是不能离线查历史。
+    // 失败通过一条 Error 事件告诉宿主,由它决定提示还是重建库。
+    let mut store = match store_path {
+        Some(path) => match Store::open(std::path::Path::new(&path)) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                let _ = reply_tx.send(Reply::Event(Event::Error {
+                    code: 0,
+                    msg: format!("open local store {path}: {err}"),
+                }));
+                None
+            }
+        },
+        None => None,
+    };
     let mut client = Client::new(client_cfg);
     let mut writer: Option<Writer> = None;
     let mut read_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -130,7 +153,7 @@ async fn run(
     let (self_tx, mut self_rx) = tokio_mp::unbounded_channel::<Request>();
 
     let init = ffi::outcome_to_replies(client.start());
-    apply(init, &mut writer, &mut read_task, &mut timers, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+    apply(init, &mut writer, &mut read_task, &mut timers, &mut store, &host, port, &net_cfg, &reply_tx, &self_tx).await;
 
     loop {
         let req = tokio::select! {
@@ -140,8 +163,12 @@ async fn run(
         if matches!(req, Request::Close) {
             break;
         }
+        // 本地库请求不经过内核:内核是纯状态机,查询是 I/O。
+        if answer_local(&mut store, &req, &reply_tx) {
+            continue;
+        }
         let replies = ffi::execute(&mut client, req);
-        apply(replies, &mut writer, &mut read_task, &mut timers, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+        apply(replies, &mut writer, &mut read_task, &mut timers, &mut store, &host, port, &net_cfg, &reply_tx, &self_tx).await;
     }
 
     if let Some(h) = read_task.take() {
@@ -152,12 +179,66 @@ async fn run(
     }
 }
 
+/// 本地库请求的直接回答。返回 true 表示已处理,不要再交给内核。
+fn answer_local(store: &mut Option<Store>, req: &Request, reply_tx: &std_mp::Sender<Reply>) -> bool {
+    match req {
+        Request::QueryMessages(q) => {
+            let event = match store {
+                Some(s) => match s.query(q) {
+                    Ok(page) => Event::MessageQueryPage {
+                        req_id: q.req_id,
+                        records: page.records,
+                        has_more: page.has_more,
+                        next_before_seq: page.next_before_seq,
+                        next_before_ts: page.next_before_ts,
+                    },
+                    Err(err) => Event::Error { code: 0, msg: format!("query messages: {err}") },
+                },
+                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+            };
+            let _ = reply_tx.send(Reply::Event(event));
+            true
+        }
+        Request::LocalStats { req_id } => {
+            let event = match store {
+                Some(s) => match s.stats() {
+                    Ok(st) => Event::LocalStatsResult {
+                        req_id: *req_id,
+                        msg_count: st.msg_count,
+                        conv_count: st.conv_count,
+                        pending_count: st.pending_count,
+                        db_bytes: st.db_bytes,
+                    },
+                    Err(err) => Event::Error { code: 0, msg: format!("local stats: {err}") },
+                },
+                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+            };
+            let _ = reply_tx.send(Reply::Event(event));
+            true
+        }
+        Request::ClearLocal(c) => {
+            // 清理是唯一需要可变连接(写事务)的本地操作,所以这里拿 &mut。
+            let event = match store.as_mut() {
+                Some(s) => match s.clear(c) {
+                    Ok(deleted) => Event::ClearedResult { req_id: c.req_id, deleted },
+                    Err(err) => Event::Error { code: 0, msg: format!("clear local: {err}") },
+                },
+                None => Event::Error { code: 0, msg: "local store is not enabled".into() },
+            };
+            let _ = reply_tx.send(Reply::Event(event));
+            true
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     replies: Vec<Reply>,
     writer: &mut Option<Writer>,
     read_task: &mut Option<tokio::task::JoinHandle<()>>,
     timers: &mut HashMap<u32, tokio::task::JoinHandle<()>>,
+    store: &mut Option<Store>,
     host: &str,
     port: u16,
     net_cfg: &NetworkConfig,
@@ -238,6 +319,18 @@ async fn apply(
                     h.abort();
                 }
             }
+            Reply::StoreCmd { id, cmd } => {
+                // 有本地库就自己落盘(宿主无感);没有则保持旧行为转交宿主,
+                // 让 Flutter/原生壳可以自己实现存储。
+                match store.as_mut() {
+                    Some(s) => {
+                        let _ = s.apply(&cmd);
+                    }
+                    None => {
+                        let _ = reply_tx.send(Reply::StoreCmd { id, cmd });
+                    }
+                }
+            }
             other => {
                 let _ = reply_tx.send(other);
             }
@@ -282,7 +375,7 @@ mod tests {
             });
         });
         let addr = addr_rx.recv().unwrap();
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), ClientConfig::default(), NetworkConfig::default());
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), ClientConfig::default(), NetworkConfig::default(), None);
         let mut need_token = false;
         for _ in 0..30 {
             for r in driver.poll() {
@@ -315,6 +408,115 @@ mod tests {
         }
         assert!(saw_disconnect, "切网应触发 Disconnected");
         assert!(back_to_ready, "切网后应自动重连并重新 Ready");
+    }
+
+    /// 交付即落库:假网关回 AUTH_OK 后推一条消息,本地 SQLite 里应当有它。
+    #[test]
+    fn delivered_messages_are_persisted_to_local_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "linkx-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("linkx.db");
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(lis.local_addr().unwrap()).unwrap();
+                let codec = Codec::gateway();
+                let (mut s, _) = lis.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Ok((f, used)) = codec.decode(&buf) {
+                        if f.cmd == 1 {
+                            buf.drain(..used);
+                            break;
+                        }
+                    }
+                }
+                // AUTH_OK(uid=42)
+                s.write_all(&codec.encode(&Frame::new(2, 0, vec![0x08, 42])).unwrap())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let push = linkx_core::proto::Push {
+                    conv: "c1".into(),
+                    seq: 1,
+                    body: b"hi".to_vec(),
+                    sender: "42".into(),
+                    ts: 100,
+                    kind: String::new(),
+                };
+                s.write_all(&codec.encode(&Frame::new(8, 0, push.encode())).unwrap())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        let driver = Driver::spawn(
+            addr.ip().to_string(),
+            addr.port(),
+            ClientConfig::default(),
+            NetworkConfig::default(),
+            Some(db.to_string_lossy().to_string()),
+        );
+
+        let mut need_token = false;
+        for _ in 0..50 {
+            for r in driver.poll() {
+                if matches!(r, Reply::NeedToken) {
+                    need_token = true;
+                }
+            }
+            if need_token {
+                break;
+            }
+        }
+        assert!(need_token);
+        driver.provide_token("tok");
+        driver.post(Request::Subscribe { conv: "c1".into() });
+
+        let mut delivered = false;
+        for _ in 0..100 {
+            for r in driver.poll() {
+                if let Reply::Event(Event::Deliver { seq, .. }) = r {
+                    if seq == 1 {
+                        delivered = true;
+                    }
+                }
+            }
+            if delivered {
+                break;
+            }
+        }
+        assert!(delivered, "没有收到 Deliver");
+
+        // StoreCmd 在 Deliver 之前写入(apply 按 reply 顺序处理),
+        // 所以此刻另开连接读库就能看到。
+        let store = crate::store::Store::open(&db).unwrap();
+        let page = store
+            .query(&linkx_core::control::QueryMessagesReq {
+                conv: "c1".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.records.len(), 1, "消息应已落库");
+        assert_eq!(page.records[0].seq, 1);
+        assert_eq!(page.records[0].payload, b"hi");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn spawn_gateway(
@@ -383,7 +585,7 @@ mod tests {
         session.heartbeat_ms = 80;
         session.dead_ms = 2_000;
         let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
         // 等 NeedToken -> 给 token。
         for _ in 0..30 {
             if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
@@ -403,7 +605,7 @@ mod tests {
         session.heartbeat_ms = 80;
         session.dead_ms = 200;
         let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
         for _ in 0..30 {
             if driver.poll().iter().any(|r| matches!(r, Reply::NeedToken)) { break; }
         }
@@ -436,7 +638,7 @@ mod tests {
         let mut session = linkx_core::session::SessionConfig::default();
         session.auth_timeout_ms = 100;
         let cfg = ClientConfig { session, ..ClientConfig::default() };
-        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default());
+        let driver = Driver::spawn(addr.ip().to_string(), addr.port(), cfg, NetworkConfig::default(), None);
         let mut closed = false;
         for _ in 0..30 {
             for r in driver.poll() {
@@ -485,6 +687,7 @@ mod tests {
             addr.port(),
             ClientConfig::default(),
             NetworkConfig::default(),
+            None,
         );
         let mut need_token = false;
         for _ in 0..30 {

@@ -44,6 +44,17 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
             client.members(&conv, include_left, req_id)
         }
         Request::Profiles { uids, req_id } => client.profiles(uids, req_id),
+        // 本地库查询不经过内核:它们由 native 壳在 driver 线程里直接回答。
+        // 走到这里说明适配层漏了拦截 —— 回一个明确错误而不是静默吞掉。
+        Request::QueryMessages(_) | Request::LocalStats { .. } | Request::ClearLocal(_) => {
+            Outcome {
+                cmds: Vec::new(),
+                events: vec![ClientEvent::Error {
+                    code: 0,
+                    msg: "local store queries must be handled by the host store".into(),
+                }],
+            }
+        }
     };
     outcome_to_replies(outcome)
 }
@@ -80,6 +91,23 @@ pub fn outcome_to_replies(outcome: Outcome) -> Vec<Reply> {
                 replies.push(Reply::StoreCmd {
                     id: store_id,
                     cmd: StoreCmd::RemovePending { cmid: cmid.clone() },
+                });
+                store_id += 1;
+            }
+            ClientEvent::Deliver(record) => {
+                // 交付即落库:宿主不在交付路径上做 I/O,由 native 壳的 store
+                // 同步写 SQLite。主键 (conv,seq) 保证重投幂等。
+                replies.push(Reply::StoreCmd {
+                    id: store_id,
+                    cmd: StoreCmd::UpsertMsgs {
+                        conv: record.conv.clone(),
+                        seq: record.seq,
+                        ts: record.ts,
+                        sender: record.sender,
+                        kind: record.kind.as_wire().to_owned(),
+                        cmid: record.cmid.clone(),
+                        payload: record.payload.clone(),
+                    },
                 });
                 store_id += 1;
             }
@@ -296,6 +324,34 @@ mod tests {
         c.on_connected();
         let replies = execute(&mut c, Request::ProvideToken { token: "tok".into() });
         assert!(replies.iter().any(|r| matches!(r, Reply::Frame { bytes } if !bytes.is_empty())));
+    }
+
+    #[test]
+    fn delivered_records_are_persisted_via_store_cmd() {
+        use crate::client::{ClientEvent, Outcome};
+        use crate::model::{Kind, Record};
+        let outcome = Outcome {
+            cmds: Vec::new(),
+            events: vec![ClientEvent::Deliver(Record {
+                conv: "c1".into(),
+                seq: 7,
+                ts: 100,
+                sender: 42,
+                kind: Kind::Message,
+                cmid: "m7".into(),
+                payload: b"hi".to_vec(),
+            })],
+        };
+        let replies = outcome_to_replies(outcome);
+        let stored = replies.iter().find_map(|r| match r {
+            Reply::StoreCmd { cmd: StoreCmd::UpsertMsgs { conv, seq, payload, .. }, .. } => {
+                Some((conv.clone(), *seq, payload.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(stored, Some(("c1".into(), 7, b"hi".to_vec())));
+        // 交付仍然要交给宿主(StoreCmd 之外还有业务事件)。
+        assert!(replies.iter().any(|r| matches!(r, Reply::Event(_))));
     }
 
     #[test]

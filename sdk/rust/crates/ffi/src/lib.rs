@@ -71,6 +71,29 @@ pub struct LinkxClient {
     driver: std::sync::Mutex<Driver>,
 }
 
+impl LinkxClient {
+    /// 带本地消息库的构造。`store_path` 是 SQLite 文件路径;None 表示不落库
+    /// (StoreCmd 会转交给宿主,由宿主自己实现存储)。
+    ///
+    /// 刻意不放进 `#[uniffi::export]` 的 impl 块:见 `with_network` 的注释。
+    pub fn with_store(
+        host: String,
+        port: u16,
+        device: String,
+        network: Option<NetworkOptions>,
+        store_path: Option<String>,
+    ) -> Arc<Self> {
+        let cfg = ClientConfig {
+            device,
+            ..ClientConfig::default()
+        };
+        let net = network.map(NetworkOptions::into_native).unwrap_or_default();
+        Arc::new(Self {
+            driver: std::sync::Mutex::new(Driver::spawn(host, port, cfg, net, store_path)),
+        })
+    }
+}
+
 #[uniffi::export]
 impl LinkxClient {
     /// 直连明文(内网联调/测试);TLS/代理请用 `with_network`。
@@ -80,6 +103,10 @@ impl LinkxClient {
     }
 
     /// 带网络配置的构造:可选 TLS(内置根/私有 CA)与企业代理。
+    ///
+    /// 本地消息库不在这里开:UniFFI 的生成物已入库,改构造签名会把绑定
+    /// 一起拖下水。需要本地库的宿主走 C ABI 的 `linkx_client_new_with_config`
+    /// (JSON 里带 `store.path`)。
     #[uniffi::constructor]
     pub fn with_network(
         host: String,
@@ -87,14 +114,7 @@ impl LinkxClient {
         device: String,
         network: Option<NetworkOptions>,
     ) -> Arc<Self> {
-        let cfg = ClientConfig {
-            device,
-            ..ClientConfig::default()
-        };
-        let net = network.map(NetworkOptions::into_native).unwrap_or_default();
-        Arc::new(Self {
-            driver: std::sync::Mutex::new(Driver::spawn(host, port, cfg, net)),
-        })
+        Self::with_store(host, port, device, network, None)
     }
 
     /// 提交一条 Request(protobuf 字节);无法解码时忽略并记一条错误回复。

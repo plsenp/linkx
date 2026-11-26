@@ -160,4 +160,85 @@ void main() {
       expect((reply as EventReply).event, isA<UnknownEvent>());
     });
   });
+
+  _localStoreTests();
+}
+
+// ===========================================================================
+// 本地消息库(2026-11-26 追加)
+// ===========================================================================
+
+void _localStoreTests() {
+  group('本地库请求编码', () {
+    test('QueryMessages 字段编号与 Rust 侧一致', () {
+      final bytes = const QueryMessagesRequest(
+        conv: 'c1',
+        limit: 50,
+        reqId: 7,
+      ).encode();
+      // Request 26 的 tag = (26<<3)|2 = 210 = varint d2 01;
+      // inner: conv(1)="c1" | limit(9)=50 | req_id(10)=7
+      expect(bytes, [
+        0xd2, 0x01, 0x08, // request tag + len(8)
+        0x0a, 0x02, 0x63, 0x31, // conv="c1"
+        0x48, 0x32, // limit=50
+        0x50, 0x07, // req_id=7
+      ]);
+    });
+
+    test('LocalStats / ClearLocal 可编码', () {
+      expect(const LocalStatsRequest(reqId: 3).encode(), isNotEmpty);
+      expect(
+        const ClearLocalRequest(scope: 2, conv: 'c1', reqId: 4).encode(),
+        isNotEmpty,
+      );
+    });
+  });
+
+  group('本地库事件解码', () {
+    test('MessageQueryPage', () {
+      // record: conv="c1", seq=1, ts=100, sender=42, body="hi"
+      final record = <int>[
+        0x0a, 2, 0x63, 0x31, // conv
+        0x10, 1, // seq
+        0x18, 100, // ts
+        0x20, 42, // sender
+        0x3a, 2, 0x68, 0x69, // body="hi"
+      ];
+      final inner = <int>[
+        0x08, 9, // req_id=9
+        0x12, record.length, ...record, // records[0]
+        0x18, 1, // has_more=true
+        0x20, 5, // next_before_seq=5
+        0x28, 9, // next_before_ts=9
+      ];
+      final reply = LinkxControl.decodeReply(replyEvent(21, inner));
+      final event = (reply as EventReply).event as MessageQueryPageEvent;
+      expect(event.reqId, 9);
+      expect(event.records, hasLength(1));
+      expect(event.records.first.conv, 'c1');
+      expect(event.records.first.seq, 1);
+      expect(event.hasMore, true);
+      expect(event.nextBeforeSeq, 5);
+    });
+
+    test('LocalStatsResult / ClearedResult', () {
+      final stats = LinkxControl.decodeReply(replyEvent(22, <int>[
+        0x08, 1, // req_id
+        0x10, 10, // msg_count
+        0x18, 2, // conv_count
+        0x20, 0, // pending_count
+      ]));
+      final s = (stats as EventReply).event as LocalStatsResultEvent;
+      expect(s.msgCount, 10);
+      expect(s.convCount, 2);
+
+      final cleared = LinkxControl.decodeReply(replyEvent(23, <int>[
+        0x08, 2, // req_id
+        0x10, 3, // deleted
+      ]));
+      final c = (cleared as EventReply).event as ClearedResultEvent;
+      expect(c.deleted, 3);
+    });
+  });
 }

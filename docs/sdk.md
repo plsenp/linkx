@@ -421,7 +421,7 @@ ORDER BY ts DESC LIMIT ?;
 | P1(1w,可并行)✅ | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试)。见 §12 |
 | P2(3–4w)🚧 | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿。里程碑1(L3)已完成,见 §13 |
 | P3(3–4w) | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、sync.db;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | 真机/模拟器收发、切网重连、代理 407/502 流程;e2e 8 条 |
-| P4(2–3w) | messages.db:写入/查询/统计/清理/维护 + 撤回合并 + 存储健壮性测试 | 本地查询契约 + 10 万条性能 + 崩溃/磁盘满演练。**2026-11-26 决定提前到 S1 一并实施**(oax 客户端需要本地消息库,见 `docs/client-completion.md` L3) |
+| P4(2–3w) | ✅ **已提前实施(2026-11-26)**:messages.db 写入/查询/统计/清理 + 游标/墓碑/待发送落盘 | native 壳 `crates/native/src/store.rs`(单文件 SQLite);查询走控制协议 Request 26/27/28。未做:FTS 与 StoreResult 回执。见 `docs/client-completion.md` L3 |
 | P5(2w) | wasm + JS adapter(WS/sessionStorage/timer/visibility)+ parity + 浏览器测试 | Web 收发/补缺口;native↔wasm parity 绿 |
 | P6 | 阶段二:OA 卡片动作、离线推送钩子(APNs/FCM 预留) | 随产品阶段 |
 

@@ -82,13 +82,19 @@ pub struct LinkxClient {
 }
 
 impl LinkxClient {
-    fn new(host: String, port: u16, device: String, net: NetworkConfig) -> Self {
+    fn new(
+        host: String,
+        port: u16,
+        device: String,
+        net: NetworkConfig,
+        store_path: Option<String>,
+    ) -> Self {
         let cfg = ClientConfig {
             device,
             ..ClientConfig::default()
         };
         Self {
-            driver: Driver::spawn(host, port, cfg, net),
+            driver: Driver::spawn(host, port, cfg, net, store_path),
             pending: std::sync::Mutex::new(VecDeque::new()),
         }
     }
@@ -209,6 +215,15 @@ struct ConfigDoc {
     tls: Option<TlsDoc>,
     #[serde(default)]
     proxy: Option<ProxyDoc>,
+    /// 本地消息库。不配则不落库(StoreCmd 转交宿主)。
+    #[serde(default)]
+    store: Option<StoreDoc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreDoc {
+    /// SQLite 文件路径;目录不存在会自动创建。
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,7 +256,7 @@ fn default_true() -> bool {
     true
 }
 
-fn parse_config(doc: ConfigDoc) -> Result<(String, u16, String, NetworkConfig), String> {
+fn parse_config(doc: ConfigDoc) -> Result<(String, u16, String, NetworkConfig, Option<String>), String> {
     if doc.host.is_empty() {
         return Err("host is empty".to_owned());
     }
@@ -281,7 +296,16 @@ fn parse_config(doc: ConfigDoc) -> Result<(String, u16, String, NetworkConfig), 
         }
         None => None,
     };
-    Ok((doc.host, doc.port, doc.device, NetworkConfig { tls, proxy }))
+    let store_path = match doc.store {
+        Some(s) => {
+            if s.path.is_empty() {
+                return Err("store.path is empty".to_owned());
+            }
+            Some(s.path)
+        }
+        None => None,
+    };
+    Ok((doc.host, doc.port, doc.device, NetworkConfig { tls, proxy }, store_path))
 }
 
 /// C ABI 版本。调用方应当先检查并拒绝未知主版本。
@@ -321,7 +345,7 @@ pub extern "C" fn linkx_client_new(
             return ptr::null_mut();
         }
         let device = if device.is_empty() { default_device() } else { device.to_owned() };
-        let client = LinkxClient::new(host.to_owned(), port, device, NetworkConfig::default());
+        let client = LinkxClient::new(host.to_owned(), port, device, NetworkConfig::default(), None);
         Box::into_raw(Box::new(client))
     })
 }
@@ -358,14 +382,14 @@ pub extern "C" fn linkx_client_new_with_config(config_json: *const c_char) -> *m
                 return ptr::null_mut();
             }
         };
-        let (host, port, device, net) = match parse_config(doc) {
+        let (host, port, device, net, store_path) = match parse_config(doc) {
             Ok(parts) => parts,
             Err(err) => {
                 set_last_error(err);
                 return ptr::null_mut();
             }
         };
-        Box::into_raw(Box::new(LinkxClient::new(host, port, device, net)))
+        Box::into_raw(Box::new(LinkxClient::new(host, port, device, net, store_path)))
     })
 }
 
@@ -517,7 +541,7 @@ mod tests {
                 "proxy":{"url":"http://p:8080","no_proxy":["localhost"]}}"#,
         )
         .unwrap();
-        let (host, port, device, net) = parse_config(doc).unwrap();
+        let (host, port, device, net, _store) = parse_config(doc).unwrap();
         assert_eq!((host.as_str(), port, device.as_str()), ("h", 443, "d"));
         let tls = net.tls.expect("tls");
         assert!(!tls.webpki_roots);

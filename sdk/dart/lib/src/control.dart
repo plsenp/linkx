@@ -399,6 +399,90 @@ class MembersRequest extends LinkxRequest {
   }
 }
 
+/// 本地消息查询(由 native 壳的本地库直接回答,不经过内核)。
+class QueryMessagesRequest extends LinkxRequest {
+  const QueryMessagesRequest({
+    this.conv = '',
+    this.beforeSeq = 0,
+    this.beforeTs = 0,
+    this.tsFrom = 0,
+    this.tsTo = 0,
+    this.sender = 0,
+    this.kind = '',
+    this.query = '',
+    this.limit = 50,
+    required this.reqId,
+  });
+
+  /// 空 = 跨会话。
+  final String conv;
+
+  /// conv 内分页:取 seq < beforeSeq;0 = 从最新开始。
+  final int beforeSeq;
+
+  /// 跨会话分页:取 ts < beforeTs(毫秒);0 = 从最新开始。
+  final int beforeTs;
+  final int tsFrom;
+  final int tsTo;
+  final int sender;
+  final String kind;
+
+  /// 子串搜索;空 = 不搜索。
+  final String query;
+  final int limit;
+  final int reqId;
+
+  @override
+  Uint8List encode() {
+    final inner = _Writer()
+      ..string(1, conv)
+      ..uint(2, beforeSeq)
+      ..uint(3, beforeTs)
+      ..uint(4, tsFrom)
+      ..uint(5, tsTo)
+      ..uint(6, sender)
+      ..string(7, kind)
+      ..string(8, query)
+      ..uint(9, limit)
+      ..uint(10, reqId);
+    return (_Writer()..message(26, inner.take())).take();
+  }
+}
+
+/// 本地库统计。
+class LocalStatsRequest extends LinkxRequest {
+  const LocalStatsRequest({required this.reqId});
+  final int reqId;
+
+  @override
+  Uint8List encode() =>
+      (_Writer()..message(27, (_Writer()..uint(1, reqId)).take())).take();
+}
+
+/// 本地库清理。scope:1=全部消息 2=指定会话 3=指定时间之前。
+class ClearLocalRequest extends LinkxRequest {
+  const ClearLocalRequest({
+    required this.scope,
+    this.conv = '',
+    this.beforeTs = 0,
+    required this.reqId,
+  });
+  final int scope;
+  final String conv;
+  final int beforeTs;
+  final int reqId;
+
+  @override
+  Uint8List encode() {
+    final inner = _Writer()
+      ..uint(1, scope)
+      ..string(2, conv)
+      ..uint(3, beforeTs)
+      ..uint(4, reqId);
+    return (_Writer()..message(28, inner.take())).take();
+  }
+}
+
 /// 批量取用户资料。
 class ProfilesRequest extends LinkxRequest {
   const ProfilesRequest({required this.uids, required this.reqId});
@@ -739,6 +823,76 @@ class ProfilesPageEvent extends LinkxEvent {
   final int reqId;
   final List<ProfileItem> profiles;
 }
+
+/// 本地库里的一条消息。
+class StoredMessageItem {
+  const StoredMessageItem({
+    required this.conv,
+    required this.seq,
+    required this.ts,
+    required this.sender,
+    required this.kind,
+    required this.cmid,
+    required this.payload,
+  });
+  final String conv;
+  final int seq;
+  final int ts;
+  final int sender;
+  final String kind;
+  final String cmid;
+  final Uint8List payload;
+}
+
+class MessageQueryPageEvent extends LinkxEvent {
+  const MessageQueryPageEvent({
+    required this.reqId,
+    required this.records,
+    required this.hasMore,
+    required this.nextBeforeSeq,
+    required this.nextBeforeTs,
+  });
+  final int reqId;
+  final List<StoredMessageItem> records;
+  final bool hasMore;
+
+  /// 下一次 conv 内分页的锚点;0 = 没有更多。
+  final int nextBeforeSeq;
+
+  /// 下一次跨会话分页的锚点。
+  final int nextBeforeTs;
+}
+
+class LocalStatsResultEvent extends LinkxEvent {
+  const LocalStatsResultEvent({
+    required this.reqId,
+    required this.msgCount,
+    required this.convCount,
+    required this.pendingCount,
+    required this.dbBytes,
+  });
+  final int reqId;
+  final int msgCount;
+  final int convCount;
+  final int pendingCount;
+  final int dbBytes;
+}
+
+class ClearedResultEvent extends LinkxEvent {
+  const ClearedResultEvent({required this.reqId, required this.deleted});
+  final int reqId;
+  final int deleted;
+}
+
+StoredMessageItem _decodeStoredMessage(Uint8List bytes) => StoredMessageItem(
+      conv: _messageString(bytes, 1),
+      seq: _messageUint(bytes, 2),
+      ts: _messageUint(bytes, 3),
+      sender: _messageUint(bytes, 4),
+      kind: _messageString(bytes, 5),
+      cmid: _messageString(bytes, 6),
+      payload: _messageBytes(bytes, 7),
+    );
 
 HistoryRecordItem _decodeHistoryRecord(Uint8List bytes) => HistoryRecordItem(
       seq: _messageUint(bytes, 1),
@@ -1180,6 +1334,27 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
         return ProfilesPageEvent(
           reqId: _messageUint(inner, 1),
           profiles: _messages(inner, 2).map(_decodeProfile).toList(growable: false),
+        );
+      case 21:
+        return MessageQueryPageEvent(
+          reqId: _messageUint(inner, 1),
+          records: _messages(inner, 2).map(_decodeStoredMessage).toList(growable: false),
+          hasMore: _messageUint(inner, 3) != 0,
+          nextBeforeSeq: _messageUint(inner, 4),
+          nextBeforeTs: _messageUint(inner, 5),
+        );
+      case 22:
+        return LocalStatsResultEvent(
+          reqId: _messageUint(inner, 1),
+          msgCount: _messageUint(inner, 2),
+          convCount: _messageUint(inner, 3),
+          pendingCount: _messageUint(inner, 4),
+          dbBytes: _messageUint(inner, 5),
+        );
+      case 23:
+        return ClearedResultEvent(
+          reqId: _messageUint(inner, 1),
+          deleted: _messageUint(inner, 2),
         );
       default:
         return UnknownEvent(field, inner);

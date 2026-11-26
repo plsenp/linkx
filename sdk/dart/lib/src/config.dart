@@ -56,6 +56,7 @@ class LinkxConfig {
     this.device = 'linkx-dart',
     this.tls,
     this.proxy,
+    this.storePath,
   });
 
   final String host;
@@ -64,7 +65,13 @@ class LinkxConfig {
   final LinkxTlsConfig? tls;
   final LinkxProxyConfig? proxy;
 
-  bool get needsJsonConfig => tls != null || proxy != null;
+  /// 本地消息库(SQLite)文件路径。null = 不落库,StoreCmd 会转交给宿主。
+  ///
+  /// 路径由宿主决定(桌面一般是应用数据目录);目录不存在会自动创建。
+  final String? storePath;
+
+  bool get needsJsonConfig =>
+      tls != null || proxy != null || storePath != null;
 
   /// 传给 `linkx_client_new_with_config` 的 JSON。
   String toJson() => jsonEncode({
@@ -73,9 +80,11 @@ class LinkxConfig {
         'device': device,
         if (tls != null) 'tls': tls!.toJson(),
         if (proxy != null) 'proxy': proxy!.toJson(),
+        if (storePath != null) 'store': {'path': storePath},
       });
 
   @override
   String toString() =>
-      'LinkxConfig($host:$port, device: $device, tls: ${tls != null}, proxy: ${proxy != null})';
+      'LinkxConfig($host:$port, device: $device, tls: ${tls != null}, '
+      'proxy: ${proxy != null}, store: ${storePath != null})';
 }

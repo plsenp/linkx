@@ -123,8 +123,15 @@ LinkxClient *linkx_client_new(const char *host, uint16_t port, const char *devic
  *     "username": "alice",             // 可选;Basic 认证
  *     "password": "secret",            // 可选
  *     "no_proxy": ["localhost", ".internal"] // 可选;命中则直连
+ *   },
+ *   "store": {                         // 可选;缺省=不落库
+ *     "path": "/data/app/linkx.db"     // SQLite 文件;目录会自动创建
  *   }
  * }
+ *
+ * 配了 store 后:交付的消息由 SDK 自己写进 SQLite(StoreCmd 不再转交宿主),
+ * 本地查询走 Request 26/27/28(QueryMessages/LocalStats/ClearLocal)。
+ * 不配则保持旧行为:StoreCmd 交给宿主,由宿主自己实现存储。
  *
  * 代理失败不会静默直连;TLS 证书错误属于不可重试错误。
  * 返回 NULL 表示 JSON/参数非法或内部创建失败;原因见 linkx_last_error()。

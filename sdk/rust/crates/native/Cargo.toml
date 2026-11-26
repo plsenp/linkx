@@ -12,3 +12,6 @@ rustls = "0.23"
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 webpki-roots = "1"
+# 本地消息库。bundled = 把 SQLite 源码编进二进制,不依赖系统库 —— 桌面/移动
+# 交叉编译时不要求目标机有 sqlite,代价是每个 ABI 多几百 KB 与一次 C 编译。
+rusqlite = { version = "0.32", features = ["bundled"] }

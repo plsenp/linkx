@@ -158,6 +158,63 @@ pub enum Request {
     },
     /// 批量取用户资料。
     Profiles { uids: Vec<i64>, req_id: u32 },
+    /// 本地消息查询。这条请求**不经过内核**:native 壳的本地库直接回答,
+    /// core 收到它只会返回一个"由宿主库处理"的错误(不可能发生,防御用)。
+    QueryMessages(QueryMessagesReq),
+    /// 本地库统计。
+    LocalStats { req_id: u32 },
+    /// 清理本地库。
+    ClearLocal(ClearLocalReq),
+}
+
+/// 本地消息查询参数(v1)。
+///
+/// 两种分页方式二选一:conv 内用 before_seq;跨会话用 before_ts。
+/// 过滤器可以叠加,语义是 AND。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryMessagesReq {
+    /// 空 = 跨会话。
+    pub conv: String,
+    /// conv 内分页:取 seq < before_seq;0 = 从最新开始。
+    pub before_seq: i64,
+    /// 跨会话分页:取 ts < before_ts(毫秒);0 = 从最新开始。
+    pub before_ts: i64,
+    /// 时间窗 [ts_from, ts_to);0 表示不限。
+    pub ts_from: i64,
+    pub ts_to: i64,
+    /// 0 = 不限发送者。
+    pub sender: i64,
+    /// 空 = 不限 kind。
+    pub kind: String,
+    /// 子串搜索(只匹配消息 body 的文本部分);空 = 不搜索。
+    pub query: String,
+    /// 本次最多返回多少条;0 取默认 50,上限 200。
+    pub limit: i32,
+    pub req_id: u32,
+}
+
+/// 本地库清理范围。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClearLocalReq {
+    /// 1=全部消息 2=指定会话 3=指定时间之前(毫秒)。
+    pub scope: i32,
+    /// scope=2 时必填。
+    pub conv: String,
+    /// scope=3 时必填。
+    pub before_ts: i64,
+    pub req_id: u32,
+}
+
+/// 本地库返回的一条记录。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredMessage {
+    pub conv: String,
+    pub seq: i64,
+    pub ts: i64,
+    pub sender: i64,
+    pub kind: String,
+    pub cmid: String,
+    pub payload: Vec<u8>,
 }
 
 /// 同步状态回灌的一条会话游标。
@@ -300,6 +357,30 @@ impl Request {
                 put_packed_uints(&mut inner, 1, uids.iter().map(|v| *v as u64));
                 put_uint(&mut inner, 2, *req_id as u64);
                 25
+            }
+            Self::QueryMessages(q) => {
+                put_string(&mut inner, 1, &q.conv);
+                put_uint(&mut inner, 2, q.before_seq as u64);
+                put_uint(&mut inner, 3, q.before_ts as u64);
+                put_uint(&mut inner, 4, q.ts_from as u64);
+                put_uint(&mut inner, 5, q.ts_to as u64);
+                put_uint(&mut inner, 6, q.sender as u64);
+                put_string(&mut inner, 7, &q.kind);
+                put_string(&mut inner, 8, &q.query);
+                put_uint(&mut inner, 9, q.limit as u64);
+                put_uint(&mut inner, 10, q.req_id as u64);
+                26
+            }
+            Self::LocalStats { req_id } => {
+                put_uint(&mut inner, 1, *req_id as u64);
+                27
+            }
+            Self::ClearLocal(c) => {
+                put_uint(&mut inner, 1, c.scope as u64);
+                put_string(&mut inner, 2, &c.conv);
+                put_uint(&mut inner, 3, c.before_ts as u64);
+                put_uint(&mut inner, 4, c.req_id as u64);
+                28
             }
         };
         let mut out = Vec::new();
@@ -490,6 +571,48 @@ impl Request {
                 }
                 Ok(Self::Profiles { uids, req_id })
             }
+            26 => {
+                let mut q = QueryMessagesReq::default();
+                while let Some((f, w)) = r.next()? {
+                    match (f, w) {
+                        (1, 2) => q.conv = r.string()?,
+                        (2, 0) => q.before_seq = r.varint()? as i64,
+                        (3, 0) => q.before_ts = r.varint()? as i64,
+                        (4, 0) => q.ts_from = r.varint()? as i64,
+                        (5, 0) => q.ts_to = r.varint()? as i64,
+                        (6, 0) => q.sender = r.varint()? as i64,
+                        (7, 2) => q.kind = r.string()?,
+                        (8, 2) => q.query = r.string()?,
+                        (9, 0) => q.limit = r.varint()? as i32,
+                        (10, 0) => q.req_id = r.varint()? as u32,
+                        _ => r.skip(w)?,
+                    }
+                }
+                Ok(Self::QueryMessages(q))
+            }
+            27 => {
+                let mut req_id = 0u32;
+                while let Some((f, w)) = r.next()? {
+                    match (f, w) {
+                        (1, 0) => req_id = r.varint()? as u32,
+                        _ => r.skip(w)?,
+                    }
+                }
+                Ok(Self::LocalStats { req_id })
+            }
+            28 => {
+                let mut c = ClearLocalReq::default();
+                while let Some((f, w)) = r.next()? {
+                    match (f, w) {
+                        (1, 0) => c.scope = r.varint()? as i32,
+                        (2, 2) => c.conv = r.string()?,
+                        (3, 0) => c.before_ts = r.varint()? as i64,
+                        (4, 0) => c.req_id = r.varint()? as u32,
+                        _ => r.skip(w)?,
+                    }
+                }
+                Ok(Self::ClearLocal(c))
+            }
             other => Err(ProtoError::BadWireType(other as u8)),
         }
     }
@@ -624,6 +747,26 @@ pub enum Event {
     ReadReceipt { conv: String, reader_uid: i64, last_seq: i64 },
     MembersPage { req_id: u32, members: Vec<ConvMemberEntry>, info: Option<ConvInfoEntry> },
     ProfilesPage { req_id: u32, profiles: Vec<ProfileEntry> },
+
+    // ---- 本地库(native 壳回答,2026-11-26 追加) ----
+    /// 本地消息查询结果。分页游标回给宿主,下一次请求带回来。
+    MessageQueryPage {
+        req_id: u32,
+        records: Vec<StoredMessage>,
+        has_more: bool,
+        /// 下一次 conv 内分页的锚点(本页最早一条的 seq);0=没有更多。
+        next_before_seq: i64,
+        /// 下一次跨会话分页的锚点(本页最早一条的 ts)。
+        next_before_ts: i64,
+    },
+    LocalStatsResult {
+        req_id: u32,
+        msg_count: i64,
+        conv_count: i64,
+        pending_count: i64,
+        db_bytes: i64,
+    },
+    ClearedResult { req_id: u32, deleted: i64 },
 }
 
 /// 历史页里的一条记录(与 `linkx.history.v1.Message` 对齐的展示字段)。
@@ -876,6 +1019,37 @@ impl Reply {
                         }
                         20
                     }
+                    Event::MessageQueryPage { req_id, records, has_more, next_before_seq, next_before_ts } => {
+                        put_uint(&mut ev, 1, *req_id as u64);
+                        for r in records {
+                            let mut b = Vec::new();
+                            put_string(&mut b, 1, &r.conv);
+                            put_uint(&mut b, 2, r.seq as u64);
+                            put_uint(&mut b, 3, r.ts as u64);
+                            put_uint(&mut b, 4, r.sender as u64);
+                            put_string(&mut b, 5, &r.kind);
+                            put_string(&mut b, 6, &r.cmid);
+                            put_bytes(&mut b, 7, &r.payload);
+                            put_message(&mut ev, 2, &b);
+                        }
+                        put_uint(&mut ev, 3, *has_more as u64);
+                        put_uint(&mut ev, 4, *next_before_seq as u64);
+                        put_uint(&mut ev, 5, *next_before_ts as u64);
+                        21
+                    }
+                    Event::LocalStatsResult { req_id, msg_count, conv_count, pending_count, db_bytes } => {
+                        put_uint(&mut ev, 1, *req_id as u64);
+                        put_uint(&mut ev, 2, *msg_count as u64);
+                        put_uint(&mut ev, 3, *conv_count as u64);
+                        put_uint(&mut ev, 4, *pending_count as u64);
+                        put_uint(&mut ev, 5, *db_bytes as u64);
+                        22
+                    }
+                    Event::ClearedResult { req_id, deleted } => {
+                        put_uint(&mut ev, 1, *req_id as u64);
+                        put_uint(&mut ev, 2, *deleted as u64);
+                        23
+                    }
                 };
                 // 注意:要把 Event 消息写进 Reply 的 inner,而不是另建一个
                 // 局部 payload 后丢掉 —— 后者会让所有 Reply::Event 变成 0 长度。
@@ -1036,6 +1210,16 @@ pub enum StoreCmd {
     PersistTombstone { conv: String, target_seq: i64, revoke_seq: i64 },
     PersistPending { cmid: String, conv: String, content: Vec<u8> },
     RemovePending { cmid: String },
+    /// 把一条已交付的消息写进本地库。主键是 (conv, seq),重复交付幂等。
+    UpsertMsgs {
+        conv: String,
+        seq: i64,
+        ts: i64,
+        sender: i64,
+        kind: String,
+        cmid: String,
+        payload: Vec<u8>,
+    },
 }
 
 impl StoreCmd {
@@ -1063,6 +1247,16 @@ impl StoreCmd {
             Self::RemovePending { cmid } => {
                 put_string(&mut inner, 1, cmid);
                 4
+            }
+            Self::UpsertMsgs { conv, seq, ts, sender, kind, cmid, payload } => {
+                put_string(&mut inner, 1, conv);
+                put_uint(&mut inner, 2, *seq as u64);
+                put_uint(&mut inner, 3, *ts as u64);
+                put_uint(&mut inner, 4, *sender as u64);
+                put_string(&mut inner, 5, kind);
+                put_string(&mut inner, 6, cmid);
+                put_bytes(&mut inner, 7, payload);
+                5
             }
         };
         let mut cmd = Vec::new();

@@ -118,10 +118,14 @@ impl Sync {
         }
         let rec = push.record;
         if rec.kind == Kind::ReadReceipt {
-            // 已读回执不占 seq:只在订阅时交付,不改游标。
+            // 已读回执不占 seq,也不该进消息流:只在订阅时交给宿主
+            // (单聊"对方已读" UI),不改游标、不写本地消息库。
             let st = self.convs.entry(rec.conv.clone()).or_default();
             if st.subscribed {
-                effects.push(Effect::Deliver(rec));
+                effects.push(Effect::ReadReceipt {
+                    conv: rec.conv,
+                    payload: rec.payload,
+                });
             }
             return effects;
         }
@@ -446,7 +450,13 @@ mod tests {
             record: r,
             revoke_target: None,
         });
-        assert_eq!(delivered(&effects), vec![0]);
+        // 回执走独立 Effect,不再混进 Deliver:宿主否则会把它当消息渲染。
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ReadReceipt { conv, .. } if conv == "c1"))
+        );
+        assert!(delivered(&effects).is_empty());
         assert_eq!(s.last_seq("c1"), 0);
     }
 

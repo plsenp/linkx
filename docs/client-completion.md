@@ -16,7 +16,10 @@
 | **L5** 用户资料 | ✅ 完成 | `migrations/0013_user_profile`、`ProfileService`(Upsert/BatchGet)、`CMD_PROFILES`(28/29)、core/ingress 装配与 caller 示例 |
 | **L6** Dart 编解码 | ✅ 完成 | `LinkxContent.image/file/card` + `decode()`,未知类型返回 `UnknownContent`;15 条 Dart 测试 |
 | **L3** 消息库 | ✅ 完成 | native 壳 `store.rs`(rusqlite/bundled,单文件 SQLite);core 交付时发 `StoreCmd::UpsertMsgs`;查询/统计/清理走 Request 26/27/28(Event 21/22/23);C ABI 配置 `store.path`;Dart 请求/事件封装 |
-| L7–L11 | ⬜ | S2/S3 |
+| **L7** 媒体上传封装 | ✅ 完成(2026-11-26) | `sdk/dart/lib/src/media.dart`:`LinkxMedia`(上传/下载/URL 解析,prefix 可配默认 `/v1/media`) |
+| **L8** 已读回执 | ✅ 完成(2026-11-26) | core:`Effect::ReadReceipt` → `ClientEvent::ReadReceipt` → 控制协议 Event 18(加 `ts`);不再混进 Deliver;契约 spec 按条数断言 |
+| **L9** @ 提醒 | ✅ 完成(2026-11-26) | Dart `LinkxContentData.mentions(uid)` 扩展(纯客户端判定,免打扰策略留在宿主) |
+| L10–L11 | ⬜ | S3/S4 |
 
 验证命令(本轮全绿):
 
@@ -38,6 +41,13 @@ cd sdk/dart && dart test
   `LocalStats` → `ClearLocal` 清空,全通。联调中发现并修复两个缺口:
   `ConvOpCreate` 没有 name 字段(客户端建群无法带名);推送不带 cmid
   (核心现在用 SendAck 的 `(conv,seq)` 给随后到达的 Deliver 补 cmid)。
+
+**S2 联调(2026-11-26,e2e 形态 A)**:
+
+- `sdk/dart/tool/s2_probe.dart` 连真实网关 + media 服务,10 条断言全过:
+  上传 1x1 PNG → 返回 `/v1/media/...` → 下载字节一致;alice/bob 单聊订阅;
+  alice 发 @bob 文本 → bob 解出 mention;bob 标已读 → alice 收到
+  `ReadReceiptEvent`(readerUid/lastSeq/ts);alice 发图片消息 → bob 解出 url。
 
 ## 0. 结论:缺口集中在四层
 
@@ -352,6 +362,11 @@ class LinkxMedia {
 
 **工作量**:1 天(含 Dart HTTP 层与测试)。
 
+**落地实现(2026-11-26)**:`LinkxMedia` 已进 Dart 包并导出;挂载前缀跟随服务端
+`media.prefix`(默认 `/v1/media`,可直接配 `prefix:` 覆盖);上传要求长度已知
+(与服务端 `Content-Length` 契约一致),下载有 `maxBytes` 兜底。单测用本地
+HttpServer 替身(6 条),真实链路用 `tool/s2_probe.dart` 对 e2e media 服务验证。
+
 ### L8 已读回执的客户端消费(小)
 
 服务端已经实现(emit `read.receipt` → pusher),core 只需:
@@ -360,6 +375,13 @@ class LinkxMedia {
 
 **工作量**:0.5 天。
 
+**落地实现(2026-11-26)**:不是"落到 Unknown"——回执此前会以 `Deliver` 混进
+消息流。现在 `Sync::on_push` 对 `Kind::ReadReceipt` 发独立的
+`Effect::ReadReceipt`,由 client 解 `read.v1.ReadReceipt` 产出
+`ClientEvent::ReadReceipt`;控制协议复用既有 Event 18(追加 `ts` 字段),
+不占 seq、不进本地消息库。契约用例 `read_receipt_no_cursor` 改为断言
+`receipts: 1` 且 `deliver: []`。
+
 ### L9 @ 强提醒
 
 字段已有(`Text.mention`),服务端目前不校验也不特判。**免打扰是客户端本地概念**,
@@ -367,6 +389,9 @@ class LinkxMedia {
 服务端可选:校验 mention 的 uid 是合法用户(防止 @ 不存在的人),优先级低。
 
 **工作量**:客户端 0.5 天,服务端 0(可选)。
+
+**落地实现(2026-11-26)**:Dart 加 `LinkxContentData.mentions(int uid)` 扩展;
+服务端仍不校验不特判(显式决策:免打扰是客户端本地概念)。
 
 ### L10 离线推送钩子(触达)
 

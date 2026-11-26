@@ -767,12 +767,24 @@ class ExportResultEvent extends LinkxEvent {
   final Uint8List payload;
 }
 
+/// 单聊对方已读(push kind="read")。不占 seq,不进消息流。
 class ReadReceiptEvent extends LinkxEvent {
-  const ReadReceiptEvent(
-      {required this.conv, required this.readerUid, required this.lastSeq});
+  const ReadReceiptEvent({
+    required this.conv,
+    required this.readerUid,
+    required this.lastSeq,
+    required this.ts,
+  });
   final String conv;
+
+  /// 读到的人(不是收通知的人)。
   final int readerUid;
+
+  /// 对方读到的位置。
   final int lastSeq;
+
+  /// 服务端发出回执的时刻(毫秒),用于"已读于 xx"。
+  final int ts;
 }
 
 class ConvMemberItem {
@@ -1036,6 +1048,17 @@ class UnknownContent extends LinkxContentData {
   const UnknownContent(this.field, this.payload);
   final int field;
   final Uint8List payload;
+}
+
+extension LinkxMention on LinkxContentData {
+  /// 这条消息是否 @ 了 [uid]。
+  ///
+  /// 纯客户端概念:服务端只存 mention 列表,不判定"免打扰也要强提醒" ——
+  /// 那取决于每个用户本地的免打扰设置,是客户端策略。
+  bool mentions(int uid) {
+    final self = this;
+    return self is TextContent && self.mentions.contains(uid);
+  }
 }
 
 abstract final class LinkxContent {
@@ -1338,6 +1361,7 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
           conv: _messageString(inner, 1),
           readerUid: _messageUint(inner, 2),
           lastSeq: _messageUint(inner, 3),
+          ts: _messageUint(inner, 4),
         );
       case 19:
         return MembersPageEvent(

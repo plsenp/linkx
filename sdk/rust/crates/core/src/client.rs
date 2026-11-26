@@ -158,6 +158,13 @@ pub enum ClientEvent {
         ok: bool,
         payload: Vec<u8>,
     },
+    /// 已读回执(push kind="read",单聊对方已读)。不占 seq,不进消息流。
+    ReadReceipt {
+        conv: String,
+        uid: i64,
+        seq: i64,
+        ts: i64,
+    },
 }
 
 /// 一条在途请求(用连接内 seq 关联响应)。
@@ -829,6 +836,18 @@ impl Client {
         let mut out = Outcome::default();
         for effect in effects {
             match effect {
+                Effect::ReadReceipt { conv, payload } => {
+                    // 回执 body 是 read.v1.ReadReceipt;解不出来就丢弃 ——
+                    // 回执是尽力而为的 UI 通知,坏了不值得打断连接。
+                    if let Ok(receipt) = proto::ReadReceipt::decode(&payload) {
+                        out.events.push(ClientEvent::ReadReceipt {
+                            conv,
+                            uid: receipt.uid,
+                            seq: receipt.seq,
+                            ts: receipt.ts,
+                        });
+                    }
+                }
                 Effect::Deliver(mut record) => {
                     // 推送不带 cmid;若是自己刚发的这条,用 ack 时记下的
                     // (conv,seq) 映射补上,本地库才能按 cmid 查。

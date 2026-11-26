@@ -291,9 +291,7 @@
         }
       ],
       "expect": {
-        "deliver": [
-          0
-        ],
+        "receipts": 1,
         "cursor": {
           "conv": "c1",
           "last": 0

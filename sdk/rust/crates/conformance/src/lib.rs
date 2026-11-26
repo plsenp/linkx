@@ -85,6 +85,9 @@ struct Expect {
     max_seq: Option<i64>,
     #[serde(default)]
     pending: Option<usize>,
+    /// 已读回执的数量。回执不占 seq、不进消息流,只能按条数断言。
+    #[serde(default)]
+    receipts: usize,
     #[serde(default)]
     reset: bool,
     #[serde(default)]
@@ -168,6 +171,7 @@ fn execute(case: &Case) -> Result<(), String> {
     let mut idle = false;
     let mut acked = Vec::new();
     let mut failed = Vec::new();
+    let mut receipts = 0usize;
 
     for op in &case.ops {
         let effects = match op {
@@ -221,6 +225,7 @@ fn execute(case: &Case) -> Result<(), String> {
             &mut idle,
             &mut acked,
             &mut failed,
+            &mut receipts,
         );
     }
 
@@ -270,6 +275,9 @@ fn execute(case: &Case) -> Result<(), String> {
             return Err(format!("max_seq: got {got}, want {max_seq}"));
         }
     }
+    if receipts != exp.receipts {
+        return Err(format!("receipts: got {receipts}, want {}", exp.receipts));
+    }
     if let Some(pending) = exp.pending {
         let got = sync.pending().count();
         if got != pending {
@@ -301,6 +309,7 @@ fn collect(
     idle: &mut bool,
     acked: &mut Vec<String>,
     failed: &mut Vec<SendFailExpect>,
+    receipts: &mut usize,
 ) {
     for effect in effects {
         match effect {
@@ -330,6 +339,7 @@ fn collect(
             Effect::SendFailed { cmid, retryable } => {
                 failed.push(SendFailExpect { cmid, retryable })
             }
+            Effect::ReadReceipt { .. } => *receipts += 1,
             Effect::SendStart { .. } | Effect::Cursor { .. } => {}
         }
     }

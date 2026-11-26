@@ -320,6 +320,12 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
             ok,
             payload,
         },
+        ClientEvent::ReadReceipt { conv, uid, seq, ts } => Event::ReadReceipt {
+            conv,
+            reader_uid: uid,
+            last_seq: seq,
+            ts,
+        },
     };
     vec![Reply::Event(ev)]
 }

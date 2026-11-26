@@ -531,6 +531,43 @@ impl ReadQuery {
     }
 }
 
+/// read 已读回执(gateway push `kind="read"` 的 body)。
+///
+/// `uid` 是读到的人;收件人由推送层从 conv_id 解析,不在 body 里。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReadReceipt {
+    pub conv: String,
+    pub uid: i64,
+    pub seq: i64,
+    pub ts: i64,
+}
+
+impl ReadReceipt {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, 1, &self.conv);
+        put_varint_field(&mut out, 2, self.uid as u64);
+        put_varint_field(&mut out, 3, self.seq as u64);
+        put_varint_field(&mut out, 4, self.ts as u64);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 2) => m.conv = r.string()?,
+                (2, 0) => m.uid = r.varint()? as i64,
+                (3, 0) => m.seq = r.varint()? as i64,
+                (4, 0) => m.ts = r.varint()? as i64,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
 /// read 已读位置(ReadService.ReadState)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadState {

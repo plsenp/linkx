@@ -164,6 +164,7 @@ void main() {
   });
 
   _localStoreTests();
+  _s2Tests();
 }
 
 // ===========================================================================
@@ -241,6 +242,49 @@ void _localStoreTests() {
       ]));
       final c = (cleared as EventReply).event as ClearedResultEvent;
       expect(c.deleted, 3);
+    });
+  });
+}
+
+// ===========================================================================
+// S2:已读回执与 @ 提醒(2026-11-26 追加)
+// ===========================================================================
+
+void _s2Tests() {
+  group('@ 提醒', () {
+    test('文本消息按 uid 判定 mention', () {
+      final content =
+          LinkxContent.decode(LinkxContent.text('@张三 审批一下', mentions: [1002]));
+      expect(content.mentions(1002), true);
+      expect(content.mentions(1001), false);
+    });
+
+    test('非文本消息没有 mention', () {
+      final content = LinkxContent.decode(LinkxContent.image(url: 'x'));
+      expect(content.mentions(1002), false);
+    });
+
+    test('空 mention 列表不误报', () {
+      final content = LinkxContent.decode(LinkxContent.text('hello'));
+      expect(content.mentions(1002), false);
+    });
+  });
+
+  group('已读回执事件', () {
+    test('ReadReceipt 解析 conv/readerUid/lastSeq/ts', () {
+      const ts = 1700000000000;
+      final inner = <int>[
+        0x0a, 5, 0x70, 0x3a, 0x31, 0x3a, 0x32, // conv = "p:1:2"
+        0x10, 2, // reader_uid = 2
+        0x18, 9, // last_seq = 9
+        0x20, ..._varint(ts), // ts
+      ];
+      final reply = LinkxControl.decodeReply(replyEvent(18, inner));
+      final event = (reply as EventReply).event as ReadReceiptEvent;
+      expect(event.conv, 'p:1:2');
+      expect(event.readerUid, 2);
+      expect(event.lastSeq, 9);
+      expect(event.ts, ts);
     });
   });
 }

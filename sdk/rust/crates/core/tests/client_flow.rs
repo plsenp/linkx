@@ -669,3 +669,46 @@ fn delivered_own_message_carries_cmid() {
         .expect("deliver c2");
     assert!(deliver.cmid.is_empty());
 }
+
+/// 已读回执走独立事件,不混进 Deliver(否则宿主会把它当消息渲染/入库)。
+#[test]
+fn read_receipt_push_becomes_its_own_event() {
+    let mut c = ready_client();
+    c.subscribe("p:1:2");
+
+    let out = c.on_data(&inbound(
+        8,
+        linkx_core::proto::Push {
+            conv: "p:1:2".into(),
+            seq: 0,
+            body: linkx_core::proto::ReadReceipt {
+                conv: "p:1:2".into(),
+                uid: 2,
+                seq: 9,
+                ts: 1700000000000,
+            }
+            .encode(),
+            sender: "0".into(),
+            ts: 1700000000000,
+            kind: "read".into(),
+        }
+        .encode(),
+    ));
+    let receipt = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::ReadReceipt { conv, uid, seq, ts } => {
+                Some((conv.clone(), *uid, *seq, *ts))
+            }
+            _ => None,
+        })
+        .expect("ReadReceipt 事件");
+    assert_eq!(receipt, ("p:1:2".into(), 2, 9, 1700000000000));
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::Deliver(_))),
+        "回执不能被当成消息交付"
+    );
+}

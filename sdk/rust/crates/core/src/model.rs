@@ -95,6 +95,9 @@ pub enum Effect {
     },
     /// 补拉没有进展也没有更多数据:适配层按退避再试,不要无限循环。
     HistoryIdle { conv: String },
+    /// 已读回执(push kind="read")。不占 seq,不进消息流,只通知宿主。
+    /// payload 是 `linkx.read.v1.ReadReceipt` 的字节;Sync 不解析业务内容。
+    ReadReceipt { conv: String, payload: Vec<u8> },
     /// 游标推进,适配层应落盘(sync.db)。
     Cursor {
         conv: String,

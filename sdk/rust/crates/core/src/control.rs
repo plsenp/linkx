@@ -924,6 +924,7 @@ pub enum Event {
         conv: String,
         reader_uid: i64,
         last_seq: i64,
+        ts: i64,
     },
     MembersPage {
         req_id: u32,
@@ -1206,10 +1207,12 @@ impl Reply {
                         conv,
                         reader_uid,
                         last_seq,
+                        ts,
                     } => {
                         put_string(&mut ev, 1, conv);
                         put_uint(&mut ev, 2, *reader_uid as u64);
                         put_uint(&mut ev, 3, *last_seq as u64);
+                        put_uint(&mut ev, 4, *ts as u64);
                         18
                     }
                     Event::MembersPage {

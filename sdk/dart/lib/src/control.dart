@@ -281,7 +281,7 @@ class DialogsRequest extends LinkxRequest {
   Uint8List encode() => (_Writer()..message(20, const [])).take();
 }
 
-/// 群管理操作。op 是 gateway ConvOpRequest 的原始字节。
+/// 群管理操作。op 是 gateway ConvOpRequest 的原始字节(用 [LinkxConvOp] 构造)。
 class ConvOpRequest extends LinkxRequest {
   const ConvOpRequest(this.op);
   final List<int> op;
@@ -289,6 +289,69 @@ class ConvOpRequest extends LinkxRequest {
   @override
   Uint8List encode() =>
       (_Writer()..message(21, (_Writer()..bytes(1, op)).take())).take();
+}
+
+/// 群管理操作的编码器。
+///
+/// 服务端的 ConvOpRequest 是 oneof:create=1 / add=2 / remove=3 / dissolve=4 /
+/// update_info=8。这里只负责把一次操作编成字节,业务语义(谁能操作)由服务端判。
+abstract final class LinkxConvOp {
+  /// 建群。conv_id 由客户端生成(uuid 形态,不能以 "p:" 开头 —— 那是单聊约定)。
+  static List<int> create({required String conv, String name = ''}) {
+    final op = _Writer()
+      ..string(1, conv)
+      ..string(2, name);
+    return (_Writer()..message(1, op.take())).take();
+  }
+
+  /// 加人(操作者需管理员/群主;目标已在群里时服务端幂等)。
+  static List<int> add({required String conv, required int uid}) {
+    final op = _Writer()
+      ..string(1, conv)
+      ..uint(2, uid);
+    return (_Writer()..message(2, op.take())).take();
+  }
+
+  /// 踢人;uid == 自己即退群(客户端提供 [leave] 更直观)。
+  static List<int> remove({required String conv, required int uid}) {
+    final op = _Writer()
+      ..string(1, conv)
+      ..uint(2, uid);
+    return (_Writer()..message(3, op.take())).take();
+  }
+
+  /// 退群。群主不能退群(先转让或解散)。
+  static List<int> leave({required String conv, required int selfUid}) =>
+      remove(conv: conv, uid: selfUid);
+
+  /// 解散群(群主)。
+  static List<int> dissolve({required String conv}) {
+    final op = _Writer()..string(1, conv);
+    return (_Writer()..message(4, op.take())).take();
+  }
+
+  /// 改群名/头像/公告。只写传了的字段:空串是合法值(清空公告),
+  /// 不能把「没传」当成「清空」。
+  ///
+  /// 空串必须显式写出(proto3 optional 的 presence):_Writer.string 会
+  /// 省略空串,这里改用 message 直接写字段。
+  static List<int> updateInfo({
+    required String conv,
+    String? name,
+    String? avatar,
+    String? announcement,
+  }) {
+    final op = _Writer()..string(1, conv);
+    void optionalString(int field, String? value) {
+      if (value == null) return;
+      op.message(field, utf8.encode(value));
+    }
+
+    optionalString(2, name);
+    optionalString(3, avatar);
+    optionalString(4, announcement);
+    return (_Writer()..message(8, op.take())).take();
+  }
 }
 
 /// 冷数据导出:建任务。

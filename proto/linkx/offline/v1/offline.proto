@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+// 离线触达事件。
+//
+// 这是 linkx 与「推送网关」之间的契约,不是客户端协议:推送网关消费它,
+// 再决定走 APNs / FCM / 厂商通道。linkx 不接任何厂商 SDK —— 换通道、
+// 处理厂商 token、静默时段、合并窗口都归推送网关。
+//
+// 事件经 NATS 发布(subject 见 internal/pusher 的 OfflineSubject),是
+// fire-and-forget:丢了不补,消息本身在会话流里,客户端上线后自然会拉到。
+package linkx.offline.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/offline/v1;offlinev1";
+
+// OfflineEvent 是「某条消息没有送到某个人」的轻量通知。
+message OfflineEvent {
+  // uid 是收件人(不在线的那个),不是发送者。
+  int64 uid = 1;
+
+  // conv 是会话 id。推送网关用它做合并(同一会话的多次触达可以合成一条)。
+  string conv = 2;
+
+  // seq 是消息在会话里的序号。同一会话里更大的 seq 更新。
+  int64 seq = 3;
+
+  // kind 是消息类型(空串表示普通用户消息)。linkx 只对用户消息发触达,
+  // conv_event / revoke / read 这类不产生通知。
+  string kind = 4;
+
+  // preview 是会话列表摘要,**不含正文全文**。推送网关可以直接展示它,
+  // 也可以按自己的隐私策略丢弃。
+  string preview = 5;
+
+  // count 是合并窗口内累计条数。linkx 恒为 1:合并与去重是推送网关的
+  // 职责(它知道用户的静默时段和合并窗口),linkx 不重复实现一遍。
+  int64 count = 6;
+
+  // ts 是消息时间(Unix 毫秒)。
+  int64 ts = 7;
+
+  // mention 表示这条消息 @ 了收件人。推送网关据此决定是否绕过免打扰。
+  // 服务端不校验 mention 的 uid 是否真实存在(见 docs/client-completion L9),
+  // 它只是从正文里解出来的一个标记。
+  bool mention = 8;
+
+  // sender 是发送者 uid,供推送网关拼「谁发的」。
+  int64 sender = 9;
+}

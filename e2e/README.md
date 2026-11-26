@@ -169,6 +169,19 @@ docker exec linkx-e2e-redis-1 redis-cli HTTL online:1001 FIELDS 1 <sid>
 它同时验了网关的权限映射(非成员 FORBIDDEN、空参数 BAD_REQUEST、
 不存在的群 NOT_FOUND)。
 
+## 离线触达套件（`./bin/e2e -offline`）
+
+验 S3 的离线推送钩子:收件人离线时,pusher 把一条轻量事件发到 NATS
+(`linkx.push.offline`),由推送网关决定走哪个厂商通道。
+
+```bash
+./bin/e2e -offline
+```
+
+断言:bob 离线 → alice 发 @bob 文本 → 事件到达且 `uid/conv/seq/preview/
+mention/sender/ts/count` 正确;bob 上线后再发 → 不发事件;撤回不产生触达。
+订阅者就是测试自己(NATS 非 JetStream,必须在发消息前订阅)。
+
 ## 多网关 + 崩溃套件（`./bin/e2e -multi`）
 
 在标准套件之外,可选地跑一组双网关 + 进程崩溃的断言。前提:标准拓扑之外

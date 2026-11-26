@@ -68,6 +68,7 @@ func main() {
 	svc := flag.Bool("service", false, "服务端身份写入:bot 消息与通话记录(先 reset.sh)")
 	rd := flag.Bool("read", false, "已读位置与未读数(先 reset.sh)")
 	s1 := flag.Bool("s1", false, "S1 客户端能力:群资料/成员列表/用户资料(先 reset.sh)")
+	offline := flag.Bool("offline", false, "S3 离线触达:收件人离线时事件出现在 NATS(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	flag.Parse()
 	if *hold > 0 {
@@ -124,6 +125,12 @@ func main() {
 	}
 	if *s1 {
 		if !runS1() {
+			os.Exit(1)
+		}
+		return
+	}
+	if *offline {
+		if !runOfflinePush() {
 			os.Exit(1)
 		}
 		return

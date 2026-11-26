@@ -60,7 +60,10 @@ type Config struct {
 	// RetryBudget 是一批记录放弃前允许重试多久,默认 2m。
 	// 必须小于 kafka 的 max.poll.interval.ms(默认 5m),否则会被踢出消费组。
 	RetryBudget time.Duration
-	Logger      *slog.Logger
+	// Offline 是离线触达事件的发布端。nil 表示不发(只保留计数):
+	// 没有接推送网关的部署不需要它,不影响消息投递。
+	Offline OfflinePublisher
+	Logger  *slog.Logger
 }
 
 func (c *Config) setDefaults() {
@@ -133,6 +136,8 @@ type Counters struct {
 	PushErrors  atomic.Int64 // Push RPC 失败次数
 	RouteErrors atomic.Int64 // 成员查询 / 在线查询失败次数
 	Dead        atomic.Int64 // 超过重试预算被放弃的消息数
+
+	OfflineEvents atomic.Int64 // 发出的离线触达事件数
 }
 
 // Stats 是 Counters 的快照。
@@ -148,6 +153,9 @@ type Stats struct {
 	PushErrors  int64
 	RouteErrors int64
 	Dead        int64
+
+	// OfflineEvents 是发给推送网关的离线触达事件数(按收件人计)。
+	OfflineEvents int64
 }
 
 // Fanout 是单条消息的扇出:解析收件人 → 查在线 → 按网关分组 → 并行推。
@@ -185,17 +193,18 @@ func NewFanout(members GroupMembers, presence Presence, client Client, cfg Confi
 // Stats 返回计数快照。
 func (f *Fanout) Stats() Stats {
 	return Stats{
-		Messages:    f.c.Messages.Load(),
-		Batches:     f.c.Batches.Load(),
-		Invalid:     f.c.Invalid.Load(),
-		Recipients:  f.c.Recipients.Load(),
-		NoRoute:     f.c.NoRoute.Load(),
-		Delivered:   f.c.Delivered.Load(),
-		Failed:      f.c.Failed.Load(),
-		Offline:     f.c.Offline.Load(),
-		PushErrors:  f.c.PushErrors.Load(),
-		RouteErrors: f.c.RouteErrors.Load(),
-		Dead:        f.c.Dead.Load(),
+		Messages:      f.c.Messages.Load(),
+		Batches:       f.c.Batches.Load(),
+		Invalid:       f.c.Invalid.Load(),
+		Recipients:    f.c.Recipients.Load(),
+		NoRoute:       f.c.NoRoute.Load(),
+		Delivered:     f.c.Delivered.Load(),
+		Failed:        f.c.Failed.Load(),
+		Offline:       f.c.Offline.Load(),
+		PushErrors:    f.c.PushErrors.Load(),
+		RouteErrors:   f.c.RouteErrors.Load(),
+		Dead:          f.c.Dead.Load(),
+		OfflineEvents: f.c.OfflineEvents.Load(),
 	}
 }
 
@@ -261,8 +270,10 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 		f.c.RouteErrors.Add(1)
 		return err
 	}
+	offline := offlineUids(uids, routes)
+	f.notifyBatchOffline(msgs, offline)
 	if len(routes) == 0 {
-		// 全员离线。这一批都不用推。
+		// 全员离线。这一批都不用推,但离线触达已经发出去了。
 		f.c.Messages.Add(int64(len(msgs)))
 		f.c.NoRoute.Add(int64(len(msgs)))
 		return nil
@@ -317,6 +328,8 @@ func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
 		return err
 	}
 	f.c.Messages.Add(1)
+	offline := offlineUids(uids, routes)
+	f.notifyOffline(m, offline)
 	if len(routes) == 0 {
 		// 全员离线。这是常态(大部分用户大部分时间不在线),不是错误。
 		f.c.NoRoute.Add(1)

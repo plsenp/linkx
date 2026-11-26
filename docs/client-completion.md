@@ -19,7 +19,8 @@
 | **L7** 媒体上传封装 | ✅ 完成(2026-11-26) | `sdk/dart/lib/src/media.dart`:`LinkxMedia`(上传/下载/URL 解析,prefix 可配默认 `/v1/media`) |
 | **L8** 已读回执 | ✅ 完成(2026-11-26) | core:`Effect::ReadReceipt` → `ClientEvent::ReadReceipt` → 控制协议 Event 18(加 `ts`);不再混进 Deliver;契约 spec 按条数断言 |
 | **L9** @ 提醒 | ✅ 完成(2026-11-26) | Dart `LinkxContentData.mentions(uid)` 扩展(纯客户端判定,免打扰策略留在宿主) |
-| L10–L11 | ⬜ | S3/S4 |
+| **L10** 离线触达 | ✅ 完成(2026-11-26) | `proto/linkx/offline/v1`:OfflineEvent;pusher 在收件人离线时发 NATS 事件(`linkx.push.offline`);preview/@/sender 字段;`pusher_offline_events_total` |
+| L11 | ⬜ | S4 |
 
 验证命令(本轮全绿):
 
@@ -36,6 +37,9 @@ cd sdk/dart && dart test
 - `./bin/e2e -s1` 16 条全过:建群带名、Dialogs 群名、改名权限、
   `CMD_CONV_MEMBERS`(成员/群资料/非成员拒绝)、`CMD_PROFILES`(批量/未知 uid/
   空请求)、参数校验与 NOT_FOUND;
+- `./bin/e2e -offline`(S3,9 条):bob 离线 → alice 发 @bob 文本 → NATS 收到
+  `OfflineEvent`(uid/conv/seq/preview/mention/sender/ts/count 全对);bob 上线
+  后再发 → 无事件;撤回(revoke)不产生触达;
 - Dart SDK 对真实网关(`sdk/dart/tool/real_gateway_probe.dart --store ...`):
   AUTH → Send → Delivered → 本地 SQLite 落盘 → `QueryMessages` 命中 cmid →
   `LocalStats` → `ClearLocal` 清空,全通。联调中发现并修复两个缺口:
@@ -420,6 +424,22 @@ message OfflinePushEvent {
 
 **工作量**:1.5 天(linkx 侧)+ 推送网关另立项。
 
+**落地实现(2026-11-26)**:
+
+- `proto/linkx/offline/v1/offline.proto` 定义 `OfflineEvent`,比设计稿多两个
+  字段:`mention`(@ 强提醒,推送网关据此绕过免打扰)与 `sender`(供"谁发的");
+- 事件走 NATS(subject `linkx.push.offline`,常量 `pusher.OfflineSubject`),
+  与已读回执共用一条连接,fire-and-forget;
+- 触发条件:收件人不在 routes 里(即 presence 无连接)。部分离线也触发
+  (群聊里在线的人不发,离线的人发);
+- 只对用户消息(`Kind == ""`)发;conv_event/revoke/read 不产生通知;
+- 批内合并:同一批(同会话)只发最新一条用户消息,避免 100 条消息刷 100 个
+  事件;跨批/跨会话的合并仍由推送网关按窗口做;
+- preview 只给摘要:文本截 40 rune、图片/语音/视频给类型占位、文件带名、
+  卡片带标题、未知类型 "[消息]",绝不返回正文全文;
+- presence 查询失败时整批算离线(宁可多发一条通知,也不因 Redis 抖动漏掉
+  提醒);`pusher_offline_events_total` 指标可观测量。
+
 ### L11 冷数据导出(后置)
 
 客户端协议补 `Export` 请求(CMD_HISTORY_EXPORT_*),让"翻到 90 天以前"能下载归档对象。
@@ -431,7 +451,7 @@ S2 之后再做。
 |---|---|---|---|
 | **S1 客户端能直连** | L1 + L2 + **L3** + L4 + L5 + L6 | 历史/已读/建群/群资料/成员/用户资料全部打通,且本地消息库就绪,oax 客户端不需要 BFF 代理 | 14–17 天 |
 | **S2 体验完整** | L7 + L8 + L9 | 图片/文件消息、已读回执、@ | 4–5 天 |
-| **S3 触达** | L10 | 离线推送事件(厂商通道另立项) | 1.5 天 |
+| **S3 触达** | L10 ✅ | 离线推送事件(厂商通道另立项;契约见 `docs/offline-push.md`) | 1.5 天 |
 | **S4 完整** | L11 + Web/WASM(P5) | 冷数据、浏览器端 | 按需 |
 
 > S1 完成之前,oax 侧**不要**开始做客户端;oax 只做三件不依赖 SDK 的事:

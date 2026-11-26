@@ -142,17 +142,8 @@ func NewPusher(cfg PusherConfig) (_ *Pusher, err error) {
 	// 网关连接按地址池化:同一网关上的所有推送复用一条 HTTP/2 连接。
 	p.pc = pushclient.New(log, cfg.DialOptions...)
 
-	p.Fanout, err = pusher.NewFanout(cfg.Members, reader, p.pc, cfg.Fanout)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Metrics != nil {
-		RegisterPusherMetrics(cfg.Metrics, p.Fanout.Stats)
-	}
-
-	// ---- 已读回执:订阅端 ----
-	// subject 固定为 deliver.ReceiptSubject(见 pusher.NewReceiptHub):
-	// 内部总线的一次握手,不放配置。
+	// NATS 连接要提前建:Fanout 的离线触达发布端与回执订阅共用这一条。
+	// 两者的 subject 都固定(内部总线契约,不放配置)。
 	if cfg.Receipts == nil {
 		p.ownNATS, err = app.ConnectNATS(cfg.NATSURL, "linkx-pusher")
 		if err != nil {
@@ -163,6 +154,21 @@ func NewPusher(cfg PusherConfig) (_ *Pusher, err error) {
 	if nc == nil {
 		nc = p.ownNATS
 	}
+
+	// ---- 离线触达:发布端 ----
+	// 收件人全离线时把一条轻量事件发到总线,由推送网关决定走哪个厂商通道。
+	if cfg.Fanout.Offline == nil {
+		cfg.Fanout.Offline = pusher.NewNATSOfflinePublisher(nc, "", log)
+	}
+	p.Fanout, err = pusher.NewFanout(cfg.Members, reader, p.pc, cfg.Fanout)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Metrics != nil {
+		RegisterPusherMetrics(cfg.Metrics, p.Fanout.Stats)
+	}
+
+	// ---- 已读回执:订阅端 ----
 	p.hub, err = pusher.NewReceiptHub(pusher.ReceiptHubConfig{
 		Conn: nc, Fan: p.Fanout, Logger: log,
 	})

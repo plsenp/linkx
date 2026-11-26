@@ -78,7 +78,7 @@ provider(span 是 no-op)。日志始终可用,`obs.logs.level/format` 可调。
 |---|---|
 | core / sequencer | `linkx_sequencer_processed_total`、`_duplicates_total`、`_invalid_total`、`_snapshots_total`、`_snapshot_failures_total`、`_event_dedup_errors_total`;gauge:`_dedup_entries`、`_inflight` |
 | core / store | `linkx_store_stored_total`、`linkx_store_duplicates_total`、`linkx_store_invalid_total` |
-| core / pusher | `linkx_pusher_messages_total`、`_delivered_total`、`_failed_total`、`_offline_total`、`_no_route_total`、`_dead_total` |
+| core / pusher | `linkx_pusher_messages_total`、`_delivered_total`、`_failed_total`、`_offline_total`、`_no_route_total`、`_dead_total`、`_offline_events_total`(离线触达事件数,按收件人计) |
 | gateway | `linkx_gateway_authed_total`、`_sent_total`、`_failed_total` |
 
 **还没埋的**(见 §7):Kafka 消费 lag、outbox 积压、NATS 丢回复。它们的

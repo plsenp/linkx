@@ -667,6 +667,8 @@ gwx 检出成兄弟目录;gwx 若是私有仓库需要配 `GWX_TOKEN` secret。
   按「拒绝会不会在会话流里留痕迹」分三类:准入型走同步 hook(已有 `Validator`)、
   语义型只能内建(撤回必须追加消息而非改写,由归档架构决定)、旁路型走 kafka
   独立消费组。含四类业务的落位与实施分期。
+- [`docs/offline-push.md`](docs/offline-push.md):**离线触达契约**。linkx 与
+  推送网关之间的 `OfflineEvent`(NATS subject、字段语义、推送网关的职责)。
 - [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
 
 ## 工作区

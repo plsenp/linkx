@@ -57,6 +57,14 @@ const (
 	// 数据。失败不断连接(与 CMD_READ 同款):这些操作不占 seq。
 	CmdConvOp       = uint16(gatewayv1.Cmd_CMD_CONV_OP)        // C→S ConvOpRequest
 	CmdConvOpResult = uint16(gatewayv1.Cmd_CMD_CONV_OP_RESULT) // S→C ConvOpResult
+
+	// 群成员列表是读命令,单独一对:CONV_OP 的每个分支都是写,响应只有成功/失败。
+	CmdConvMembers       = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS)        // C→S ConvMembersRequest
+	CmdConvMembersResult = uint16(gatewayv1.Cmd_CMD_CONV_MEMBERS_RESULT) // S→C ConvMembersResult
+
+	// 用户资料批量查询。客户端本地缓存缺哪些 uid 就一次问一批。
+	CmdProfiles       = uint16(gatewayv1.Cmd_CMD_PROFILES)        // C→S ProfilesRequest
+	CmdProfilesResult = uint16(gatewayv1.Cmd_CMD_PROFILES_RESULT) // S→C ProfilesResult
 )
 
 // 错误码别名。客户端按值分支,不匹配字符串;Error.msg 只给人看。

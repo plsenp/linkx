@@ -35,8 +35,11 @@ SELECT EXISTS (
 
 -- name: CreateConv :execrows
 -- 已存在时不覆盖:重复建群返回 0 行,由调用方决定报错还是忽略。
-INSERT INTO conv (conv_id, state, created_ts)
-VALUES (sqlc.arg(conv_id), 1, sqlc.arg(created_ts))
+--
+-- name 允许空串(老调用方建群不带名字):客户端对空串显示「群聊」兜底。
+-- 「没设」和「设成空」在库里是同一个值,不需要额外区分。
+INSERT INTO conv (conv_id, state, name, created_ts)
+VALUES (sqlc.arg(conv_id), 1, sqlc.arg(name), sqlc.arg(created_ts))
 ON CONFLICT (conv_id) DO NOTHING;
 
 -- name: DissolveConv :execrows
@@ -104,3 +107,56 @@ SELECT uid
 FROM conv_member
 WHERE conv_id = sqlc.arg(conv_id) AND state = 1
 ORDER BY uid;
+
+-- ---- 群资料 ----
+--
+-- 资料(名称/头像/公告)存在 conv 表上;群主从 conv_member.role=2 取。
+-- conv 表**没有** owner_uid 列 —— 它从一开始就不存在,群主只留 role 这一份
+-- 真相,否则转让时要同时改两处,漏一处就会有两个答案。
+
+-- name: LoadConvInfo :one
+-- 群资料 + 当前在群人数。
+--
+-- member_count 只算 state=1:退群/被踢的行留着做审计,但「群里 N 人」不能
+-- 把它们算进去。用标量子查询而不是 join + GROUP BY:资料只有一行,一次
+-- 主键查询 + 两次索引扫描比聚合整张成员表便宜。
+SELECT
+    c.conv_id,
+    c.name,
+    c.avatar,
+    c.announcement,
+    c.created_ts,
+    (SELECT count(*)::int
+       FROM conv_member m
+      WHERE m.conv_id = c.conv_id AND m.state = 1) AS member_count,
+    COALESCE((SELECT m.uid
+                FROM conv_member m
+               WHERE m.conv_id = c.conv_id AND m.role = 2 AND m.state = 1), 0)::bigint AS owner_uid
+FROM conv c
+WHERE c.conv_id = sqlc.arg(conv_id);
+
+-- name: UpdateConvInfo :execrows
+-- 部分更新:三个字段各自可为 NULL,表示「这次不改它」。
+--
+-- 不能用「空串表示不改」:清空公告就是写空串,「不改」和「改成空」必须能
+-- 区分,所以用 sqlc.narg 让 NULL 承载「这次不动这个字段」。
+--
+-- 只对正常状态的会话生效:已解散的群改资料没有意义。返回 0 行说明群已经
+-- 不在正常状态(或被并发解散),由调用方判断。
+UPDATE conv
+SET name         = COALESCE(sqlc.narg(name)::text, name),
+    avatar       = COALESCE(sqlc.narg(avatar)::text, avatar),
+    announcement = COALESCE(sqlc.narg(announcement)::text, announcement)
+WHERE conv_id = sqlc.arg(conv_id) AND state = 1;
+
+-- name: ListMembers :many
+-- 群成员列表。include_left=false 只返回在群的人(客户端展示);
+-- true 返回已退群/被踢的行(管理视角,审计完整版本见 admin.ListMembers)。
+--
+-- 排序:群主/管理员在前,同级按入群时间、uid。顺序写进 SQL 而不是调用方 ——
+-- 客户端直接按返回顺序渲染,把「群主在第一行」变成服务端契约。
+SELECT uid, role, state, muted_until, joined_ts
+FROM conv_member
+WHERE conv_id = sqlc.arg(conv_id)
+  AND (sqlc.arg(include_left)::bool OR state = 1)
+ORDER BY role DESC, joined_ts, uid;

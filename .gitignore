@@ -30,3 +30,6 @@ e2e/tls/
 
 # 本机工具链(NDK 等,体积大,不入库)
 /.toolchain/
+
+# 本地构建缓存(离线 CARGO_HOME、探针证书等,不入库)
+/.tmp/

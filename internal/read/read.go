@@ -37,8 +37,16 @@ type State struct {
 }
 
 // Dialog 是会话列表的一行。
+//
+// Name/Avatar/MemberCount/OwnerUID 是群资料,由 ListDialogs 的一次 join
+// 带出来(conv.name/avatar + 成员聚合),客户端不必再为每个会话拉一次群资料。
+// 单聊不在列表里(见包注释第 3 条),所以这些字段对它无意义。
 type Dialog struct {
 	Conv        string
+	Name        string
+	Avatar      string
+	MemberCount int32
+	OwnerUID    int64
 	LastSeq     int64
 	LastReadSeq int64
 	Unread      int64

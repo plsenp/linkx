@@ -89,6 +89,10 @@ func (s *Store) ListDialogs(ctx context.Context, uid int64) ([]Dialog, error) {
 	for _, r := range rows {
 		out = append(out, Dialog{
 			Conv:        r.ConvID,
+			Name:        r.Name,
+			Avatar:      r.Avatar,
+			MemberCount: r.MemberCount,
+			OwnerUID:    r.OwnerUid,
 			LastSeq:     r.LastSeq,
 			LastReadSeq: r.LastReadSeq,
 			Unread:      r.Unread,

@@ -37,9 +37,12 @@ WHERE conv_id = sqlc.arg(conv_id)
 ORDER BY uid;
 
 -- name: ListDialogs :many
--- 我的群会话与未读数。四张表各出一份数据:
+-- 我的群会话与未读数,以及客户端列表要显示的群资料(名称/头像/人数/群主)。
+--
+-- 各张表各出一份数据:
 --   conv_member → 我参加了哪些(且当前在群)
---   conv        → 会话还活着(解散的不该出现在列表里)
+--   conv        → 会话还活着(解散的不该出现在列表里)+ 名称/头像
+--   conv_member → 群主行(role=2)
 --   conv_seq    → 会话到第几条
 --   conv_read   → 我读到第几条
 --
@@ -50,14 +53,26 @@ ORDER BY uid;
 -- GREATEST(..., 0) 是必需的,不是防御:MarkRead 不做 clamp(见那里的
 -- 注释),所以 read 完全可能超过 conv_seq 这个还没追上的值。而 unread
 -- 是直接显示给用户的数字,负数会让客户端画出很奇怪的东西。
+--
+-- owner_uid 从成员行的 role=2 取,不能读 conv.owner_uid —— 那一列从一开始就不存在
+-- 就被删了(群主只留 role 这一份真相),真实库重放完全部 migration 后不存在。
+-- 「每群最多一个在群群主」有部分唯一索引兜着,LEFT JOIN 不会把行数放大。
 SELECT
     m.conv_id,
+    c.name,
+    c.avatar,
+    COALESCE(o.uid, 0)::bigint AS owner_uid,
+    (SELECT count(*)::int
+       FROM conv_member cm
+      WHERE cm.conv_id = m.conv_id AND cm.state = 1) AS member_count,
     COALESCE(s.last_seq, 0)::bigint AS last_seq,
     COALESCE(r.last_seq, 0)::bigint AS last_read_seq,
     GREATEST(COALESCE(s.last_seq, 0) - COALESCE(r.last_seq, 0), 0)::bigint AS unread
 FROM conv_member m
 JOIN conv c
   ON c.conv_id = m.conv_id AND c.state = 1
+LEFT JOIN conv_member o
+  ON o.conv_id = m.conv_id AND o.role = 2 AND o.state = 1
 LEFT JOIN conv_seq s
   ON s.conv_id = m.conv_id
 LEFT JOIN conv_read r

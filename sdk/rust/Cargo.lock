@@ -355,6 +355,8 @@ version = "0.1.0"
 dependencies = [
  "linkx-core",
  "linkx-native",
+ "serde",
+ "serde_json",
  "uniffi",
 ]
 

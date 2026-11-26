@@ -1,0 +1,11 @@
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# IDE
+.idea/
+*.iml
+
+# 交叉编译产物:由 tool/build_android_native.sh 生成,不入库
+android/app/src/main/jniLibs/

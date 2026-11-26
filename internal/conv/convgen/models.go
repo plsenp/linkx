@@ -9,6 +9,12 @@ type Conv struct {
 	// 1=正常 2=已解散。解散后不接受新消息,但历史仍然可读
 	State     int16
 	CreatedTs int64
+	// 群名;空串表示未命名(客户端显示"群聊"兜底)
+	Name string
+	// 群头像 URL,空串表示用默认图标
+	Avatar string
+	// 群公告;空串表示无公告
+	Announcement string
 }
 
 type ConvMember struct {

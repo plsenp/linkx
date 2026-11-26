@@ -16,6 +16,9 @@ use linkx_native::proxy::ProxyConfig;
 use linkx_native::tls::TlsConfig;
 use linkx_core::client::ClientConfig;
 
+// C ABI(Dart FFI / cgo)。手写导出与头文件,不经过 UniFFI 的命名/类型系统。
+pub mod c_abi;
+
 uniffi::setup_scaffolding!();
 
 /// TLS 配置。`webpki_roots=true` 用内置 Mozilla 根;私有 CA 用 `ca_pem` 追加。
@@ -47,6 +50,9 @@ impl NetworkOptions {
             tls: self.tls.map(|t| TlsConfig {
                 webpki_roots: t.webpki_roots,
                 ca_pem: t.ca_pem,
+                // UniFFI 的既有 Record 不新增字段(生成产物仍在仓库里);
+                // 需要跳过校验时走 C ABI 的 JSON 配置。
+                insecure_skip_verify: false,
             }),
             proxy: self.proxy.map(|p| ProxyConfig {
                 proxy_url: p.url,
@@ -94,9 +100,13 @@ impl LinkxClient {
     /// 提交一条 Request(protobuf 字节);无法解码时忽略并记一条错误回复。
     pub fn post(&self, request: Vec<u8>) {
         match Request::decode(&request) {
-            Ok(req) => self.driver.lock().expect("driver lock").post(req),
+            Ok(req) => {
+                let _ = self.driver.lock().expect("driver lock").post(req);
+            }
             Err(err) => {
-                self.driver.lock().expect("driver lock").post(Request::ProvideToken {
+                // 保持旧行为:解码失败时用一个空 token 的 ProvideToken 占位,
+                // 不把非法字节交给状态机。调用方应优先使用 C ABI 的明确错误码。
+                let _ = self.driver.lock().expect("driver lock").post(Request::ProvideToken {
                     token: String::new(),
                 });
                 let _ = err;

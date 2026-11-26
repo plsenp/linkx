@@ -1,19 +1,22 @@
 # sdk/rust —— linkx 客户端内核(Rust)
 
-一份 Sans-I/O 内核,编译到全部客户端目标:Android/iOS(UniFFI)、Flutter 桌面
-(C ABI)、Web(wasm-bindgen)。设计见 [`docs/sdk.md`](../../docs/sdk.md)。
+一份 Sans-I/O 内核,编译到全部客户端目标:Android/iOS/Flutter(Dart FFI → C ABI)、
+未来原生壳(UniFFI)、Web(wasm-bindgen)。设计见 [`docs/sdk.md`](../../docs/sdk.md)。
 
-**P0 当前只包含**:`linkx-core` 的 LengthField v2 分帧(与网关逐字节对拍)、
-workspace 骨架、可移植性守门、体积/交叉编译 spike。
+当前包含:`linkx-core`(分帧 + 会话/同步状态机 + 控制协议)、`linkx-native`(tokio
+I/O、rustls、CONNECT 代理)、`linkx-ffi`(手写 C ABI + UniFFI)、契约 runner 与
+体积/交叉编译 spike。C ABI 约定见 [`bindings/c/README.md`](bindings/c/README.md)。
 
 ## 目录
 
 ```
-crates/core/         纯逻辑:分帧(后续 L2/L3 状态机也在这一层)
-crates/conformance/  契约用例 runner 占位(P2 实现)
-spikes/sqlite-size/  P0 体积实验:rusqlite(bundled)的 native 体积/构建代价
-spikes/baseline-size/ 对照基线(无依赖可执行)
-spikes/wasm-size/    P0 体积实验:core 编 wasm32 + wasm-bindgen 导出
+crates/core/         纯逻辑:分帧、Session/Sync、控制协议
+crates/native/       I/O 壳:tokio + rustls + CONNECT 代理 + driver
+crates/ffi/          C ABI(Dart FFI/cgo)+ UniFFI(Kotlin/Swift)
+crates/conformance/  契约用例 runner
+bindings/c/linkx.h   手写 C 头文件(所有权/线程模型/错误码)
+bindings/c/compile_check.c  C11 编译检查
+spikes/*/            体积实验(独立 manifest,不进 workspace)
 scripts/portability.sh  core 可移植性守门(wasm32 + 依赖/符号禁令)
 ```
 
@@ -21,8 +24,14 @@ scripts/portability.sh  core 可移植性守门(wasm32 + 依赖/符号禁令)
 
 ```sh
 cd sdk/rust
-cargo test                       # 含"黄金帧 vs Go 字节"对拍
+cargo test                       # core/native/ffi 全部测试
+cargo test -p linkx-ffi          # C ABI 冒烟 + 并发测试
 ./scripts/portability.sh         # 要求已装 wasm32-unknown-unknown target
+
+# 在仓库根目录
+make sdk-c-header                # C11 编译检查 linkx.h
+make sdk-dart-test               # Dart 假网关端到端
+make sdk-flutter-test            # Flutter widget 测试
 ```
 
 ## 可移植性硬约束

@@ -34,7 +34,7 @@ echo "== 重置 PG =="
 # 的迁移(conv_seq.partition、seq_evt_dedup、conv_outbox.seq),表现为
 # 「表结构比代码旧」,报错却出现在业务查询里。
 docker exec -i $PG psql -q -U postgres -d linkx -c \
-  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg, seq_evt_dedup, conv_read, conv_msg_cold_index, conv_msg_cold_floor, conv_msg_cold_export CASCADE"
+  "DROP TABLE IF EXISTS conv, conv_member, user_ban, conv_outbox, conv_msg, conv_seq, seq_ckpt, seq_dedup_seg, seq_evt_dedup, conv_read, conv_msg_cold_index, conv_msg_cold_floor, conv_msg_cold_export, user_profile CASCADE"
 for f in "$REPO"/migrations/*.sql; do
   docker exec -i $PG psql -q -U postgres -d linkx < "$f"
 done

@@ -26,8 +26,11 @@ type Writer = tokio::io::WriteHalf<Connection>;
 
 pub struct Driver {
     req_tx: tokio_mp::UnboundedSender<Request>,
-    reply_rx: std_mp::Receiver<Reply>,
-    _thread: std::thread::JoinHandle<()>,
+    /// `std::sync::mpsc::Receiver` 不是 `Sync`;C ABI 要求同一个 handle 可被
+    /// 多线程 poll,所以只把"取 reply"这一小段串行化。`post` 只用无锁的
+    /// `UnboundedSender`,不会被等待 reply 的线程挡住。
+    reply_rx: std::sync::Mutex<std_mp::Receiver<Reply>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Driver {
@@ -41,11 +44,16 @@ impl Driver {
                 .expect("driver runtime");
             rt.block_on(run(host, port, client_cfg, net_cfg, req_rx, reply_tx));
         });
-        Self { req_tx, reply_rx, _thread: thread }
+        Self {
+            req_tx,
+            reply_rx: std::sync::Mutex::new(reply_rx),
+            thread: Some(thread),
+        }
     }
 
-    pub fn post(&self, req: Request) {
-        let _ = self.req_tx.send(req);
+    /// 投递一条宿主请求。driver 已退出(channel 关闭)时返回 false。
+    pub fn post(&self, req: Request) -> bool {
+        self.req_tx.send(req).is_ok()
     }
 
     /// 回前台:恢复心跳/死链计时;若在等待重连则立即重连。
@@ -69,14 +77,39 @@ impl Driver {
 
     /// 取走眼下可用的 Reply(最多等 100ms 拿第一条)。
     pub fn poll(&self) -> Vec<Reply> {
-        let Ok(first) = self.reply_rx.recv_timeout(Duration::from_millis(100)) else {
+        self.poll_timeout(Duration::from_millis(100))
+    }
+
+    /// 带超时地取 reply。`timeout=0` 表示只做一次非阻塞尝试。
+    ///
+    /// 同一时刻只允许一个线程从 channel 取;其余线程在 mutex 上等待,
+    /// 因而不会出现两条线程各拿一半 reply 的情况。
+    pub fn poll_timeout(&self, timeout: Duration) -> Vec<Reply> {
+        let rx = self.reply_rx.lock().unwrap_or_else(|e| e.into_inner());
+        let first = if timeout.is_zero() {
+            rx.try_recv().ok()
+        } else {
+            rx.recv_timeout(timeout).ok()
+        };
+        let Some(first) = first else {
             return Vec::new();
         };
         let mut out = vec![first];
-        while let Ok(r) = self.reply_rx.try_recv() {
+        while let Ok(r) = rx.try_recv() {
             out.push(r);
         }
         out
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // 让 driver 线程从 select! 里退出并 join,否则每 free 一个 handle
+        // 就泄漏一个 runtime 线程。Close 是控制协议里已有的请求。
+        let _ = self.req_tx.send(Request::Close);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -104,8 +137,18 @@ async fn run(
             Some(req) = host_rx.recv() => req,
             Some(req) = self_rx.recv() => req,
         };
+        if matches!(req, Request::Close) {
+            break;
+        }
         let replies = ffi::execute(&mut client, req);
         apply(replies, &mut writer, &mut read_task, &mut timers, &host, port, &net_cfg, &reply_tx, &self_tx).await;
+    }
+
+    if let Some(h) = read_task.take() {
+        h.abort();
+    }
+    for (_, h) in timers.drain() {
+        h.abort();
     }
 }
 
@@ -141,18 +184,31 @@ async fn apply(
                 for (_, h) in timers.drain() {
                     h.abort();
                 }
-                match net::open(host, port, net_cfg).await {
-                    Ok(conn) => {
+                // 建连/TLS/代理握手都要有上限:否则 host 黑洞时 free 会卡在
+                // driver 的 join 里,宿主表现为"断开按钮没反应"。
+                let opened = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    net::open(host, port, net_cfg),
+                )
+                .await;
+                match opened {
+                    Ok(Ok(conn)) => {
                         let (r, w) = tokio::io::split(conn);
                         *writer = Some(w);
                         *read_task = Some(reader::spawn_reader(r, self_tx.clone()));
                         // socket 已建立:通知内核进入 AUTH 流程。
                         let _ = self_tx.send(Request::Connected);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         let _ = reply_tx.send(Reply::Event(linkx_core::control::Event::Error {
                             code: 0,
                             msg: format!("connect: {err}"),
+                        }));
+                    }
+                    Err(_) => {
+                        let _ = reply_tx.send(Reply::Event(linkx_core::control::Event::Error {
+                            code: 0,
+                            msg: "connect: timeout after 10s".into(),
                         }));
                     }
                 }

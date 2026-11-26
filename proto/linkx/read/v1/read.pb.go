@@ -351,7 +351,14 @@ type Dialog struct {
 	// 不让客户端自己减:两个字段到达客户端的时刻可能不同(一个是历史
 	// 接口带回来的,一个是本地存的),减出来的负数或虚高的数都需要额外
 	// 判断。服务端只有一份数据,算得准。
-	Unread        int64 `protobuf:"varint,4,opt,name=unread,proto3" json:"unread,omitempty"`
+	Unread int64 `protobuf:"varint,4,opt,name=unread,proto3" json:"unread,omitempty"`
+	// ---- 群资料(2026-11-26 追加)----
+	// 客户端会话列表要显示群名/头像;以前只能拿到 conv_id。
+	// 单聊不落库,不会出现在 Dialogs 里,这些字段对它无意义。
+	Name          string `protobuf:"bytes,5,opt,name=name,proto3" json:"name,omitempty"`
+	Avatar        string `protobuf:"bytes,6,opt,name=avatar,proto3" json:"avatar,omitempty"`
+	MemberCount   int32  `protobuf:"varint,7,opt,name=member_count,json=memberCount,proto3" json:"member_count,omitempty"`
+	OwnerUid      int64  `protobuf:"varint,8,opt,name=owner_uid,json=ownerUid,proto3" json:"owner_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -410,6 +417,34 @@ func (x *Dialog) GetLastReadSeq() int64 {
 func (x *Dialog) GetUnread() int64 {
 	if x != nil {
 		return x.Unread
+	}
+	return 0
+}
+
+func (x *Dialog) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Dialog) GetAvatar() string {
+	if x != nil {
+		return x.Avatar
+	}
+	return ""
+}
+
+func (x *Dialog) GetMemberCount() int32 {
+	if x != nil {
+		return x.MemberCount
+	}
+	return 0
+}
+
+func (x *Dialog) GetOwnerUid() int64 {
+	if x != nil {
+		return x.OwnerUid
 	}
 	return 0
 }
@@ -615,12 +650,16 @@ const file_linkx_read_v1_read_proto_rawDesc = "" +
 	"\x04conv\x18\x02 \x01(\tR\x04conv\x12\x12\n" +
 	"\x04uids\x18\x03 \x03(\x03R\x04uids\"B\n" +
 	"\x10GetReadsResponse\x12.\n" +
-	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"s\n" +
+	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"\xdf\x01\n" +
 	"\x06Dialog\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x19\n" +
 	"\blast_seq\x18\x02 \x01(\x03R\alastSeq\x12\"\n" +
 	"\rlast_read_seq\x18\x03 \x01(\x03R\vlastReadSeq\x12\x16\n" +
-	"\x06unread\x18\x04 \x01(\x03R\x06unread\"&\n" +
+	"\x06unread\x18\x04 \x01(\x03R\x06unread\x12\x12\n" +
+	"\x04name\x18\x05 \x01(\tR\x04name\x12\x16\n" +
+	"\x06avatar\x18\x06 \x01(\tR\x06avatar\x12!\n" +
+	"\fmember_count\x18\a \x01(\x05R\vmemberCount\x12\x1b\n" +
+	"\towner_uid\x18\b \x01(\x03R\bownerUid\"&\n" +
 	"\x12ListDialogsRequest\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\"F\n" +
 	"\x13ListDialogsResponse\x12/\n" +

@@ -21,11 +21,13 @@ import (
 	"github.com/plsenp/linkx/internal/history"
 	"github.com/plsenp/linkx/internal/ingress"
 	"github.com/plsenp/linkx/internal/obs"
+	"github.com/plsenp/linkx/internal/profile"
 	"github.com/plsenp/linkx/internal/read"
 	"github.com/plsenp/linkx/internal/store"
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
+	profilev1 "github.com/plsenp/linkx/proto/linkx/profile/v1"
 	readv1 "github.com/plsenp/linkx/proto/linkx/read/v1"
 )
 
@@ -61,8 +63,8 @@ type EntryConfig struct {
 }
 
 // Entry 是一组「入口服务」的装配结果:IngressService / ConvService /
-// HistoryService / ReadService / AdminService / 冷读下载,以及它们共享的
-// conv 状态、消息表与 outbox relay。
+// HistoryService / ReadService / ProfileService / AdminService / 冷读下载,
+// 以及它们共享的 conv 状态、消息表与 outbox relay。
 //
 // 它不拥有进程生命周期:谁创建谁调 Close,启动/等待关停由 cmd 用 app.Group
 // 完成 —— 这样 cmd 还能把自己的额外子系统(sequencer/store/pusher)挂在同一
@@ -246,6 +248,26 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		return nil, err
 	}
 	readv1.RegisterReadServiceServer(e.gs, readSvc)
+
+	// ---- 用户资料投影 ----
+	//
+	// 读写都在这一张投影表上:写由业务方经 UpsertProfiles 同步,读由网关
+	// 经 BatchGetProfiles 批量取。它和会话/历史没有依赖,装配位置随意;
+	// 放在这里只是跟着 gRPC 服务注册的阅读顺序。
+	//
+	// **UpsertProfiles 是写操作,权限靠 caller 白名单(默认拒绝)。** 部署时
+	// 必须在 auth.callers 里给业务方显式加:
+	//
+	//	"/linkx.profile.v1.ProfileService/UpsertProfiles"
+	//
+	// 没配的表现是同步调用 PermissionDenied —— 这是正确的故障方向:
+	// 漏配写不进来(读端还能用 uid 兜底),而不是谁都能改别人的资料。
+	// 网关要读 BatchGetProfiles,它的 caller 也要单独授权该方法。
+	// 示例见 cmd/core/config.example.json 与 cmd/ingress/config.example.json 的 "oa"。
+	profilev1.RegisterProfileServiceServer(e.gs, profile.NewService(profile.ServiceConfig{
+		Store:  profile.NewStore(pool),
+		Logger: log,
+	}))
 
 	// ---- 管理查询:独立端口,显式配置才启动 ----
 	if cfg.Admin.Enabled() {

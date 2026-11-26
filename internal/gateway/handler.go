@@ -117,7 +117,10 @@ type HandlerConfig struct {
 	Reads Reads
 	// Convs 为 nil 时群管理命令返回 CodeInternal。缺了它网关照常收发,
 	// 只是客户端建不了群 —— 与 Reads 同一档:功能缺口,不是可用性缺口。
-	Convs       Convs
+	Convs Convs
+	// Profiles 为 nil 时用户资料查询返回 CodeInternal。缺了它客户端只能
+	// 显示 "uid:1001",其余功能不受影响。
+	Profiles Profiles
 	SendTimeout time.Duration // 等待 seq 的上限,默认 5s
 	// HistoryTimeout 是单次历史查询的上限,默认 5s。
 	// 比 SendTimeout 宽松:它要打一次库,而且不在发消息的热路径上。
@@ -147,6 +150,7 @@ type Handler struct {
 	exports  Exports
 	reads    Reads
 	convs    Convs
+	profiles Profiles
 	timeout  time.Duration
 	histTmo  time.Duration
 	convTmo  time.Duration
@@ -184,6 +188,7 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		exports:  cfg.Exports,
 		reads:    cfg.Reads,
 		convs:    cfg.Convs,
+		profiles: cfg.Profiles,
 		timeout:  cfg.SendTimeout,
 		histTmo:  cfg.HistoryTimeout,
 		convTmo:  cfg.ConvTimeout,
@@ -267,6 +272,10 @@ func (h *Handler) OnMessage(c gwx.Conn, f *gwx.Frame) error {
 		return h.handleDialogs(c, f)
 	case CmdConvOp:
 		return h.handleConvOp(c, f)
+	case CmdConvMembers:
+		return h.handleConvMembers(c, f)
+	case CmdProfiles:
+		return h.handleProfiles(c, f)
 	case CmdPing:
 		h.reply(c, f.Seq, CmdPong, nil)
 		return nil

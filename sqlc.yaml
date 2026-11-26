@@ -28,7 +28,6 @@ sql:
     schema:
       - "migrations/0003_conv.sql"
       - "migrations/0004_outbox.sql"
-      - "migrations/0005_owner_unique.sql"
       - "migrations/0012_outbox_seq.sql"
     queries:
       - "internal/conv/queries"
@@ -62,6 +61,9 @@ sql:
       - "migrations/0001_init.sql"
       - "migrations/0003_conv.sql"
       - "migrations/0009_read.sql"
+      # conv 表没有 owner_uid 列(群主只留在 conv_member.role=2),
+      # 群资料(name/avatar/announcement)也在 0003 的建表语句里。
+      # 查询里引用 conv.owner_uid 会在运行时才炸。
     queries:
       - "internal/read/queries"
     gen:

@@ -36,6 +36,8 @@ type Convs interface {
 	AddMember(ctx context.Context, req *convv1.AddMemberRequest) (*convv1.AddMemberResponse, error)
 	RemoveMember(ctx context.Context, req *convv1.RemoveMemberRequest) (*convv1.RemoveMemberResponse, error)
 	DissolveConv(ctx context.Context, req *convv1.DissolveConvRequest) (*convv1.DissolveConvResponse, error)
+	UpdateConvInfo(ctx context.Context, req *convv1.UpdateConvInfoRequest) (*convv1.UpdateConvInfoResponse, error)
+	ListMembers(ctx context.Context, req *convv1.ListMembersRequest) (*convv1.ListMembersResponse, error)
 }
 
 func (h *Handler) handleConvOp(c gwx.Conn, f *gwx.Frame) error {
@@ -91,6 +93,22 @@ func (h *Handler) handleConvOp(c gwx.Conn, f *gwx.Frame) error {
 			Uid:      op.Remove.GetUid(),
 		})
 		h.finishConvOp(c, f, err, "remove member", op.Remove.GetConv())
+	case *gatewayv1.ConvOpRequest_UpdateInfo:
+		upd := op.UpdateInfo
+		if upd.GetConv() == "" {
+			h.replyError(c, f.Seq, CodeBadRequest, errConvRequired.Error())
+			return nil
+		}
+		_, err := h.convs.UpdateConvInfo(ctx, &convv1.UpdateConvInfoRequest{
+			ConvId:       upd.GetConv(),
+			ActorUid:     actor,
+			Name:         upd.Name,
+			Avatar:       upd.Avatar,
+			Announcement: upd.Announcement,
+		})
+		// 群资料不是消息(没有 seq),不会走 conv_event 广播 —— 客户端刷新
+		// 靠下一次 ListDialogs,或操作者本地乐观更新。
+		h.finishConvOp(c, f, err, "update conv info", upd.GetConv())
 	case *gatewayv1.ConvOpRequest_Dissolve:
 		if op.Dissolve.GetConv() == "" {
 			h.replyError(c, f.Seq, CodeBadRequest, "conv is required")
@@ -135,3 +153,42 @@ var (
 	errConvRequired = errors.New("conv is required")
 	errUIDRequired  = errors.New("uid is required")
 )
+
+// handleConvMembers 是 CMD_CONV_MEMBERS:拉群成员列表。
+//
+// 这是读命令,与 CONV_OP 分开:CONV_OP 的响应统一只有成功/失败,把成员列表
+// 塞进去会让"写操作"和"读查询"共享一条语义不一致的通道。
+// 权限在 ConvService.ListMembers 里判(actor 必须在群),网关只翻译。
+func (h *Handler) handleConvMembers(c gwx.Conn, f *gwx.Frame) error {
+	if h.convs == nil {
+		h.replyError(c, f.Seq, CodeInternal, "conversation management is not available on this gateway")
+		return nil
+	}
+	var req gatewayv1.ConvMembersRequest
+	if err := proto.Unmarshal(f.Payload, &req); err != nil {
+		h.replyError(c, f.Seq, CodeBadRequest, "malformed conv members payload")
+		return nil
+	}
+	if req.GetConv() == "" {
+		h.replyError(c, f.Seq, CodeBadRequest, errConvRequired.Error())
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(h.ctx, h.convTmo)
+	defer cancel()
+
+	resp, err := h.convs.ListMembers(ctx, &convv1.ListMembersRequest{
+		ConvId:      req.GetConv(),
+		ActorUid:    c.UID(),
+		IncludeLeft: req.GetIncludeLeft(),
+	})
+	if err != nil {
+		h.replyGRPCError(c, f.Seq, err, "list members failed", "conv", req.GetConv(), "uid", c.UID())
+		return nil
+	}
+	h.reply(c, f.Seq, CmdConvMembersResult, &gatewayv1.ConvMembersResult{
+		Members: resp.GetMembers(),
+		Info:    resp.GetInfo(),
+	})
+	return nil
+}

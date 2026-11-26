@@ -1,0 +1,23 @@
+name: linkx_demo
+description: linkx Flutter 桌面/移动最小接入示例(通过 sdk/dart 的 Dart FFI 绑定)。
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  linkx:
+    path: ../../dart
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

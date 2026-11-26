@@ -1,7 +1,7 @@
 // Command core 是形态 A 的核心进程:ingress + conv + sequencer + history +
-// store + pusher 打包在一个进程里,对网关暴露 IngressService、ConvService、
-// HistoryService。store 与 pusher 都可以用各自的 enabled 关掉,推给形态 B
-// 的独立进程(cmd/store、cmd/pusher)。
+// store + pusher 打包在一个进程里,对网关与业务后端暴露 IngressService、
+// ConvService、HistoryService、ReadService、ProfileService。store 与 pusher
+// 都可以用各自的 enabled 关掉,推给形态 B 的独立进程(cmd/store、cmd/pusher)。
 //
 // pusher 是唯一需要 Redis 的子系统(读在线状态)。它默认开启 —— 形态 A 的
 // 完整链路需要它,而「推送静默失效」比「启动失败」难查得多,所以

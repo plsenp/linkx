@@ -34,6 +34,18 @@ impl Kind {
         }
     }
 
+    /// 转回 `linkx.gateway.v1.Push.kind` / 控制协议 `Record.kind` 的线上取值。
+    pub fn as_wire(&self) -> &str {
+        match self {
+            Self::Message => "",
+            Self::ConvEvent => "conv_event",
+            Self::Revoke => "revoke",
+            Self::CardUpdate => "card_update",
+            Self::ReadReceipt => "read",
+            Self::Unknown(raw) => raw,
+        }
+    }
+
     /// 是否占用会话 seq。已读回执不占,其余(包括未知类型)都占 ——
     /// 未知类型如果被当成不占 seq,会让游标算错,进而丢消息。
     pub fn has_seq(&self) -> bool {

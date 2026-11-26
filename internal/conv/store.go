@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
 
@@ -74,6 +75,51 @@ func (s *Store) ActiveMembers(ctx context.Context, convID string) ([]int64, erro
 	return uids, nil
 }
 
+// ConvInfo 取群资料 + 在群人数。会话不存在返回 ErrConvNotFound。
+func (s *Store) ConvInfo(ctx context.Context, convID string) (ConvInfo, error) {
+	r, err := s.q.LoadConvInfo(ctx, convID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ConvInfo{}, ErrConvNotFound
+	}
+	if err != nil {
+		return ConvInfo{}, fmt.Errorf("conv: load info %s: %w", convID, err)
+	}
+	return ConvInfo{
+		ConvID:       r.ConvID,
+		Name:         r.Name,
+		Avatar:       r.Avatar,
+		Announcement: r.Announcement,
+		OwnerUID:     r.OwnerUid,
+		MemberCount:  r.MemberCount,
+		CreatedTS:    r.CreatedTs,
+	}, nil
+}
+
+// ListMembers 取群成员。includeLeft=false 只返回在群的人。
+//
+// 全量返回、不分页:群规模上限还在一万以内,一次拉全比「翻页期间成员变了
+// 怎么办」简单。等大群场景真的出现,再按 uid/入群时间加游标。
+func (s *Store) ListMembers(ctx context.Context, convID string, includeLeft bool) ([]Member, error) {
+	rows, err := s.q.ListMembers(ctx, convgen.ListMembersParams{
+		ConvID:      convID,
+		IncludeLeft: includeLeft,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("conv: list members of %s: %w", convID, err)
+	}
+	out := make([]Member, len(rows))
+	for i, r := range rows {
+		out[i] = Member{
+			UID:        r.Uid,
+			Role:       r.Role,
+			State:      r.State,
+			MutedUntil: r.MutedUntil,
+			JoinedTS:   r.JoinedTs,
+		}
+	}
+	return out, nil
+}
+
 // CanAccess 判断 uid 能否读这个会话的历史。
 //
 // 单聊不查库:conv_id 里就是双方 uid。群聊要求**当前在群** —— 退群等于
@@ -106,13 +152,16 @@ func (s *Store) CanAccess(ctx context.Context, convID string, uid int64) (bool, 
 // 两步在同一个事务里:建群、加群主。群建好但群主不在群里,校验会读出一个
 // 「群存在但我不是成员」的状态,owner 发的第一条消息就被拒。
 //
+// name 允许空串:老调用方建群不带名字,客户端显示「群聊」兜底。
+//
 // 不写 CREATED 事件:群刚建时组里只有 owner,没有别人的时间线需要通知,
 // 群的存在由会话列表体现。
-func (s *Store) CreateConv(ctx context.Context, convID string, ownerUID int64) error {
+func (s *Store) CreateConv(ctx context.Context, convID, name string, ownerUID int64) error {
 	now := time.Now().UnixMilli()
 	return s.inTx(ctx, func(q *convgen.Queries) error {
 		n, err := q.CreateConv(ctx, convgen.CreateConvParams{
 			ConvID:    convID,
+			Name:      name,
 			CreatedTs: now,
 		})
 		if err != nil {
@@ -305,6 +354,28 @@ func (s *Store) SetRole(ctx context.Context, convID string, actorUID, uid int64,
 	return changed, err
 }
 
+// UpdateConvInfo 部分更新群资料。nil 表示这个字段这次不动。
+//
+// 不写 outbox:现有的 ConvEventType 没有「群资料变更」这一类,协议冻结、
+// 不能新增枚举值;拿 MEMBER_ROLE_CHANGED 之类的近似类型去发,客户端会
+// 渲染成一条错误的系统通知。资料变更不是消息(没有 seq、不进时间线),
+// 客户端靠下一次 ListDialogs 拿到新名字/头像(见 read.ListDialogs)。
+//
+// 返回 false 表示会话不存在或已解散。Service 在调用前已经用 LoadMemberView
+// 看过状态,这里为 false 只可能是并发解散 —— 由调用方报「群已解散」。
+func (s *Store) UpdateConvInfo(ctx context.Context, convID string, name, avatar, announcement *string) (bool, error) {
+	n, err := s.q.UpdateConvInfo(ctx, convgen.UpdateConvInfoParams{
+		ConvID:       convID,
+		Name:         optionalText(name),
+		Avatar:       optionalText(avatar),
+		Announcement: optionalText(announcement),
+	})
+	if err != nil {
+		return false, fmt.Errorf("conv: update info of %s: %w", convID, err)
+	}
+	return n > 0, nil
+}
+
 // TransferOwner 把群主转给 uid,原群主降为普通成员。
 //
 // 两步必须在同一个事务里,而且顺序固定:先降后升。库里有「每群最多一个
@@ -494,6 +565,16 @@ func (s *Store) inTx(ctx context.Context, fn func(q *convgen.Queries) error) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// optionalText 把 proto 的 optional 字段(*string)转成 sqlc 的 NULL 语义。
+// nil = 这次不改,非 nil 的空串 = 改成空。两者必须能区分,否则清空公告
+// 会被当成「没传这个字段」。
+func optionalText(s *string) pgtype.Text {
+	if s == nil {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: *s, Valid: true}
 }
 
 // loadView 在事务内读成员状态。会话不存在返回 ErrConvNotFound。

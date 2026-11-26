@@ -115,11 +115,18 @@ fn push_delivers_and_gap_requests_history() {
     assert!(out.events.iter().any(|e| matches!(e, ClientEvent::HistoryRequested { .. })));
     let frames = outbound(&out);
     assert_eq!(frames[0].0, 10, "CMD_HISTORY");
+    // 网关 HistoryRequest 的字段号:conv=1, direction=2, seq=3, limit=4。
+    // 用黄金字节锁住,避免再次误用 gRPC ListRequest 的字段号(uid=1, conv=2...)。
+    assert_eq!(
+        frames[0].1,
+        vec![0x0a, 0x02, b'c', b'1', 0x10, 0x02, 0x18, 0x01, 0x20, 0x32],
+        "CMD_HISTORY 必须按 gateway.HistoryRequest 编码"
+    );
     let req = linkx_core::proto::HistoryRequest::decode(&frames[0].1).expect("history request");
     assert_eq!(req.conv, "c1");
     assert_eq!(req.direction, 2, "FORWARD");
     assert_eq!(req.seq, 1, "从游标(已交付到 1)补拉");
-    assert_eq!(req.uid, 42);
+    assert_eq!(req.limit, 50);
 }
 
 #[test]
@@ -194,6 +201,8 @@ fn history_result_fills_gap_from_history_request() {
     let result = linkx_core::proto::HistoryResult {
         msgs: vec![linkx_core::proto::HistoryMessage { seq: 2, sender: 1, kind: String::new(), body: vec![], ts: 2 }],
         has_more: false,
+        older: 0,
+        gap_in_cold: false,
     };
     let frame = codec.encode(&Frame::new(11, history.seq, result.encode())).unwrap();
     let out = c.on_data(&frame);
@@ -220,4 +229,216 @@ fn revoke_body_marks_tombstone() {
     )));
     let seqs: Vec<i64> = out.events.iter().filter_map(|e| match e { ClientEvent::Deliver(r) => Some(r.seq), _ => None }).collect();
     assert_eq!(seqs, vec![2]);
+}
+
+// ===========================================================================
+// 宿主主动查询/操作(2026-11-26 追加)
+// ===========================================================================
+
+fn inbound_seq(cmd: u16, seq: u32, payload: Vec<u8>) -> Vec<u8> {
+    Codec::gateway().encode(&Frame::new(cmd, seq, payload)).expect("frame")
+}
+
+/// 取第一帧的 (cmd, seq),用于给响应帧回填同一个 seq。
+fn first_frame(out: &Outcome) -> (u16, u32) {
+    let codec = Codec::gateway();
+    for c in &out.cmds {
+        if let ClientCmd::SendFrame(bytes) = c {
+            let (f, _) = codec.decode(bytes).expect("decode outbound");
+            return (f.cmd, f.seq);
+        }
+    }
+    panic!("no outbound frame");
+}
+
+#[test]
+fn sync_state_loaded_prevents_full_backfill() {
+    let mut c = ready_client();
+    // 回灌:本地已经看到 100,不应该再从 0 补拉。
+    c.sync_state_loaded(
+        vec![linkx_core::control::ConvCursor {
+            conv: "c1".into(),
+            last_seq: 100,
+            max_seq: 100,
+        }],
+        vec![],
+        vec![],
+    );
+    c.subscribe("c1");
+
+    let push = linkx_core::proto::Push {
+        conv: "c1".into(),
+        seq: 102,
+        body: vec![],
+        sender: "1".into(),
+        ts: 1,
+        kind: String::new(),
+    };
+    let out = c.on_data(&inbound(8, push.encode()));
+    assert!(out
+        .events
+        .iter()
+        .any(|e| matches!(e, ClientEvent::HistoryRequested { .. })));
+    let frames = outbound(&out);
+    assert_eq!(frames[0].0, 10, "CMD_HISTORY");
+    let req = linkx_core::proto::HistoryRequest::decode(&frames[0].1).unwrap();
+    assert_eq!(req.seq, 100, "补拉锚点必须是回灌的游标,不是 0");
+}
+
+#[test]
+fn host_history_request_returns_page_with_req_id() {
+    let mut c = ready_client();
+    let out = c.history("c1", 1, 50, 20, 7);
+    let (cmd, seq) = first_frame(&out);
+    assert_eq!(cmd, 10, "CMD_HISTORY");
+    let req = linkx_core::proto::HistoryRequest::decode(&outbound(&out)[0].1).unwrap();
+    assert_eq!(req.direction, 1, "BACKWARD");
+    assert_eq!(req.seq, 50);
+
+    let result = linkx_core::proto::HistoryResult {
+        msgs: vec![linkx_core::proto::HistoryMessage {
+            seq: 49,
+            sender: 1,
+            kind: String::new(),
+            body: b"hi".to_vec(),
+            ts: 9,
+        }],
+        has_more: true,
+        older: 1,
+        gap_in_cold: false,
+    };
+    let out = c.on_data(&inbound_seq(11, seq, result.encode()));
+    let page = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::HistoryPage { req_id, records, has_more, older, .. } => {
+                Some((*req_id, records.len(), *has_more, *older))
+            }
+            _ => None,
+        })
+        .expect("history page");
+    assert_eq!(page, (7, 1, true, 1));
+}
+
+#[test]
+fn dialogs_request_returns_page() {
+    let mut c = ready_client();
+    let out = c.dialogs();
+    let (cmd, seq) = first_frame(&out);
+    assert_eq!(cmd, 22, "CMD_DIALOGS");
+
+    let result = linkx_core::proto::DialogsResult {
+        dialogs: vec![linkx_core::proto::Dialog {
+            conv: "g:1".into(),
+            last_seq: 9,
+            last_read_seq: 4,
+            unread: 5,
+            name: "项目组".into(),
+            avatar: String::new(),
+            member_count: 3,
+            owner_uid: 42,
+        }],
+    };
+    let out = c.on_data(&inbound_seq(23, seq, result.encode()));
+    let d = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::DialogsPage { dialogs } => Some(dialogs.clone()),
+            _ => None,
+        })
+        .expect("dialogs page");
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].name, "项目组");
+    assert_eq!(d[0].unread, 5);
+}
+
+#[test]
+fn profiles_request_returns_page() {
+    let mut c = ready_client();
+    let out = c.profiles(vec![1, 2], 3);
+    let (cmd, seq) = first_frame(&out);
+    assert_eq!(cmd, 28, "CMD_PROFILES");
+
+    let result = linkx_core::proto::ProfilesResult {
+        profiles: vec![linkx_core::proto::Profile {
+            uid: 1,
+            name: "张三".into(),
+            avatar: String::new(),
+            updated_ms: 5,
+        }],
+    };
+    let out = c.on_data(&inbound_seq(29, seq, result.encode()));
+    let p = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::ProfilesPage { req_id, profiles } => Some((*req_id, profiles.len())),
+            _ => None,
+        })
+        .expect("profiles page");
+    assert_eq!(p, (3, 1));
+}
+
+#[test]
+fn read_ack_carries_server_position() {
+    let mut c = ready_client();
+    let out = c.mark_read("c1", 10);
+    let (cmd, seq) = first_frame(&out);
+    assert_eq!(cmd, 18, "CMD_READ");
+
+    let ack = linkx_core::proto::ReadAck {
+        conv: "c1".into(),
+        last_seq: 12,
+    };
+    let out = c.on_data(&inbound_seq(19, seq, ack.encode()));
+    let got = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::ReadAcked { conv, last_seq } => Some((conv.clone(), *last_seq)),
+            _ => None,
+        })
+        .expect("read acked");
+    assert_eq!(got, ("c1".into(), 12));
+}
+
+#[test]
+fn members_request_returns_page() {
+    let mut c = ready_client();
+    let out = c.members("g:1", false, 9);
+    let (cmd, seq) = first_frame(&out);
+    assert_eq!(cmd, 26, "CMD_CONV_MEMBERS");
+
+    let result = linkx_core::proto::ConvMembersResult {
+        members: vec![linkx_core::proto::ConvMember {
+            uid: 42,
+            role: 3,
+            state: 1,
+            muted_until: 0,
+            joined_ms: 7,
+        }],
+        info: Some(linkx_core::proto::ConvInfo {
+            conv: "g:1".into(),
+            name: "项目组".into(),
+            avatar: String::new(),
+            announcement: String::new(),
+            owner_uid: 42,
+            member_count: 1,
+            created_ms: 7,
+        }),
+    };
+    let out = c.on_data(&inbound_seq(27, seq, result.encode()));
+    let got = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::MembersPage { req_id, members, info } => {
+                Some((*req_id, members.len(), info.as_ref().map(|i| i.name.clone())))
+            }
+            _ => None,
+        })
+        .expect("members page");
+    assert_eq!(got, (9, 1, Some("项目组".to_string())));
 }

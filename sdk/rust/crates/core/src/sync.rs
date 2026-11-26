@@ -57,6 +57,14 @@ impl Sync {
         self.pending.insert(p.cmid.clone(), p);
     }
 
+    /// 从持久化快照恢复一条墓碑。
+    ///
+    /// 只需要 (conv, target_seq):墓碑回答的是"这条被撤回过,别复活",
+    /// revoke_seq 只是审计信息,不参与判定。
+    pub fn restore_tombstone(&mut self, conv: &str, target_seq: i64) {
+        self.tombstones.insert((conv.to_owned(), target_seq));
+    }
+
     /// 订阅一个会话。已有积压(max_seq > last_seq)时立即请求补拉。
     pub fn subscribe(&mut self, conv: &str) -> Vec<Effect> {
         let (broken, from) = {

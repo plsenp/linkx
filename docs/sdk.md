@@ -13,7 +13,7 @@
 
 | 端 | 绑定 | 状态 |
 |---|---|---|
-| Android/iOS/桌面 | **Flutter → Dart FFI → C ABI(`linkx-ffi` 的 `extern "C"` 接口)** | 下一步实现 |
+| Android/iOS/桌面 | **Flutter → Dart FFI → C ABI(`linkx-ffi` 的 `extern "C"` 接口)** | 已实现(2026-11-23,见 §14) |
 | 未来原生 Android/iOS | UniFFI(Kotlin/Swift) | 生成物已就绪,原生壳立项时再打包 |
 | Web | wasm(TS 胶水) | P5 |
 
@@ -166,7 +166,7 @@ message StoreCmd {
 |---|---|---|
 | Android | UniFFI → Kotlin | `Client(uid, config_bytes)`、`post(req_bytes): bytes`、`poll(timeout_ms): bytes`、`close()` |
 | iOS | UniFFI → Swift | 同上,薄封装成 `AsyncSequence` |
-| Flutter 桌面 | C ABI(`cbindgen`) | `linkx_client_new/post/poll/free`,Dart `dart:ffi` + 独立 isolate 泵 |
+| Flutter 桌面/移动 | C ABI(手写 `bindings/c/linkx.h`) | `linkx_client_new/post/next_reply/free`,Dart `dart:ffi` + 轮询流 |
 | Web | wasm-bindgen | `post(Uint8Array): Uint8Array`、`poll(timeout): Uint8Array`;JS adapter 实现 WS/sessionStorage/timer/visibility |
 | 未来 mygo | cgo 调同一 C ABI | 不改 native 库 |
 
@@ -421,7 +421,7 @@ ORDER BY ts DESC LIMIT ?;
 | P1(1w,可并行)✅ | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试)。见 §12 |
 | P2(3–4w)🚧 | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿。里程碑1(L3)已完成,见 §13 |
 | P3(3–4w) | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、sync.db;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | 真机/模拟器收发、切网重连、代理 407/502 流程;e2e 8 条 |
-| P4(2–3w) | messages.db:写入/查询/统计/清理/维护 + 撤回合并 + 存储健壮性测试 | 本地查询契约 + 10 万条性能 + 崩溃/磁盘满演练 |
+| P4(2–3w) | messages.db:写入/查询/统计/清理/维护 + 撤回合并 + 存储健壮性测试 | 本地查询契约 + 10 万条性能 + 崩溃/磁盘满演练。**2026-11-26 决定提前到 S1 一并实施**(oax 客户端需要本地消息库,见 `docs/client-completion.md` L3) |
 | P5(2w) | wasm + JS adapter(WS/sessionStorage/timer/visibility)+ parity + 浏览器测试 | Web 收发/补缺口;native↔wasm parity 绿 |
 | P6 | 阶段二:OA 卡片动作、离线推送钩子(APNs/FCM 预留) | 随产品阶段 |
 
@@ -512,12 +512,12 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | 业务方法 | `SendAsService`、`Revoke`、`CreateConv/AddMember/RemoveMember/DissolveConv`、`HistoryList`、`MarkRead/GetReads/ListDialogs`;其余走生成的 client | 编译 + 契约测试 |
 | 错误分类 | `server.BusinessError`(不重试)vs `server.Retryable`(status codes) | e2e:业务拒绝断言不可重试;Unauthenticated 不可重试 |
 | webhook 验签 | `sdk/go/server/webhook`(HMAC-SHA256 + 时间戳 ±5min + constant-time;CardAction 解析) | 8 组反例(篡改/过期/未来/缺头/错密钥/空密钥 fail-closed) |
-| Admin 客户端 | `sdk/go/adminclient`(sdk 独立 module 内的独立包;`x-admin-token`、fail-closed，不并入 `server`) | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
+| Admin 内部客户端 | `internal/adminclient`(独立 `x-admin-token`、fail-closed)。**只能在 `github.com/plsenp/linkx/` 子树内 import**：仓库外的 BFF 用不了它 | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
 | 模块边界 | root `go.mod` 加 `replace .../sdk => ./sdk/go`;sdk 只依赖 proto/grpc | 两种构建模式通过 |
 
 ### 12.2 刻意不做
 
-- Server SDK **不包含** AdminService(独立端口/独立令牌,放独立包 `sdk/go/adminclient`);
+- Server SDK **不包含** AdminService(独立端口/独立令牌,放 `internal/adminclient`);
 - **不提供匿名调用**:Caller 为空时 Dial 直接失败(服务端也是 default-deny);
 - **不封装业务权限判定**:群管理/内容类型由服务端按调用方白名单校验,SDK 只搬运。
 
@@ -526,8 +526,10 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 - OA 侧所需的最小闭环已具备:以 bot 身份发消息(`SendAsService`)+ 接收入口
   回调(`webhook.Verify/ParseCardAction`);成员同步所需的 `AddMember/RemoveMember`
   也已封装;
-- 管理后台 BFF 用 `sdk/go/adminclient` 访问 AdminService(独立端口/独立令牌，
-  不经过公共 `server` 包；独立仓库/独立进程都可以 import);
+- 管理后台 BFF 若与本仓库同源(例如本仓自己的 cmd)，可直接用
+  `internal/adminclient` 访问 AdminService，不经过公共 SDK；**独立仓库的 BFF
+  不能 import `internal/`** —— 这条边界目前是文档承诺与代码可用性的缺口，
+  见 HANDOVER §11 待办；
 - 下一阶段:客户端 Rust core(P2)与 OA 卡片链路(P6)可以并行推进。
 
 ## 附录:与 v1 的差异
@@ -647,3 +649,101 @@ ScheduleTimer/CancelTimer/StateChanged),core 仍不读时钟、不建连接。
 - L3 不负责"要不要交付给 UI 线程/落盘/broadcast":这些是 `Effect`,由 native/wasm 壳执行;
 - 已读回执仍走 `Effect::Deliver`,但业务层应按 kind 忽略正文(回执不占 seq);
 - 撤回的 target_seq 由适配层从 `msgv1.Revoke` 解出后放入 `Push.revoke_target`。
+
+
+## 14. P3 进行中:C ABI + Dart/Flutter 绑定(2026-11-23)
+
+目标:让 Flutter 桌面/移动**不经过 Kotlin/Swift 原生壳**直接使用 Rust 内核。
+C ABI 是这一期的正式绑定,Dart 包是第一个消费者;UniFFI 生成物保留给未来原生壳。
+
+### 14.1 C ABI 契约
+
+| 项 | 决定 |
+|---|---|
+| 头文件 | 手写 `sdk/rust/bindings/c/linkx.h`(不是 cbindgen 生成) |
+| 导出 | `linkx_client_new` / `linkx_client_new_with_config` / `linkx_client_post` / `linkx_client_next_reply` / `linkx_client_wait_reply` / `linkx_reply_free` / `linkx_client_free` / `linkx_last_error` / `linkx_version` / `linkx_abi_version` |
+| handle 所有权 | `*_new*` 创建,`linkx_client_free` 释放一次;free 必须是最后一个调用 |
+| reply 所有权 | 成功时 SDK 分配 `LinkxBuf`,调用方 `linkx_reply_free`;free 清零,重复 free 安全 |
+| 线程安全 | 同一 handle 可并发 post/next/wait;reply 队列内部串行化,post 无锁;free 必须独占 |
+| 错误 | 负错误码 + thread-local `linkx_last_error`;所有入口 `catch_unwind`,release 保留 `panic = "unwind"` |
+| 配置 | 明文用三参数构造函数;TLS/代理用 JSON(`tls.ca_pem`、`tls.insecure_skip_verify`(仅 debug)、`proxy.*`) |
+| 版本 | `LINKX_C_ABI_VERSION=1`;Dart 加载后先校验 `linkx_abi_version()` |
+
+实现要点:
+
+- `LinkxClient` 内的 `Driver` 已改成可跨线程:reply receiver 加 `Mutex`,
+  `post` 走无锁 channel;`Driver::drop` 发 `Request::Close` 并 join,避免
+  每 free 一个 handle 泄漏一个 runtime 线程。
+- `poll_timeout` 会一次取完 channel 里所有 reply;C ABI 用 `VecDeque` 保留
+  第一条之外的 reply,否则同一次回调里的 StateChanged/Deliver 会丢。
+- release profile 的 `panic` 从 `abort` 改为 `unwind`,否则 `catch_unwind` 失效。
+
+### 14.2 落地与验证
+
+| 项 | 位置 | 验证 |
+|---|---|---|
+| C ABI | `sdk/rust/crates/ffi/src/c_abi.rs` | `cargo test -p linkx-ffi`:3 条集成测试 |
+| 头文件 | `sdk/rust/bindings/c/linkx.h` + `compile_check.c` | `make sdk-c-header`(C11 `-Wall -Wextra -Werror`) |
+| C ABI 冒烟 | `sdk/rust/crates/ffi/tests/c_abi.rs` | 测试不 import Rust 类型,直接声明 `extern "C"`;覆盖 handle/reply/错误码/并发:NeedToken→Ready→Subscribe→Send→ACK+Push→Deliver/Cursor |
+| Dart 包 | `sdk/dart` | `dart test`:4 条(黄金字节 + 假网关端到端 + 错误/close) |
+| 假网关 | `sdk/dart/test/fake_gateway.dart` | 独立实现 LengthField v2 + gateway protobuf,不与 Rust 共用代码 |
+| Flutter 示例 | `sdk/flutter/linkx_demo` | `flutter test`(widget);真实 UI 运行需 Xcode/Android SDK |
+| 真实网关 | `sdk/dart/tool/real_gateway_probe.dart` | e2e 形态 A(authmock+core+gateway):`--insecure` 与「私有 CA + leaf 证书」两条路径都跑到 `OK` |
+| Android 真机 | `sdk/flutter/linkx_demo/integration_test/` | USB 手机(Android 17/arm64)上三条:SDK 级 `NeedToken→Ready→Send→Ack→Push`;调试 UI 级填表/点连接/点发送后 `Delivered`;IM demo 级 Alice/Bob 双客户端互发并互相收到 |
+| IM demo | `sdk/flutter/linkx_demo/lib/im_demo.dart` | 同机双账号(Alice 1001 / Bob 1002)各自一个 `LinkxClient`;双 Tab 消息气泡、Ready 状态、发送框;真机 `android_im_demo_test.dart` 已跑通 |
+| Android APK | `sdk/flutter/linkx_demo/tool/build_android_native.sh` | NDK 28.2 交叉编译 arm64 `.so`(release 3.4MB);`flutter build apk --release` 通过(50.6MB,含 debug 门禁关闭后的 release 库) |
+
+`insecure_skip_verify` 只用于 e2e 自签网关(现有 e2e 证书是 CA-as-end-entity,
+rustls 严格拒绝);release 构建会拒绝该配置。正常的私有 CA 路径已用临时
+CA+leaf 证书验证。
+
+### 14.3 过程中修掉的内核 bug
+
+这些问题在 C ABI/Dart 联调前没有被单元测试发现,因为旧测试只断言
+`reply.encode()` 非空:
+
+1. `Reply::Event` 的 payload 被写进局部变量后丢失,所有业务事件在线上都是
+   `[0x3a,0x00]`(0 长度 event)。修在 `crates/core/src/control.rs`,并加
+   精确字节回归测试;
+2. `Event::Deliver` 把 Record 又包了一层 `field=3`,宿主解出的 `conv` 为空。
+   修在 `control.rs`,加 Deliver 精确字节测试;
+3. `Request::decode` 的 Revoke/TimerFired/SocketData 没有读字段(返回全零),
+   握手/定时器/宿主回灌字节会被静默改写。已修并补 roundtrip 测试;
+4. native driver 的 `poll()` 一次取完所有 reply,而 UniFFI/C ABI 只返回第一条,
+   导致事件丢失。C ABI 用 pending 队列修复;UniFFI 仍按旧方式返回 `Vec`,不受影响;
+5. `Event::Deliver` 只带 conv/seq,宿主拿不到消息正文,无法做 IM。控制协议 schema
+   里 `Event.delivered` 本来就是完整 `Record`;现已把 ts/sender/kind/cmid/payload
+   全量透传,并补 Rust/Dart/C ABI 测试;
+6. `CMD_HISTORY` 的请求体按 gRPC `history.v1.ListRequest` 编码(uid=1/conv=2...),
+   而网关要的是 `gateway.HistoryRequest`(conv=1/direction=2/seq=3/limit=4),
+   线上表现为网关回 `conv is required`。已修 `proto::HistoryRequest` 字段号,
+   并在 `client_flow` 加了 CMD_HISTORY 黄金字节回归。这个 bug 是 IM demo
+   真机手动试用时暴露的:出现 seq gap 触发补拉后 Bob 页显示服务端错误。
+
+### 14.4 环境限制
+
+- Android 侧已具备并验证:SDK 在 `/opt/homebrew/share/android-commandlinetools`
+  (build-tools 36.0.0 / NDK 28.2),Rust `aarch64-linux-android` 已装,USB 手机
+  `24129PN74C`(Android 17/arm64)上 `flutter test integration_test` 两条全绿;
+  `macos/`、`android/`、`ios/` runner 已生成并入库;没有本地模拟器,调试走 USB。
+  Android release APK 也已成功构建(50.6MB)。
+- 本机只有 CommandLineTools,没有完整 Xcode;macOS/iOS 构建仍未执行。
+- Android AAR / iOS XCFramework 仍需 CI(带 Xcode)产出;这与 §11.3 的结论一致。
+- 真机 integration test 依赖本机 e2e 网关 + `adb reverse tcp:8080 tcp:8080`;
+  IM demo 同机双账号就是在这条链路上验证的;
+  `insecure_skip_verify` 需要 debug 版 `.so`(`debug_assertions` 开启),
+  生产 release 必须用正常 CA 证书。
+- 当前工作区 `jniLibs` 里放的是 debug `.so`(便于直接 `flutter run` 连 e2e);
+  打 release APK 前执行 `./tool/build_android_native.sh`(不带 `--debug`)覆盖。
+- `dart` 在本机是 Flutter 自带的 SDK,直接调用 `dart` 会因 Homebrew SDK
+  缓存只读而失败;用 `sdk/flutter/bin/cache/dart-sdk/bin/dart` 或给
+  `flutter test` 足够权限即可。CI 不受影响。
+
+### 14.5 下一步
+
+1. iOS/macOS 真机与 release 打包(需要完整 Xcode);Android APK 签名/上架;
+2. Dart isolate pump:把 `LinkxClient` 移出 UI isolate(当前 `replies()` 是非阻塞
+   轮询,已够用但会占 UI 定时器);
+3. Flutter 侧 TLS 系统根证书桥接(当前桌面/Android 用 Mozilla roots + 手工 CA;
+   系统根需要平台通道);
+4. AAR/XCFramework 打包与 CI 交叉编译。

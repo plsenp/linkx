@@ -42,6 +42,9 @@ type Config struct {
 	// Convs 提供会话管理(建群/加人/退群/解散)。为 nil 时群管理命令返回
 	// CodeInternal:收发不受影响,只是客户端建不了群。
 	Convs Convs
+	// Profiles 提供用户资料投影(昵称/头像)。为 nil 时资料查询返回
+	// CodeInternal,客户端只能显示 uid。
+	Profiles Profiles
 
 	MaxPayload     int           // 单帧 payload 上限,默认 64KB
 	SendTimeout    time.Duration // 等待 seq 的上限,默认 5s
@@ -150,6 +153,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Exports:        cfg.Exports,
 		Reads:          cfg.Reads,
 		Convs:          cfg.Convs,
+		Profiles:       cfg.Profiles,
 		SendTimeout:    cfg.SendTimeout,
 		HistoryTimeout: cfg.HistoryTimeout,
 		ConvTimeout:    cfg.ConvTimeout,

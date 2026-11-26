@@ -1,11 +1,12 @@
 // Command ingress 是形态 B 里的入口服务进程,也是网关 core_addr 指向的地方。
-// 它对网关暴露两个服务,对业务后端暴露第三个:
+// 它对网关暴露两个服务,对业务后端暴露会话与用户资料:
 //
 //	IngressService  校验 → 写 raw → 等 seq(消息入口)
 //	HistoryService  拉历史(gateway 用同一条 gRPC 连接调 Send 与历史)
 //	ConvService     会话状态管理接口(建群 / 踢人 / 禁言 / 转让)+ relay
+//	ProfileService  用户资料投影(业务方同步写、网关批量读)
 //
-// 为什么三个服务挤在一个进程里,而不是「各拆各的」:
+// 为什么这几个服务挤在一个进程里,而不是「各拆各的」:
 //
 //   - 校验读 conv 状态,ConvService 写 conv 状态。同一进程意味着管理操作
 //     返回时,后续消息的校验一定读到新状态 —— read-your-writes 不依赖

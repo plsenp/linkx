@@ -7,8 +7,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -18,6 +20,7 @@ pub enum TlsError {
     InvalidCa(String),
     InvalidServerName(String),
     Handshake(String),
+    InsecureDisabled,
 }
 
 impl fmt::Display for TlsError {
@@ -26,6 +29,7 @@ impl fmt::Display for TlsError {
             Self::InvalidCa(e) => write!(f, "tls: invalid ca: {e}"),
             Self::InvalidServerName(e) => write!(f, "tls: invalid server name: {e}"),
             Self::Handshake(e) => write!(f, "tls: handshake: {e}"),
+            Self::InsecureDisabled => write!(f, "tls: insecure_skip_verify 只在 debug 构建可用"),
         }
     }
 }
@@ -42,6 +46,9 @@ pub struct TlsConfig {
     pub webpki_roots: bool,
     /// 追加的自定义 CA(PEM,可含多张证书)。
     pub ca_pem: Option<Vec<u8>>,
+    /// **仅 debug**:跳过证书链/主机名校验,用于 e2e 自签网关。
+    /// release 构建会拒绝;生产配置永远不应打开。
+    pub insecure_skip_verify: bool,
 }
 
 impl Default for TlsConfig {
@@ -49,6 +56,7 @@ impl Default for TlsConfig {
         Self {
             webpki_roots: true,
             ca_pem: None,
+            insecure_skip_verify: false,
         }
     }
 }
@@ -63,6 +71,7 @@ impl TlsConfig {
         Self {
             webpki_roots: false,
             ca_pem: Some(pem),
+            insecure_skip_verify: false,
         }
     }
 
@@ -74,6 +83,9 @@ impl TlsConfig {
 
 /// 构造 rustls ClientConfig。
 pub fn client_config(cfg: &TlsConfig) -> Result<Arc<ClientConfig>, TlsError> {
+    if cfg.insecure_skip_verify {
+        return insecure_config();
+    }
     let mut roots = RootCertStore::empty();
     if cfg.webpki_roots {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -97,6 +109,60 @@ pub fn client_config(cfg: &TlsConfig) -> Result<Arc<ClientConfig>, TlsError> {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ))
+}
+
+/// 跳过证书校验的 rustls 配置。只允许 debug 构建,e2e/内网联调用。
+fn insecure_config() -> Result<Arc<ClientConfig>, TlsError> {
+    if !cfg!(debug_assertions) {
+        return Err(TlsError::InsecureDisabled);
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(NoCertificateVerification(Arc::clone(&provider)));
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsError::InvalidCa(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// 在已建立的 TCP 上完成 TLS 握手。
@@ -128,5 +194,18 @@ mod tests {
     fn garbage_ca_fails() {
         let cfg = TlsConfig::private_ca(b"not a pem".to_vec());
         assert!(matches!(client_config(&cfg), Err(TlsError::InvalidCa(_))));
+    }
+
+    #[test]
+    fn insecure_is_debug_only() {
+        let cfg = TlsConfig {
+            insecure_skip_verify: true,
+            ..TlsConfig::default()
+        };
+        if cfg!(debug_assertions) {
+            assert!(client_config(&cfg).is_ok());
+        } else {
+            assert!(matches!(client_config(&cfg), Err(TlsError::InsecureDisabled)));
+        }
     }
 }

@@ -29,11 +29,10 @@ import (
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
 )
 
-// 顺序必须与 migrations 的编号一致:0005 依赖 0003 建的表。
+// 只建本包用到的表。群资料与「群主唯一」都在 0003 里(建表即最终形态)。
 var schemaFiles = []string{
 	"../../migrations/0003_conv.sql",
 	"../../migrations/0004_outbox.sql",
-	"../../migrations/0005_owner_unique.sql",
 	"../../migrations/0012_outbox_seq.sql",
 }
 
@@ -153,7 +152,7 @@ func TestRulesAgainstStore(t *testing.T) {
 		outsider = int64(1003)
 	)
 
-	if err := h.st.CreateConv(ctx, group, owner); err != nil {
+	if err := h.st.CreateConv(ctx, group, "", owner); err != nil {
 		t.Fatalf("create conv: %v", err)
 	}
 
@@ -240,7 +239,7 @@ func TestBanAppliesToAllConvs(t *testing.T) {
 		group = "g:7"
 		uid   = int64(2001)
 	)
-	if err := h.st.CreateConv(ctx, group, uid); err != nil {
+	if err := h.st.CreateConv(ctx, group, "", uid); err != nil {
 		t.Fatalf("create conv: %v", err)
 	}
 	h.wantPass(t, uid, group)
@@ -290,10 +289,10 @@ func TestCreateConvConflict(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)
 
-	if err := h.st.CreateConv(ctx, "g:dup", 1); err != nil {
+	if err := h.st.CreateConv(ctx, "g:dup", "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := h.st.CreateConv(ctx, "g:dup", 1); !errors.Is(err, conv.ErrConvExists) {
+	if err := h.st.CreateConv(ctx, "g:dup", "", 1); !errors.Is(err, conv.ErrConvExists) {
 		t.Fatalf("second create err = %v, want ErrConvExists", err)
 	}
 	// 已解散的群不能靠 CreateConv 复活:那会让旧成员的状态变得含糊
@@ -301,7 +300,7 @@ func TestCreateConvConflict(t *testing.T) {
 	if changed, err := h.st.DissolveConv(ctx, "g:dup", 1); err != nil || !changed {
 		t.Fatalf("dissolve: changed=%v err=%v", changed, err)
 	}
-	if err := h.st.CreateConv(ctx, "g:dup", 1); !errors.Is(err, conv.ErrConvExists) {
+	if err := h.st.CreateConv(ctx, "g:dup", "", 1); !errors.Is(err, conv.ErrConvExists) {
 		t.Fatalf("create after dissolve err = %v, want ErrConvExists", err)
 	}
 }
@@ -310,7 +309,7 @@ func TestMuteRequiresActiveMember(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)
 
-	if err := h.st.CreateConv(ctx, "g:m", 1); err != nil {
+	if err := h.st.CreateConv(ctx, "g:m", "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// 不在群里的人禁言没有意义,返回 false 而不是报错。
@@ -328,7 +327,7 @@ func TestCanAccess(t *testing.T) {
 	h := newHarness(t)
 
 	const group = "g:access"
-	if err := h.st.CreateConv(ctx, group, 1001); err != nil {
+	if err := h.st.CreateConv(ctx, group, "", 1001); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := h.st.AddMember(ctx, group, 1001, 1002); err != nil {

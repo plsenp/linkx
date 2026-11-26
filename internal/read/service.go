@@ -143,7 +143,14 @@ func (s *Service) ListDialogs(ctx context.Context, req *readv1.ListDialogsReques
 	out := make([]*readv1.Dialog, 0, len(ds))
 	for _, d := range ds {
 		out = append(out, &readv1.Dialog{
-			Conv: d.Conv, LastSeq: d.LastSeq, LastReadSeq: d.LastReadSeq, Unread: d.Unread,
+			Conv:        d.Conv,
+			Name:        d.Name,
+			Avatar:      d.Avatar,
+			MemberCount: d.MemberCount,
+			OwnerUid:    d.OwnerUID,
+			LastSeq:     d.LastSeq,
+			LastReadSeq: d.LastReadSeq,
+			Unread:      d.Unread,
 		})
 	}
 	return &readv1.ListDialogsResponse{Dialogs: out}, nil

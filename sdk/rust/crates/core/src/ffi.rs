@@ -4,7 +4,10 @@
 //! 所有状态推进都在 Session/Sync 里。
 
 use crate::client::{Client, ClientCmd, ClientEvent, Outcome};
-use crate::control::{Event, Reply, Request, StoreCmd};
+use crate::control::{
+    ConvInfoEntry, ConvMemberEntry, DialogEntry, Event, HistoryRecord, ProfileEntry, ReadStateEntry,
+    Reply, Request, StoreCmd,
+};
 use crate::session::{CloseReason, State, TimerId};
 
 /// 执行一条宿主请求,返回要交给宿主的 Reply 序列。
@@ -24,6 +27,23 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
         Request::TimerFired { id, generation } => client.on_timer(timer_id(id), generation),
         Request::Connected => client.on_connected(),
         Request::Close => Outcome::default(),
+        Request::History { conv, direction, seq, limit, req_id } => {
+            client.history(&conv, direction, seq, limit, req_id)
+        }
+        Request::MarkRead { conv, seq } => client.mark_read(&conv, seq),
+        Request::ReadQuery { conv, uids } => client.read_query(&conv, uids),
+        Request::Dialogs => client.dialogs(),
+        Request::ConvOp { op } => client.conv_op(op),
+        Request::Export { conv, direction, seq, limit, req_id } => {
+            client.export_create(&conv, direction, seq, limit, req_id)
+        }
+        Request::SyncStateLoaded { cursors, tombstones, pending } => {
+            client.sync_state_loaded(cursors, tombstones, pending)
+        }
+        Request::Members { conv, include_left, req_id } => {
+            client.members(&conv, include_left, req_id)
+        }
+        Request::Profiles { uids, req_id } => client.profiles(uids, req_id),
     };
     outcome_to_replies(outcome)
 }
@@ -103,6 +123,11 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
         ClientEvent::Deliver(record) => Event::Deliver {
             conv: record.conv,
             seq: record.seq,
+            ts: record.ts,
+            sender: record.sender,
+            kind: record.kind.as_wire().to_owned(),
+            cmid: record.cmid,
+            payload: record.payload,
         },
         ClientEvent::Cursor { conv, last_seq, max_seq } => Event::Cursor { conv, last_seq, max_seq },
         ClientEvent::RecordRevoked {
@@ -121,6 +146,91 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
         ClientEvent::Fatal { reason } => Event::Fatal { reason },
         ClientEvent::HistoryRequested { conv, from_seq } => {
             Event::HistoryRequested { conv, from_seq }
+        }
+        ClientEvent::HistoryPage { req_id, conv, records, has_more, older } => Event::HistoryPage {
+            req_id,
+            conv,
+            records: records
+                .into_iter()
+                .map(|r| HistoryRecord {
+                    seq: r.seq,
+                    ts: r.ts,
+                    sender: r.sender,
+                    kind: r.kind.as_wire().to_owned(),
+                    cmid: r.cmid,
+                    payload: r.payload,
+                })
+                .collect(),
+            has_more,
+            older,
+        },
+        ClientEvent::ReadAcked { conv, last_seq } => Event::ReadAcked { conv, last_seq },
+        ClientEvent::ReadQueryResult { reads } => Event::ReadQueryResult {
+            reads: reads
+                .into_iter()
+                .map(|r| ReadStateEntry {
+                    uid: r.uid,
+                    last_seq: r.last_seq,
+                })
+                .collect(),
+        },
+        ClientEvent::DialogsPage { dialogs } => Event::DialogsPage {
+            dialogs: dialogs
+                .into_iter()
+                .map(|d| DialogEntry {
+                    conv: d.conv,
+                    last_seq: d.last_seq,
+                    last_read_seq: d.last_read_seq,
+                    unread: d.unread,
+                    name: d.name,
+                    avatar: d.avatar,
+                    member_count: d.member_count,
+                    owner_uid: d.owner_uid,
+                })
+                .collect(),
+        },
+        ClientEvent::ConvOpDone { req_id, ok } => Event::ConvOpDone {
+            req_id,
+            ok,
+            code: 0,
+            msg: String::new(),
+        },
+        ClientEvent::MembersPage { req_id, members, info } => Event::MembersPage {
+            req_id,
+            members: members
+                .into_iter()
+                .map(|m| ConvMemberEntry {
+                    uid: m.uid,
+                    role: m.role,
+                    state: m.state,
+                    muted_until: m.muted_until,
+                    joined_ms: m.joined_ms,
+                })
+                .collect(),
+            info: info.map(|i| ConvInfoEntry {
+                conv: i.conv,
+                name: i.name,
+                avatar: i.avatar,
+                announcement: i.announcement,
+                owner_uid: i.owner_uid,
+                member_count: i.member_count,
+                created_ms: i.created_ms,
+            }),
+        },
+        ClientEvent::ProfilesPage { req_id, profiles } => Event::ProfilesPage {
+            req_id,
+            profiles: profiles
+                .into_iter()
+                .map(|p| ProfileEntry {
+                    uid: p.uid,
+                    name: p.name,
+                    avatar: p.avatar,
+                    updated_ms: p.updated_ms,
+                })
+                .collect(),
+        },
+        ClientEvent::ExportResult { req_id, ok, payload } => {
+            Event::ExportResult { req_id, ok, payload }
         }
     };
     vec![Reply::Event(ev)]

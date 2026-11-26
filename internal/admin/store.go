@@ -206,7 +206,7 @@ type AdminConv struct {
 // 会话不存在返回 ErrNotFound —— GetConv 是「这个会话还在不在」的
 // 判定点,静默返回空值会让后台分不清「会话不存在」和「会话为空」。
 //
-// 群主从 conv_member 取:conv 表没有 owner_uid 列(migration 0005
+// 群主从 conv_member 取:conv 表没有 owner_uid 列(0003 起
 // 删掉了 —— 它和 role=2 是同一份信息的两份拷贝,转让时漏改一处
 // 就会出现两个答案)。role=2 且 state=1 是「现在的群主」;
 // 部分唯一索引保证最多一行,LIMIT 1 是防御不是补丁。

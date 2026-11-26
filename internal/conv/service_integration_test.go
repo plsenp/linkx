@@ -57,7 +57,7 @@ func newFixture(t *testing.T) *fixture {
 		h: h, convID: "g:perm",
 		owner: 5001, admin: 5002, admin2: 5005, member: 5003, other: 5004,
 	}
-	if err := h.st.CreateConv(ctx, f.convID, f.owner); err != nil {
+	if err := h.st.CreateConv(ctx, f.convID, "", f.owner); err != nil {
 		t.Fatalf("create conv: %v", err)
 	}
 	for _, uid := range []int64{f.admin, f.admin2, f.member, f.other} {

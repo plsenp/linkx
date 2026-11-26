@@ -116,7 +116,8 @@ func (s *Service) CreateConv(ctx context.Context, req *convv1.CreateConvRequest)
 			"conv_id must not start with %q: it would be parsed as a pair conversation", PairPrefix)
 	}
 
-	if err := s.st.CreateConv(ctx, convID, req.GetOwnerUid()); err != nil {
+	// 群名允许空串:老调用方建群不带名字,客户端显示「群聊」兜底。
+	if err := s.st.CreateConv(ctx, convID, req.GetName(), req.GetOwnerUid()); err != nil {
 		return nil, mapStoreErr("create conv", err)
 	}
 	return &convv1.CreateConvResponse{}, nil
@@ -368,6 +369,107 @@ func (s *Service) TransferOwner(ctx context.Context, req *convv1.TransferOwnerRe
 	}
 	s.pushEvents(ctx, convID)
 	return &convv1.TransferOwnerResponse{}, nil
+}
+
+// UpdateConvInfo 改群名/头像/公告。群主和管理员都能改。
+//
+// 部分更新:proto 里三个字段是 optional,没传 = 这个字段不动,传空串 = 清空
+// (比如撤掉公告)。不能用「空串表示不改」,那会让清空公告无法表达。
+//
+// 不发 conv_event。现有 ConvEventType 没有「群资料变更」这一类,协议冻结、
+// 不能新增枚举值;借 MEMBER_ROLE_CHANGED 之类的近似类型去发,客户端会渲染
+// 成一条错误的系统通知(「X 成为了管理员」)。资料不是消息 —— 没有 seq、
+// 不进时间线,也就不该在时间线上留一条假事件。客户端靠下一次 ListDialogs
+// 拿到新的群名/头像(那次 join 已经把 conv.name/avatar 带出来了)。
+func (s *Service) UpdateConvInfo(ctx context.Context, req *convv1.UpdateConvInfoRequest) (*convv1.UpdateConvInfoResponse, error) {
+	convID, actor := req.GetConvId(), req.GetActorUid()
+	if convID == "" || actor <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "conv_id and actor_uid are required")
+	}
+	if req.Name == nil && req.Avatar == nil && req.Announcement == nil {
+		return nil, status.Error(codes.InvalidArgument,
+			"at least one of name, avatar or announcement is required")
+	}
+
+	av, err := s.st.LoadMemberView(ctx, convID, actor)
+	if err != nil {
+		return nil, mapStoreErr("load actor", err)
+	}
+	if av.ConvState != ConvNormal {
+		return nil, status.Error(codes.FailedPrecondition, "conversation is dissolved")
+	}
+	// 与 MuteMember / AddMember 同一套判定:管理员和群主能改,普通成员不能。
+	if !av.Active() || roleRank(av.Role) < roleRank(RoleAdmin) {
+		return nil, status.Error(codes.PermissionDenied, "only admins can update conversation info")
+	}
+
+	changed, err := s.st.UpdateConvInfo(ctx, convID, req.Name, req.Avatar, req.Announcement)
+	if err != nil {
+		return nil, mapStoreErr("update conv info", err)
+	}
+	if !changed {
+		// 状态检查与写入之间群被解散了。没有事件可推,直接报终态。
+		return nil, status.Error(codes.FailedPrecondition, "conversation is dissolved")
+	}
+	return &convv1.UpdateConvInfoResponse{}, nil
+}
+
+// ListMembers 列出群成员与群资料。
+//
+// 权限:actor 必须当前在群。不在群里的人不该看到成员列表 —— 退群等于放弃
+// 这个会话的可见性,与 Store.CanAccess 的判定一致。
+//
+// include_left 是管理视角,返回已退群/被踢的行。这里不额外要求管理员:
+// 返回的字段都是客户端展示用的(uid/角色/禁言/入群时间),没有敏感信息;
+// 需要完整审计视图的调用方走 admin.ListMembers。
+func (s *Service) ListMembers(ctx context.Context, req *convv1.ListMembersRequest) (*convv1.ListMembersResponse, error) {
+	convID, actor := req.GetConvId(), req.GetActorUid()
+	if convID == "" || actor <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "conv_id and actor_uid are required")
+	}
+
+	av, err := s.st.LoadMemberView(ctx, convID, actor)
+	if err != nil {
+		return nil, mapStoreErr("load actor", err)
+	}
+	if av.ConvState != ConvNormal {
+		return nil, status.Error(codes.FailedPrecondition, "conversation is dissolved")
+	}
+	if !av.Active() {
+		return nil, status.Error(codes.PermissionDenied, "you are not a member of this conversation")
+	}
+
+	info, err := s.st.ConvInfo(ctx, convID)
+	if err != nil {
+		return nil, mapStoreErr("load conv info", err)
+	}
+	members, err := s.st.ListMembers(ctx, convID, req.GetIncludeLeft())
+	if err != nil {
+		return nil, mapStoreErr("list members", err)
+	}
+
+	out := make([]*convv1.ConvMember, 0, len(members))
+	for _, m := range members {
+		out = append(out, &convv1.ConvMember{
+			Uid:        m.UID,
+			Role:       roleToProto(m.Role),
+			State:      int32(m.State),
+			MutedUntil: m.MutedUntil,
+			JoinedMs:   m.JoinedTS,
+		})
+	}
+	return &convv1.ListMembersResponse{
+		Members: out,
+		Info: &convv1.ConvInfo{
+			ConvId:       info.ConvID,
+			Name:         info.Name,
+			Avatar:       info.Avatar,
+			Announcement: info.Announcement,
+			OwnerUid:     info.OwnerUID,
+			MemberCount:  info.MemberCount,
+			CreatedMs:    info.CreatedTS,
+		},
+	}, nil
 }
 
 func (s *Service) BanUser(ctx context.Context, req *convv1.BanUserRequest) (*convv1.BanUserResponse, error) {

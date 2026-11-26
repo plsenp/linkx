@@ -85,7 +85,8 @@
           "/linkx.read.v1.ReadService/GetReads",
           "/linkx.conv.v1.ConvService/*",
           "/linkx.read.v1.ReadService/ListDialogs",
-          "/linkx.conv.v1.ConvService/*"
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.profile.v1.ProfileService/BatchGetProfiles"
         ]
       },
       "admin": {

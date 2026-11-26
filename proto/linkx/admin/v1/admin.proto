@@ -150,8 +150,8 @@ message GetConvResponse {
   string conv_id = 1;
   // 1=正常 2=已解散(与 conv.state 一致)。
   int32 state = 2;
-  // owner_uid 是**现在的**群主:conv 表没有 owner 列(migration 0005
-  // 删掉了),它从 conv_member.role=2 且 state=1 的行解析。
+  // owner_uid 是**现在的**群主:conv 表没有 owner 列,它从
+  // conv_member.role=2 且 state=1 的行解析。
   // 没有在群群主的会话(如单聊)为 0。
   int64 owner_uid = 3;
   int64 created_ts = 4;

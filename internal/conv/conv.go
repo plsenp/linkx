@@ -68,6 +68,29 @@ type MemberView struct {
 	Role        int16
 }
 
+// ConvInfo 是群的资料。只对群会话有意义:单聊不落 conv 表,没有资料。
+//
+// OwnerUID 来自 conv_member 里 role=2 的那一行,不是 conv 表 —— 群主只有
+// role 这一份真相(conv 表没有 owner 列,见 migrations/0003_conv.sql)。
+type ConvInfo struct {
+	ConvID       string
+	Name         string
+	Avatar       string
+	Announcement string
+	OwnerUID     int64
+	MemberCount  int32 // 当前在群人数,不含已退群/被踢
+	CreatedTS    int64
+}
+
+// Member 是群成员列表的一行。State 与 conv_member.state 一致。
+type Member struct {
+	UID        int64
+	Role       int16
+	State      int16
+	MutedUntil int64
+	JoinedTS   int64
+}
+
 // Active 表示该用户在会话里处于「在群」状态。
 func (v MemberView) Active() bool { return v.MemberState == MemberActive }
 

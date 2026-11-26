@@ -71,6 +71,9 @@ message CreateConvRequest {
   // conv_id 由调用方生成。群 id 不要用 "p:" 前缀,那会被当作单聊。
   string conv_id = 1;
   int64 owner_uid = 2;
+  // name 是群名。linkx 自己需要它:客户端要显示群名,而之前只有 conv_id。
+  // 老调用方传空串,客户端显示「群聊」兜底。
+  string name = 3;
 }
 
 message CreateConvResponse {}
@@ -145,6 +148,55 @@ message UnbanUserRequest {
 
 message UnbanUserResponse {}
 
+// ConvInfo 是群的资料。只对群会话有意义(单聊不落库,没有资料)。
+message ConvInfo {
+  string conv_id      = 1;
+  string name         = 2;
+  string avatar       = 3;
+  string announcement = 4;
+  int64  owner_uid    = 5;
+  int32  member_count = 6;
+  int64  created_ms   = 7;
+}
+
+// ConvMember 是群成员的一行。
+//
+// 与 admin.ListMembers 的区别:那个面向审计(含已退群/被踢的全部行),
+// 这个面向客户端展示(默认只返回在群成员,可用 include_left 打开)。
+message ConvMember {
+  int64  uid         = 1;
+  ConvRole role      = 2;
+  // state 与 conv_member.state 一致:1=在群 2=已退群 3=被踢。
+  int32  state       = 3;
+  int64  muted_until = 4;
+  int64  joined_ms   = 5;
+}
+
+message UpdateConvInfoRequest {
+  string conv_id = 1;
+  int64  actor_uid = 2;
+  // 三个 optional:只有给了的字段才会被修改。空串是合法值(清空公告),
+  // 所以不能用「空串表示不改」。
+  optional string name         = 3;
+  optional string avatar       = 4;
+  optional string announcement = 5;
+}
+
+message UpdateConvInfoResponse {}
+
+message ListMembersRequest {
+  string conv_id = 1;
+  // actor_uid 必须是在群成员(不在群里的人不该看到成员列表)。
+  int64  actor_uid = 2;
+  // include_left=true 时返回已退群/被踢的行(管理视角)。
+  bool   include_left = 3;
+}
+
+message ListMembersResponse {
+  repeated ConvMember members = 1;
+  ConvInfo info = 2;
+}
+
 // ConvService 是会话状态的写入口。它是这些状态的唯一写入方。
 //
 // 错误用 gRPC status codes,不用 oneof:调用方是内部服务,标准语义
@@ -165,4 +217,15 @@ service ConvService {
   rpc TransferOwner(TransferOwnerRequest) returns (TransferOwnerResponse);
   rpc BanUser(BanUserRequest) returns (BanUserResponse);
   rpc UnbanUser(UnbanUserRequest) returns (UnbanUserResponse);
+
+  // UpdateConvInfo 改群名/头像/公告。群主与管理员可改;改名会发一条
+  // conv_event,客户端据此刷新本地群资料。
+  rpc UpdateConvInfo(UpdateConvInfoRequest) returns (UpdateConvInfoResponse);
+
+  // ListMembers 列出群成员。actor_uid 必须是在群成员。
+  //
+  // 之前只有 AdminService.ListMembers,客户端拿不到成员列表 —— 而「群成员」
+  // 是任何 IM 客户端的必备视图。这里补的是面向用户的读接口,与 admin 的
+  // 审计视角分开(见 ConvMember 注释)。
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
 }

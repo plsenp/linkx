@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability sdk-go-test
+.PHONY: proto sqlc gen test build bench sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -42,3 +42,40 @@ sdk-portability:
 # Go 侧 SDK 是独立 module(proto/sdk 都在 root go.work 之外),必须 GOWORK=off。
 sdk-go-test:
 	cd sdk/go && GOWORK=off go test ./...
+
+# ---- C ABI / Dart / Flutter ----
+
+# 只跑 FFI crate(含 C ABI 冒烟测试:直接在 Rust 里声明 extern "C" 调用)。
+sdk-ffi-test:
+	cd sdk/rust && cargo test -p linkx-ffi
+
+# 头文件是手写的;用 C 编译器做一次独立语法/签名检查(不链接库)。
+CC ?= cc
+sdk-c-header:
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsyntax-only \
+		-I sdk/rust/bindings/c sdk/rust/bindings/c/compile_check.c
+	@echo "C header OK"
+
+# Dart 测试需要先产出 cdylib/staticlib;测试会从工作区向上找 target/debug。
+sdk-ffi-build:
+	cd sdk/rust && cargo build -p linkx-ffi
+
+DART ?= dart
+sdk-dart-test: sdk-ffi-build
+	cd sdk/dart && $(DART) test
+
+FLUTTER ?= flutter
+sdk-flutter-test:
+	cd sdk/flutter/linkx_demo && $(FLUTTER) test
+
+# Android arm64 的 C ABI 交叉编译(release;产物复制到示例的 jniLibs)。
+# 前置:rustup target add aarch64-linux-android + Android NDK。
+sdk-android-native:
+	cd sdk/flutter/linkx_demo && ./tool/build_android_native.sh
+
+# 真机 integration test 需要:本机 e2e 网关 + adb reverse tcp:8080 tcp:8080。
+# make sdk-android-test ANDROID_DEVICE=<adb-serial>
+ANDROID_DEVICE ?=
+sdk-android-test:
+	@test -n "$(ANDROID_DEVICE)" || { echo "请指定 ANDROID_DEVICE=\$$(adb devices | ...)"; exit 1; }
+	cd sdk/flutter/linkx_demo && $(FLUTTER) test integration_test -d $(ANDROID_DEVICE)

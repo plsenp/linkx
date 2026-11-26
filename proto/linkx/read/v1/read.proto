@@ -85,6 +85,14 @@ message Dialog {
   // 接口带回来的,一个是本地存的),减出来的负数或虚高的数都需要额外
   // 判断。服务端只有一份数据,算得准。
   int64 unread = 4;
+
+  // ---- 群资料(2026-11-26 追加)----
+  // 客户端会话列表要显示群名/头像;以前只能拿到 conv_id。
+  // 单聊不落库,不会出现在 Dialogs 里,这些字段对它无意义。
+  string name         = 5;
+  string avatar       = 6;
+  int32  member_count = 7;
+  int64  owner_uid    = 8;
 }
 
 message ListDialogsRequest {

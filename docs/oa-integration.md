@@ -404,7 +404,7 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 | 文件 | 改动 |
 |---|---|
 | `internal/conv/service.go` | `SyncConvMembers`:权限(owner/admin)、revision 校验、差集、批量调用 store |
-| `internal/conv/store.go` + `conv/queries/conv.sql` | 批量 upsert/软删(`unnest`)、`SyncRevision` 持久化(需要新表或 `conv.sync_revision` 列 + migration 0013) |
+| `internal/conv/store.go` + `conv/queries/conv.sql` | 批量 upsert/软删(`unnest`)、`SyncRevision` 持久化(需要新表或 `conv.sync_revision` 列 + 下一号 migration) |
 | `internal/conv/relay.go` | `silent` 模式下跳过 outbox(或写一条 MEMBERS_SYNCED) |
 | `internal/clients/convclient/client.go` | 透传 `SyncConvMembers` |
 
@@ -416,7 +416,7 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 | `internal/wire/config.go` | 新配置项:`card_action_timeout`、`webhook.*`、`quota.*`(两个入口进程共用) |
 | `cmd/gateway/main.go` | `Cards` 依赖、`card_timeout` |
 | `cmd/*/config.example.json` | 补新配置块 |
-| `migrations/0013_conv_sync_revision.sql`(新) | 仅当 `SyncConvMembers` 需要持久化 revision 时 |
+| 下一号 `migrations/00NN_conv_sync_revision.sql`(新) | 仅当 `SyncConvMembers` 需要持久化 revision 时 |
 
 ### 6.7 客户端 SDK 文档
 
@@ -463,7 +463,7 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 |---|---|---|
 | 2a | 协议冻结 + proto 生成 + `UpdateCardState`(状态下行,客户端折叠)+ 指标 | 3–4 天 |
 | 2b | `CMD_CARD_ACTION` + `internal/webhook` + 幂等/限流 + 错误映射 | 4–5 天 |
-| 2c | `SyncConvMembers`(批量 + silent + revision)+ migration 0013 | 3–4 天 |
+| 2c | `SyncConvMembers`(批量 + silent + revision)+ 下一号 migration | 3–4 天 |
 | 2d | webhook 异步事件/ERP 复用(阶段三) | 5 天 |
 
 依赖顺序:2a 可独立上线(OA 先能更新卡片状态);2b 需要 OA 回调契约就绪;2c 可并行。

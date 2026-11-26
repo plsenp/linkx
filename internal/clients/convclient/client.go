@@ -46,3 +46,11 @@ func (c *Client) RemoveMember(ctx context.Context, req *convv1.RemoveMemberReque
 func (c *Client) DissolveConv(ctx context.Context, req *convv1.DissolveConvRequest) (*convv1.DissolveConvResponse, error) {
 	return c.svc.DissolveConv(ctx, req)
 }
+
+func (c *Client) UpdateConvInfo(ctx context.Context, req *convv1.UpdateConvInfoRequest) (*convv1.UpdateConvInfoResponse, error) {
+	return c.svc.UpdateConvInfo(ctx, req)
+}
+
+func (c *Client) ListMembers(ctx context.Context, req *convv1.ListMembersRequest) (*convv1.ListMembersResponse, error) {
+	return c.svc.ListMembers(ctx, req)
+}

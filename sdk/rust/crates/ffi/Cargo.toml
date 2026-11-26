@@ -12,6 +12,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 linkx-core.workspace = true
 linkx-native = { path = "../native" }
 uniffi = { version = "0.29", features = ["cli"] }
+# 仅用于 C ABI 的 `linkx_client_new_with_config`(TLS/代理配置 JSON)。
+# 控制面与业务载荷仍然是字节协议,不在这里做业务模型。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [[bin]]
 name = "uniffi-bindgen"

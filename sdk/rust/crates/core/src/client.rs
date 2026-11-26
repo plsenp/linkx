@@ -6,6 +6,7 @@
 //!
 //! 这样 native 与 wasm 壳都不需要理解"什么时候发 AUTH/补拉/重发"。
 
+use crate::control;
 use crate::model::{Effect, Kind, Record};
 use crate::proto;
 use crate::session::{self, CloseReason, Session, SessionConfig, State, TimerId};
@@ -23,6 +24,22 @@ const CMD_PUSH: u16 = 8;
 const CMD_KICK: u16 = 9;
 const CMD_HISTORY: u16 = 10;
 const CMD_HISTORY_RESULT: u16 = 11;
+const CMD_HISTORY_EXPORT_CREATE: u16 = 12;
+const CMD_HISTORY_EXPORT_CREATE_RESULT: u16 = 13;
+const CMD_HISTORY_EXPORT_GET: u16 = 14;
+const CMD_HISTORY_EXPORT_GET_RESULT: u16 = 15;
+const CMD_READ: u16 = 18;
+const CMD_READ_ACK: u16 = 19;
+const CMD_READ_QUERY: u16 = 20;
+const CMD_READ_QUERY_RESULT: u16 = 21;
+const CMD_DIALOGS: u16 = 22;
+const CMD_DIALOGS_RESULT: u16 = 23;
+const CMD_CONV_OP: u16 = 24;
+const CMD_CONV_OP_RESULT: u16 = 25;
+const CMD_CONV_MEMBERS: u16 = 26;
+const CMD_CONV_MEMBERS_RESULT: u16 = 27;
+const CMD_PROFILES: u16 = 28;
+const CMD_PROFILES_RESULT: u16 = 29;
 
 /// 历史方向:FORWARD = 2(见 proto/linkx/history/v1/history.proto)。
 const DIRECTION_FORWARD: i32 = 2;
@@ -76,6 +93,46 @@ pub enum ClientEvent {
     Fatal { reason: String },
     /// 已发起补拉(适配层不需要处理,仅可观测)。
     HistoryRequested { conv: String, from_seq: i64 },
+
+    // ---- 宿主主动查询/操作的结果(2026-11-26 追加) ----
+    /// 主动拉取的历史页(不推进 Sync 游标)。
+    HistoryPage {
+        req_id: u32,
+        conv: String,
+        records: Vec<Record>,
+        has_more: bool,
+        older: i32,
+    },
+    /// 已读上报结果:last_seq 是落库后的位置,可能比请求大。
+    ReadAcked { conv: String, last_seq: i64 },
+    ReadQueryResult { reads: Vec<proto::ReadState> },
+    DialogsPage { dialogs: Vec<proto::Dialog> },
+    ConvOpDone { req_id: u32, ok: bool },
+    MembersPage {
+        req_id: u32,
+        members: Vec<proto::ConvMember>,
+        info: Option<proto::ConvInfo>,
+    },
+    ProfilesPage { req_id: u32, profiles: Vec<proto::Profile> },
+    /// 冷数据导出结果:payload 是网关原样的结果字节,SDK 不解析。
+    ExportResult { req_id: u32, ok: bool, payload: Vec<u8> },
+}
+
+/// 一条在途请求(用连接内 seq 关联响应)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReqInflight {
+    kind: ReqKind,
+    req_id: u32,
+    conv: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReqKind {
+    History,
+    ExportCreate,
+    ExportGet,
+    Members,
+    Profiles,
 }
 
 /// 一次调用的结果(动作 + 事件)。
@@ -102,6 +159,8 @@ pub struct Client {
     conn_seq: u32,
     /// 在途补拉的 连接内 seq -> conv(历史应答没有 conv 字段,只能按请求关联)。
     history_inflight: std::collections::HashMap<u32, String>,
+    /// 宿主主动请求的在途表(历史页/导出/成员/资料)。
+    req_inflight: std::collections::HashMap<u32, ReqInflight>,
 }
 
 impl Client {
@@ -114,6 +173,7 @@ impl Client {
             inbuf: Vec::new(),
             conn_seq: 0,
             history_inflight: std::collections::HashMap::new(),
+            req_inflight: std::collections::HashMap::new(),
             cfg,
         }
     }
@@ -205,6 +265,215 @@ impl Client {
         out
     }
 
+    // ---- 宿主主动查询/操作(2026-11-26 追加) ----
+
+    fn not_ready() -> Outcome {
+        Outcome {
+            cmds: Vec::new(),
+            events: vec![ClientEvent::Error {
+                code: 0,
+                msg: "客户端未就绪,请求未发送".into(),
+            }],
+        }
+    }
+
+    fn send_now(&mut self, cmd: u16, payload: Vec<u8>) -> (u32, Outcome) {
+        let seq = self.next_conn_seq();
+        let out = Outcome {
+            cmds: vec![ClientCmd::SendFrame(self.frame(cmd, seq, payload))],
+            events: Vec::new(),
+        };
+        (seq, out)
+    }
+
+    /// 主动拉一段历史。direction 与 gateway 一致(1=BACKWARD, 2=FORWARD)。
+    pub fn history(
+        &mut self,
+        conv: &str,
+        direction: i32,
+        seq: i64,
+        limit: i32,
+        req_id: u32,
+    ) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::HistoryRequest {
+            conv: conv.to_owned(),
+            direction,
+            seq,
+            limit,
+        }
+        .encode();
+        let (conn, out) = self.send_now(CMD_HISTORY, payload);
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::History,
+                req_id,
+                conv: conv.to_owned(),
+            },
+        );
+        out
+    }
+
+    /// 上报已读位置(幂等、只前进)。
+    pub fn mark_read(&mut self, conv: &str, seq: i64) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ReadRequest {
+            conv: conv.to_owned(),
+            seq,
+        }
+        .encode();
+        self.send_now(CMD_READ, payload).1
+    }
+
+    /// 查某个会话里若干 uid 的已读位置。
+    pub fn read_query(&mut self, conv: &str, uids: Vec<i64>) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ReadQuery {
+            conv: conv.to_owned(),
+            uids,
+        }
+        .encode();
+        self.send_now(CMD_READ_QUERY, payload).1
+    }
+
+    /// 拉群会话列表(只含群,单聊由宿主本地维护)。
+    pub fn dialogs(&mut self) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        self.send_now(CMD_DIALOGS, Vec::new()).1
+    }
+
+    /// 群管理操作。op 是 gateway ConvOpRequest 的原始字节。
+    pub fn conv_op(&mut self, op: Vec<u8>) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        self.send_now(CMD_CONV_OP, op).1
+    }
+
+    /// 拉群成员列表。
+    pub fn members(&mut self, conv: &str, include_left: bool, req_id: u32) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ConvMembersRequest {
+            conv: conv.to_owned(),
+            include_left,
+        }
+        .encode();
+        let (conn, out) = self.send_now(CMD_CONV_MEMBERS, payload);
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::Members,
+                req_id,
+                conv: conv.to_owned(),
+            },
+        );
+        out
+    }
+
+    /// 批量取用户资料。
+    pub fn profiles(&mut self, uids: Vec<i64>, req_id: u32) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ProfilesRequest { uids }.encode();
+        let (conn, out) = self.send_now(CMD_PROFILES, payload);
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::Profiles,
+                req_id,
+                conv: String::new(),
+            },
+        );
+        out
+    }
+
+    /// 建冷数据导出任务。
+    pub fn export_create(
+        &mut self,
+        conv: &str,
+        direction: i32,
+        seq: i64,
+        limit: i32,
+        req_id: u32,
+    ) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ExportCreateRequest {
+            conv: conv.to_owned(),
+            direction,
+            seq,
+            limit,
+        }
+        .encode();
+        let (conn, out) = self.send_now(CMD_HISTORY_EXPORT_CREATE, payload);
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::ExportCreate,
+                req_id,
+                conv: conv.to_owned(),
+            },
+        );
+        out
+    }
+
+    /// 轮询冷数据导出任务。
+    pub fn export_get(&mut self, task_id: &str, req_id: u32) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        let payload = proto::ExportGetRequest {
+            task_id: task_id.to_owned(),
+        }
+        .encode();
+        let (conn, out) = self.send_now(CMD_HISTORY_EXPORT_GET, payload);
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::ExportGet,
+                req_id,
+                conv: String::new(),
+            },
+        );
+        out
+    }
+
+    /// 启动时回灌同步状态。必须在 Connect 之前调用一次。
+    pub fn sync_state_loaded(
+        &mut self,
+        cursors: Vec<control::ConvCursor>,
+        tombstones: Vec<control::Tombstone>,
+        pending: Vec<control::PendingSendState>,
+    ) -> Outcome {
+        for c in cursors {
+            self.sync.restore_cursor(&c.conv, c.last_seq, c.max_seq);
+        }
+        for t in tombstones {
+            self.sync.restore_tombstone(&t.conv, t.target_seq);
+        }
+        for p in pending {
+            self.sync.restore_pending(crate::model::PendingSend {
+                cmid: p.cmid,
+                conv: p.conv,
+                payload: p.content,
+            });
+        }
+        Outcome::default()
+    }
+
     /// 喂入从 socket 读到的字节(可能包含多个帧,也可能只有半帧)。
     pub fn on_data(&mut self, bytes: &[u8]) -> Outcome {
         self.inbuf.extend_from_slice(bytes);
@@ -288,7 +557,32 @@ impl Client {
             CMD_HISTORY_RESULT => {
                 match proto::HistoryResult::decode(&frame.payload) {
                     Ok(result) => {
-                        if let Some(conv) = self.history_inflight.remove(&frame.seq) {
+                        // 同一条 CMD_HISTORY 有两个来源:宿主主动拉(要 req_id 回给宿主)
+                        // 与内核缺口补拉(喂给 Sync)。先查宿主表,再查内部表。
+                        if let Some(req) = self.req_inflight.remove(&frame.seq) {
+                            if req.kind == ReqKind::History {
+                                let records = result
+                                    .msgs
+                                    .into_iter()
+                                    .map(|m| Record {
+                                        conv: req.conv.clone(),
+                                        seq: m.seq,
+                                        ts: m.ts,
+                                        sender: m.sender,
+                                        kind: Kind::from_wire(&m.kind),
+                                        cmid: String::new(),
+                                        payload: m.body,
+                                    })
+                                    .collect();
+                                out.events.push(ClientEvent::HistoryPage {
+                                    req_id: req.req_id,
+                                    conv: req.conv,
+                                    records,
+                                    has_more: result.has_more,
+                                    older: result.older,
+                                });
+                            }
+                        } else if let Some(conv) = self.history_inflight.remove(&frame.seq) {
                             let records = result
                                 .msgs
                                 .into_iter()
@@ -310,6 +604,70 @@ impl Client {
                 }
             }
             CMD_PONG => {}
+            CMD_READ_ACK => match proto::ReadAck::decode(&frame.payload) {
+                Ok(ack) => out.events.push(ClientEvent::ReadAcked {
+                    conv: ack.conv,
+                    last_seq: ack.last_seq,
+                }),
+                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+            },
+            CMD_READ_QUERY_RESULT => match proto::ReadQueryResult::decode(&frame.payload) {
+                Ok(rs) => out.events.push(ClientEvent::ReadQueryResult { reads: rs.reads }),
+                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+            },
+            CMD_DIALOGS_RESULT => match proto::DialogsResult::decode(&frame.payload) {
+                Ok(d) => out.events.push(ClientEvent::DialogsPage { dialogs: d.dialogs }),
+                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+            },
+            CMD_CONV_OP_RESULT => {
+                let req_id = self
+                    .req_inflight
+                    .remove(&frame.seq)
+                    .map(|r| r.req_id)
+                    .unwrap_or(0);
+                out.events.push(ClientEvent::ConvOpDone { req_id, ok: true });
+            }
+            CMD_CONV_MEMBERS_RESULT => match proto::ConvMembersResult::decode(&frame.payload) {
+                Ok(m) => {
+                    let req_id = self
+                        .req_inflight
+                        .remove(&frame.seq)
+                        .map(|r| r.req_id)
+                        .unwrap_or(0);
+                    out.events.push(ClientEvent::MembersPage {
+                        req_id,
+                        members: m.members,
+                        info: m.info,
+                    });
+                }
+                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+            },
+            CMD_PROFILES_RESULT => match proto::ProfilesResult::decode(&frame.payload) {
+                Ok(p) => {
+                    let req_id = self
+                        .req_inflight
+                        .remove(&frame.seq)
+                        .map(|r| r.req_id)
+                        .unwrap_or(0);
+                    out.events.push(ClientEvent::ProfilesPage {
+                        req_id,
+                        profiles: p.profiles,
+                    });
+                }
+                Err(err) => out.events.push(ClientEvent::Error { code: 0, msg: err.to_string() }),
+            },
+            CMD_HISTORY_EXPORT_CREATE_RESULT | CMD_HISTORY_EXPORT_GET_RESULT => {
+                let req_id = self
+                    .req_inflight
+                    .remove(&frame.seq)
+                    .map(|r| r.req_id)
+                    .unwrap_or(0);
+                out.events.push(ClientEvent::ExportResult {
+                    req_id,
+                    ok: true,
+                    payload: frame.payload.clone(),
+                });
+            }
             // 未知 Cmd 必须忽略:服务端加命令不应强制客户端升级。
             _ => {}
         }
@@ -374,13 +732,16 @@ impl Client {
                     from_seq,
                     limit,
                 } => {
-                    let Some(uid) = self.session.uid() else { continue };
+                    // gRPC HistoryService 需要 uid,但网关的 CMD_HISTORY 请求
+                    // 由网关从连接取 uid;这里只填网关 HistoryRequest 的字段。
+                    if self.session.uid().is_none() {
+                        continue;
+                    }
                     out.events.push(ClientEvent::HistoryRequested {
                         conv: conv.clone(),
                         from_seq,
                     });
                     let payload = proto::HistoryRequest {
-                        uid,
                         conv: conv.clone(),
                         direction: DIRECTION_FORWARD,
                         seq: from_seq,

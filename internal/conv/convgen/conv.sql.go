@@ -7,6 +7,8 @@ package convgen
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const addMember = `-- name: AddMember :exec
@@ -65,19 +67,23 @@ func (q *Queries) BanUser(ctx context.Context, arg BanUserParams) error {
 }
 
 const createConv = `-- name: CreateConv :execrows
-INSERT INTO conv (conv_id, state, created_ts)
-VALUES ($1, 1, $2)
+INSERT INTO conv (conv_id, state, name, created_ts)
+VALUES ($1, 1, $2, $3)
 ON CONFLICT (conv_id) DO NOTHING
 `
 
 type CreateConvParams struct {
 	ConvID    string
+	Name      string
 	CreatedTs int64
 }
 
 // 已存在时不覆盖:重复建群返回 0 行,由调用方决定报错还是忽略。
+//
+// name 允许空串(老调用方建群不带名字):客户端对空串显示「群聊」兜底。
+// 「没设」和「设成空」在库里是同一个值,不需要额外区分。
 func (q *Queries) CreateConv(ctx context.Context, arg CreateConvParams) (int64, error) {
-	result, err := q.db.Exec(ctx, createConv, arg.ConvID, arg.CreatedTs)
+	result, err := q.db.Exec(ctx, createConv, arg.ConvID, arg.Name, arg.CreatedTs)
 	if err != nil {
 		return 0, err
 	}
@@ -121,6 +127,58 @@ func (q *Queries) IsBanned(ctx context.Context, arg IsBannedParams) (bool, error
 	return banned, err
 }
 
+const listMembers = `-- name: ListMembers :many
+SELECT uid, role, state, muted_until, joined_ts
+FROM conv_member
+WHERE conv_id = $1
+  AND ($2::bool OR state = 1)
+ORDER BY role DESC, joined_ts, uid
+`
+
+type ListMembersParams struct {
+	ConvID      string
+	IncludeLeft bool
+}
+
+type ListMembersRow struct {
+	Uid        int64
+	Role       int16
+	State      int16
+	MutedUntil int64
+	JoinedTs   int64
+}
+
+// 群成员列表。include_left=false 只返回在群的人(客户端展示);
+// true 返回已退群/被踢的行(管理视角,审计完整版本见 admin.ListMembers)。
+//
+// 排序:群主/管理员在前,同级按入群时间、uid。顺序写进 SQL 而不是调用方 ——
+// 客户端直接按返回顺序渲染,把「群主在第一行」变成服务端契约。
+func (q *Queries) ListMembers(ctx context.Context, arg ListMembersParams) ([]ListMembersRow, error) {
+	rows, err := q.db.Query(ctx, listMembers, arg.ConvID, arg.IncludeLeft)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMembersRow{}
+	for rows.Next() {
+		var i ListMembersRow
+		if err := rows.Scan(
+			&i.Uid,
+			&i.Role,
+			&i.State,
+			&i.MutedUntil,
+			&i.JoinedTs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const loadActiveMembers = `-- name: LoadActiveMembers :many
 SELECT uid
 FROM conv_member
@@ -153,6 +211,59 @@ func (q *Queries) LoadActiveMembers(ctx context.Context, convID string) ([]int64
 		return nil, err
 	}
 	return items, nil
+}
+
+const loadConvInfo = `-- name: LoadConvInfo :one
+
+SELECT
+    c.conv_id,
+    c.name,
+    c.avatar,
+    c.announcement,
+    c.created_ts,
+    (SELECT count(*)::int
+       FROM conv_member m
+      WHERE m.conv_id = c.conv_id AND m.state = 1) AS member_count,
+    COALESCE((SELECT m.uid
+                FROM conv_member m
+               WHERE m.conv_id = c.conv_id AND m.role = 2 AND m.state = 1), 0)::bigint AS owner_uid
+FROM conv c
+WHERE c.conv_id = $1
+`
+
+type LoadConvInfoRow struct {
+	ConvID       string
+	Name         string
+	Avatar       string
+	Announcement string
+	CreatedTs    int64
+	MemberCount  int32
+	OwnerUid     int64
+}
+
+// ---- 群资料 ----
+//
+// 资料(名称/头像/公告)存在 conv 表上;群主从 conv_member.role=2 取。
+// conv 表**没有** owner_uid 列 —— 它从一开始就不存在,群主只留 role 这一份
+// 真相,否则转让时要同时改两处,漏一处就会有两个答案。
+// 群资料 + 当前在群人数。
+//
+// member_count 只算 state=1:退群/被踢的行留着做审计,但「群里 N 人」不能
+// 把它们算进去。用标量子查询而不是 join + GROUP BY:资料只有一行,一次
+// 主键查询 + 两次索引扫描比聚合整张成员表便宜。
+func (q *Queries) LoadConvInfo(ctx context.Context, convID string) (LoadConvInfoRow, error) {
+	row := q.db.QueryRow(ctx, loadConvInfo, convID)
+	var i LoadConvInfoRow
+	err := row.Scan(
+		&i.ConvID,
+		&i.Name,
+		&i.Avatar,
+		&i.Announcement,
+		&i.CreatedTs,
+		&i.MemberCount,
+		&i.OwnerUid,
+	)
+	return i, err
 }
 
 const loadMemberView = `-- name: LoadMemberView :one
@@ -282,6 +393,41 @@ DELETE FROM user_ban WHERE uid = $1
 
 func (q *Queries) UnbanUser(ctx context.Context, uid int64) (int64, error) {
 	result, err := q.db.Exec(ctx, unbanUser, uid)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateConvInfo = `-- name: UpdateConvInfo :execrows
+UPDATE conv
+SET name         = COALESCE($1::text, name),
+    avatar       = COALESCE($2::text, avatar),
+    announcement = COALESCE($3::text, announcement)
+WHERE conv_id = $4 AND state = 1
+`
+
+type UpdateConvInfoParams struct {
+	Name         pgtype.Text
+	Avatar       pgtype.Text
+	Announcement pgtype.Text
+	ConvID       string
+}
+
+// 部分更新:三个字段各自可为 NULL,表示「这次不改它」。
+//
+// 不能用「空串表示不改」:清空公告就是写空串,「不改」和「改成空」必须能
+// 区分,所以用 sqlc.narg 让 NULL 承载「这次不动这个字段」。
+//
+// 只对正常状态的会话生效:已解散的群改资料没有意义。返回 0 行说明群已经
+// 不在正常状态(或被并发解散),由调用方判断。
+func (q *Queries) UpdateConvInfo(ctx context.Context, arg UpdateConvInfoParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateConvInfo,
+		arg.Name,
+		arg.Avatar,
+		arg.Announcement,
+		arg.ConvID,
+	)
 	if err != nil {
 		return 0, err
 	}

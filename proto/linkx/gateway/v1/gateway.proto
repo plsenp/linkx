@@ -25,6 +25,12 @@ import "linkx/read/v1/read.proto";
 // 渲染缺字段 —— 那种错在编译期和服务端日志里都看不出来。
 import "linkx/history/v1/history.proto";
 
+// 群资料/群成员与 ConvService 共用同一份定义(理由同上)。
+import "linkx/conv/v1/conv.proto";
+
+// 用户资料与 ProfileService 共用同一份定义。
+import "linkx/profile/v1/profile.proto";
+
 // Cmd 是帧头命令字。线上宽度 1 字节(LengthField Codec 的 CmdSize=1),
 // 所以取值上限 255。0 保留给"未指定",不能用作真实命令。
 enum Cmd {
@@ -68,6 +74,13 @@ enum Cmd {
   // Send」不同,那里是同一字段 Content/Revoke 二义,这里是显式分支。
   CMD_CONV_OP = 24;        // C→S ConvOpRequest
   CMD_CONV_OP_RESULT = 25; // S→C ConvOpResult
+  // 群成员列表。单独一对命令而不是塞进 CONV_OP:CONV_OP 的每个分支都是
+  // 写操作,响应统一只有成功/失败;成员列表是读,要带数据回来。
+  CMD_CONV_MEMBERS = 26;        // C→S ConvMembersRequest
+  CMD_CONV_MEMBERS_RESULT = 27; // S→C ConvMembersResult
+  // 用户资料批量查询。客户端本地缓存缺哪些 uid 就一次问一批。
+  CMD_PROFILES = 28;        // C→S ProfilesRequest
+  CMD_PROFILES_RESULT = 29; // S→C ProfilesResult
 }
 
 // ErrorCode 是 Error.code。用枚举而不是字符串:线上更小,且客户端可以
@@ -316,7 +329,20 @@ message ConvOpRequest {
     ConvOpAdd add = 2;
     ConvOpRemove remove = 3;
     ConvOpDissolve dissolve = 4;
+    // 8 是下一个空位(5-7 留给 mute/set_role/transfer,与 ConvService 对齐)。
+    ConvOpUpdateInfo update_info = 8;
   }
+}
+
+// ConvOpUpdateInfo 改群名/头像/公告。
+//
+// 三个 optional:没给的不改。空串是合法值(清空公告),所以不能拿空串当
+// 「不修改」—— 那会让"清空群公告"变成"什么都不做"。
+message ConvOpUpdateInfo {
+  string conv = 1;
+  optional string name         = 2;
+  optional string avatar       = 3;
+  optional string announcement = 4;
 }
 
 // ConvOpCreate 建群。操作者是群主。
@@ -360,3 +386,24 @@ message ConvOpDissolve {
 // 失败时网关回 Error 帧而不是 Result:与 CMD_READ 相同,这条连接上的
 // 请求-响应靠帧头 Seq 关联。
 message ConvOpResult {}
+
+// ConvMembersRequest 拉群成员列表。uid 由网关从连接取。
+message ConvMembersRequest {
+  string conv = 1;
+  // include_left=true 时返回已退群/被踢的行(客户端一般不需要)。
+  bool include_left = 2;
+}
+
+message ConvMembersResult {
+  repeated linkx.conv.v1.ConvMember members = 1;
+  linkx.conv.v1.ConvInfo info = 2;
+}
+
+// ProfilesRequest 批量取用户资料。一次最多 200 个 uid,超出按上限截断。
+message ProfilesRequest {
+  repeated int64 uids = 1;
+}
+
+message ProfilesResult {
+  repeated linkx.profile.v1.Profile profiles = 1;
+}

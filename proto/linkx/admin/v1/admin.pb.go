@@ -730,8 +730,8 @@ type GetConvResponse struct {
 	ConvId string                 `protobuf:"bytes,1,opt,name=conv_id,json=convId,proto3" json:"conv_id,omitempty"`
 	// 1=正常 2=已解散(与 conv.state 一致)。
 	State int32 `protobuf:"varint,2,opt,name=state,proto3" json:"state,omitempty"`
-	// owner_uid 是**现在的**群主:conv 表没有 owner 列(migration 0005
-	// 删掉了),它从 conv_member.role=2 且 state=1 的行解析。
+	// owner_uid 是**现在的**群主:conv 表没有 owner 列,它从
+	// conv_member.role=2 且 state=1 的行解析。
 	// 没有在群群主的会话(如单聊)为 0。
 	OwnerUid  int64 `protobuf:"varint,3,opt,name=owner_uid,json=ownerUid,proto3" json:"owner_uid,omitempty"`
 	CreatedTs int64 `protobuf:"varint,4,opt,name=created_ts,json=createdTs,proto3" json:"created_ts,omitempty"`

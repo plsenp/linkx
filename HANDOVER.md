@@ -53,6 +53,7 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | `pusher/` + `pushclient/` | 可用 | — |
 | `bizevent/`（业务消费组） | 可用 | — |
 | `cmd/*` | 可用 | — |
+| `sdk/rust` + `sdk/dart` + `sdk/flutter` | 可用 | C ABI/Dart 包/Android 真机已联调;iOS/macOS 构建、AAR/XCFramework、isolate pump 未做 |
 | `e2e/` | 可用 | 手工跑，没进 CI |
 
 两条概括：
@@ -456,10 +457,11 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    Redis CPU 持续超 60% 且分片已到运维上限，三条任一成立。
    另：SDK 的游标补拉契约（`last_seq` + `List(FORWARD)`）不属于任何一档，
    它是推送语义本身的一部分，建议单独排期。
-4. ~~**`internal/adminclient` 对仓库外不可用**~~ → **已实现**：管理客户端已移到
-   `sdk/go/adminclient`（import `github.com/plsenp/linkx/sdk/adminclient`），
-   管理后台 BFF 作为独立仓库/独立进程也能用。凭据边界不变：独立端口 +
-   `x-admin-token` + fail-closed。
+4. **`internal/adminclient` 对仓库外不可用**。它被 `docs/sdk.md` 写成
+   “管理后台 BFF 可用”，但 BFF 若是独立仓库，Go 的 `internal/` 规则不允许
+   import；当前仓内也没有任何调用方（是“文档承诺了、代码用不上”的空档）。
+   两种收敛方式：把它移到 `sdk/go/adminclient`（sdk 已独立成 module），
+   或者明确只有本仓库内的进程能用、同步改文档。
 
 5. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
    整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。

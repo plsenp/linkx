@@ -20,4 +20,7 @@ linkx-core = { path = "crates/core" }
 lto = true
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# C ABI 的每个导出入口都会 catch_unwind 并转成错误码;panic=abort 会让
+# catch_unwind 失效,所以 release 也保留 unwind。FFI 边界本身仍不允许
+# panic 穿过(见 crates/ffi/src/c_abi.rs)。
+panic = "unwind"

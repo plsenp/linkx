@@ -44,7 +44,7 @@ func TestOutboxWrittenWithState(t *testing.T) {
 	h := newHarness(t)
 	const g = "g:ob"
 
-	if err := h.st.CreateConv(ctx, g, 1); err != nil {
+	if err := h.st.CreateConv(ctx, g, "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// 建群不写事件:组里只有 owner,没有别人的时间线需要通知。
@@ -129,7 +129,7 @@ func TestStateRollsBackWhenOutboxFails(t *testing.T) {
 	h := newHarness(t)
 	const g = "g:rb"
 
-	if err := h.st.CreateConv(ctx, g, 1); err != nil {
+	if err := h.st.CreateConv(ctx, g, "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 
@@ -161,7 +161,7 @@ func TestBanDoesNotWriteOutbox(t *testing.T) {
 	h := newHarness(t)
 	const g = "g:ban"
 
-	if err := h.st.CreateConv(ctx, g, 1); err != nil {
+	if err := h.st.CreateConv(ctx, g, "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	before := countOutbox(t, h, g)
@@ -184,7 +184,7 @@ func TestOutboxMarkSentRemovesFromQueue(t *testing.T) {
 	h := newHarness(t)
 	const g = "g:q"
 
-	if err := h.st.CreateConv(ctx, g, 1); err != nil {
+	if err := h.st.CreateConv(ctx, g, "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := h.st.AddMember(ctx, g, 1, 2); err != nil {
@@ -217,7 +217,7 @@ func TestOutboxPrune(t *testing.T) {
 	h := newHarness(t)
 	const g = "g:prune"
 
-	if err := h.st.CreateConv(ctx, g, 1); err != nil {
+	if err := h.st.CreateConv(ctx, g, "", 1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := h.st.AddMember(ctx, g, 1, 2); err != nil {

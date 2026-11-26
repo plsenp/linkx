@@ -1,6 +1,6 @@
 package read_test
 
-// 集成测试:单调性、clamp、未读数。
+// 集成测试:单调性、clamp、未读数,以及会话列表里的群资料。
 // 没有 PG_TEST_DSN 时跳过。
 //
 // 这一层用真 PG 而不是 fake:三条要验的语义(GREATEST、clamp、LEFT JOIN
@@ -14,10 +14,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/read"
 )
 
 // schema 要按顺序建:read 的查询 join 了 conv / conv_member / conv_seq。
+// conv 的群资料列(name/avatar/announcement)在 0003 建表里,ListDialogs 要读它们。
 var schemaDDL = []string{
 	"../../migrations/0001_init.sql",
 	"../../migrations/0003_conv.sql",
@@ -103,11 +105,16 @@ func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 // seedGroup 建一个群,把 uids 加进去,并把会话推到 lastSeq。
 func seedGroup(t *testing.T, pool *pgxpool.Pool, convID string, lastSeq int64, uids ...int64) {
 	t.Helper()
-	exec(t, pool, `INSERT INTO conv (conv_id, state, owner_uid, created_ts) VALUES ($1, 1, $2, 1)`,
-		convID, uids[0])
-	for _, u := range uids {
+	exec(t, pool, `INSERT INTO conv (conv_id, state, created_ts) VALUES ($1, 1, 1)`, convID)
+	for i, u := range uids {
+		// 第一个成员当群主:conv 表没有 owner_uid,群主只存在 conv_member.role=2,
+		// 唯一索引保证每个会话最多一个在群群主。
+		role := 0
+		if i == 0 {
+			role = 2
+		}
 		exec(t, pool, `INSERT INTO conv_member (conv_id, uid, role, state, muted_until, joined_ts)
-			VALUES ($1, $2, 0, 1, 0, 1)`, convID, u)
+			VALUES ($1, $2, $3, 1, 0, 1)`, convID, u, role)
 	}
 	if lastSeq > 0 {
 		exec(t, pool, `INSERT INTO conv_seq (conv_id, last_seq) VALUES ($1, $2)`, convID, lastSeq)
@@ -338,5 +345,97 @@ func TestListDialogsSkipsLeftAndDissolved(t *testing.T) {
 	}
 	if len(ds) != 1 || ds[0].Conv != "g:ok" {
 		t.Fatalf("dialogs = %+v, want 只有 g:ok", ds)
+	}
+}
+
+// 群资料(名称/头像/人数/群主)必须跟着会话列表一次带出来。
+//
+// 走生产路径而不是手写 INSERT:conv.Store.CreateConv 负责把 name 落库,
+// read.Store.ListDialogs 负责把它 join 出来。这条测试是这两个包的接缝 ——
+// 单独测任何一边都看不出「建群时名字丢了」。
+func TestListDialogsIncludesConvProfile(t *testing.T) {
+	pool := testPool(t)
+	cs := conv.NewStore(pool)
+	rs := read.NewStore(pool)
+	ctx := context.Background()
+
+	const (
+		convID = "g:profile"
+		owner  = int64(2001)
+		name   = "研发一组"
+	)
+	if err := cs.CreateConv(ctx, convID, name, owner); err != nil {
+		t.Fatalf("create conv: %v", err)
+	}
+	// 两个普通成员。用 SQL 直接插:conv.Store.AddMember 会写 outbox,
+	// 而 read 的测试 schema 不建 outbox 表(它不属于这个包)。
+	exec(t, pool, `INSERT INTO conv_member (conv_id, uid, role, state, muted_until, joined_ts)
+		VALUES ($1, 2002, 0, 1, 0, 1), ($1, 2003, 0, 1, 0, 1)`, convID)
+	avatar := "https://cdn.example/avatar/g1.png"
+	if changed, err := cs.UpdateConvInfo(ctx, convID, nil, &avatar, nil); err != nil || !changed {
+		t.Fatalf("update avatar: changed=%v err=%v", changed, err)
+	}
+
+	ds, err := rs.ListDialogs(ctx, owner)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(ds) != 1 {
+		t.Fatalf("dialogs = %+v, want 1", ds)
+	}
+	d := ds[0]
+	if d.Name != name {
+		t.Fatalf("name = %q, want %q", d.Name, name)
+	}
+	if d.Avatar != avatar {
+		t.Fatalf("avatar = %q, want %q", d.Avatar, avatar)
+	}
+	if d.MemberCount != 3 {
+		t.Fatalf("member_count = %d, want 3(只算在群成员)", d.MemberCount)
+	}
+	if d.OwnerUID != owner {
+		t.Fatalf("owner_uid = %d, want %d", d.OwnerUID, owner)
+	}
+}
+
+// 改群名之后,下一次 ListDialogs 必须看到新名字。
+//
+// 群资料变更没有 conv_event(协议里没有对应事件类型,见 conv.Service.
+// UpdateConvInfo 的注释),客户端刷新的唯一途径就是重新拉会话列表;
+// 如果这里的 join 读不到新值,改名就等于没生效。
+func TestListDialogsReflectsRenamedConv(t *testing.T) {
+	pool := testPool(t)
+	cs := conv.NewStore(pool)
+	rs := read.NewStore(pool)
+	ctx := context.Background()
+
+	const (
+		convID = "g:rename"
+		owner  = int64(2101)
+	)
+	if err := cs.CreateConv(ctx, convID, "旧名字", owner); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// 成员数变化也要跟着走。
+	exec(t, pool, `INSERT INTO conv_member (conv_id, uid, role, state, muted_until, joined_ts)
+		VALUES ($1, 2102, 0, 1, 0, 1)`, convID)
+
+	newName := "新名字"
+	if changed, err := cs.UpdateConvInfo(ctx, convID, &newName, nil, nil); err != nil || !changed {
+		t.Fatalf("rename: changed=%v err=%v", changed, err)
+	}
+
+	ds, err := rs.ListDialogs(ctx, owner)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(ds) != 1 {
+		t.Fatalf("dialogs = %+v", ds)
+	}
+	if ds[0].Name != newName {
+		t.Fatalf("name = %q, want %q", ds[0].Name, newName)
+	}
+	if ds[0].MemberCount != 2 {
+		t.Fatalf("member_count = %d, want 2", ds[0].MemberCount)
 	}
 }

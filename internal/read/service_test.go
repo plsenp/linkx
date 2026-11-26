@@ -168,7 +168,8 @@ func TestGetReadsRequiresMembership(t *testing.T) {
 
 func TestListDialogsPassesThrough(t *testing.T) {
 	st := &fakeStore{dialogs: []Dialog{
-		{Conv: "g:1", LastSeq: 50, LastReadSeq: 20, Unread: 30},
+		{Conv: "g:1", Name: "研发一组", Avatar: "a.png", MemberCount: 3, OwnerUID: 1002,
+			LastSeq: 50, LastReadSeq: 20, Unread: 30},
 		{Conv: "g:2", LastSeq: 10, LastReadSeq: 10, Unread: 0},
 	}}
 	s := newSvc(st, accessAll{})
@@ -183,6 +184,11 @@ func TestListDialogsPassesThrough(t *testing.T) {
 	d := resp.GetDialogs()[0]
 	if d.GetConv() != "g:1" || d.GetUnread() != 30 || d.GetLastReadSeq() != 20 {
 		t.Fatalf("dialog = %+v", d)
+	}
+	// 群资料是这次新增的字段,透传错了客户端会话列表就只显示 conv_id。
+	if d.GetName() != "研发一组" || d.GetAvatar() != "a.png" ||
+		d.GetMemberCount() != 3 || d.GetOwnerUid() != 1002 {
+		t.Fatalf("dialog profile = %+v", d)
 	}
 }
 

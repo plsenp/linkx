@@ -29,15 +29,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConvService_CreateConv_FullMethodName    = "/linkx.conv.v1.ConvService/CreateConv"
-	ConvService_DissolveConv_FullMethodName  = "/linkx.conv.v1.ConvService/DissolveConv"
-	ConvService_AddMember_FullMethodName     = "/linkx.conv.v1.ConvService/AddMember"
-	ConvService_RemoveMember_FullMethodName  = "/linkx.conv.v1.ConvService/RemoveMember"
-	ConvService_MuteMember_FullMethodName    = "/linkx.conv.v1.ConvService/MuteMember"
-	ConvService_SetRole_FullMethodName       = "/linkx.conv.v1.ConvService/SetRole"
-	ConvService_TransferOwner_FullMethodName = "/linkx.conv.v1.ConvService/TransferOwner"
-	ConvService_BanUser_FullMethodName       = "/linkx.conv.v1.ConvService/BanUser"
-	ConvService_UnbanUser_FullMethodName     = "/linkx.conv.v1.ConvService/UnbanUser"
+	ConvService_CreateConv_FullMethodName     = "/linkx.conv.v1.ConvService/CreateConv"
+	ConvService_DissolveConv_FullMethodName   = "/linkx.conv.v1.ConvService/DissolveConv"
+	ConvService_AddMember_FullMethodName      = "/linkx.conv.v1.ConvService/AddMember"
+	ConvService_RemoveMember_FullMethodName   = "/linkx.conv.v1.ConvService/RemoveMember"
+	ConvService_MuteMember_FullMethodName     = "/linkx.conv.v1.ConvService/MuteMember"
+	ConvService_SetRole_FullMethodName        = "/linkx.conv.v1.ConvService/SetRole"
+	ConvService_TransferOwner_FullMethodName  = "/linkx.conv.v1.ConvService/TransferOwner"
+	ConvService_BanUser_FullMethodName        = "/linkx.conv.v1.ConvService/BanUser"
+	ConvService_UnbanUser_FullMethodName      = "/linkx.conv.v1.ConvService/UnbanUser"
+	ConvService_UpdateConvInfo_FullMethodName = "/linkx.conv.v1.ConvService/UpdateConvInfo"
+	ConvService_ListMembers_FullMethodName    = "/linkx.conv.v1.ConvService/ListMembers"
 )
 
 // ConvServiceClient is the client API for ConvService service.
@@ -64,6 +66,15 @@ type ConvServiceClient interface {
 	TransferOwner(ctx context.Context, in *TransferOwnerRequest, opts ...grpc.CallOption) (*TransferOwnerResponse, error)
 	BanUser(ctx context.Context, in *BanUserRequest, opts ...grpc.CallOption) (*BanUserResponse, error)
 	UnbanUser(ctx context.Context, in *UnbanUserRequest, opts ...grpc.CallOption) (*UnbanUserResponse, error)
+	// UpdateConvInfo 改群名/头像/公告。群主与管理员可改;改名会发一条
+	// conv_event,客户端据此刷新本地群资料。
+	UpdateConvInfo(ctx context.Context, in *UpdateConvInfoRequest, opts ...grpc.CallOption) (*UpdateConvInfoResponse, error)
+	// ListMembers 列出群成员。actor_uid 必须是在群成员。
+	//
+	// 之前只有 AdminService.ListMembers,客户端拿不到成员列表 —— 而「群成员」
+	// 是任何 IM 客户端的必备视图。这里补的是面向用户的读接口,与 admin 的
+	// 审计视角分开(见 ConvMember 注释)。
+	ListMembers(ctx context.Context, in *ListMembersRequest, opts ...grpc.CallOption) (*ListMembersResponse, error)
 }
 
 type convServiceClient struct {
@@ -164,6 +175,26 @@ func (c *convServiceClient) UnbanUser(ctx context.Context, in *UnbanUserRequest,
 	return out, nil
 }
 
+func (c *convServiceClient) UpdateConvInfo(ctx context.Context, in *UpdateConvInfoRequest, opts ...grpc.CallOption) (*UpdateConvInfoResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateConvInfoResponse)
+	err := c.cc.Invoke(ctx, ConvService_UpdateConvInfo_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *convServiceClient) ListMembers(ctx context.Context, in *ListMembersRequest, opts ...grpc.CallOption) (*ListMembersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListMembersResponse)
+	err := c.cc.Invoke(ctx, ConvService_ListMembers_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConvServiceServer is the server API for ConvService service.
 // All implementations must embed UnimplementedConvServiceServer
 // for forward compatibility.
@@ -188,6 +219,15 @@ type ConvServiceServer interface {
 	TransferOwner(context.Context, *TransferOwnerRequest) (*TransferOwnerResponse, error)
 	BanUser(context.Context, *BanUserRequest) (*BanUserResponse, error)
 	UnbanUser(context.Context, *UnbanUserRequest) (*UnbanUserResponse, error)
+	// UpdateConvInfo 改群名/头像/公告。群主与管理员可改;改名会发一条
+	// conv_event,客户端据此刷新本地群资料。
+	UpdateConvInfo(context.Context, *UpdateConvInfoRequest) (*UpdateConvInfoResponse, error)
+	// ListMembers 列出群成员。actor_uid 必须是在群成员。
+	//
+	// 之前只有 AdminService.ListMembers,客户端拿不到成员列表 —— 而「群成员」
+	// 是任何 IM 客户端的必备视图。这里补的是面向用户的读接口,与 admin 的
+	// 审计视角分开(见 ConvMember 注释)。
+	ListMembers(context.Context, *ListMembersRequest) (*ListMembersResponse, error)
 	mustEmbedUnimplementedConvServiceServer()
 }
 
@@ -224,6 +264,12 @@ func (UnimplementedConvServiceServer) BanUser(context.Context, *BanUserRequest) 
 }
 func (UnimplementedConvServiceServer) UnbanUser(context.Context, *UnbanUserRequest) (*UnbanUserResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UnbanUser not implemented")
+}
+func (UnimplementedConvServiceServer) UpdateConvInfo(context.Context, *UpdateConvInfoRequest) (*UpdateConvInfoResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateConvInfo not implemented")
+}
+func (UnimplementedConvServiceServer) ListMembers(context.Context, *ListMembersRequest) (*ListMembersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListMembers not implemented")
 }
 func (UnimplementedConvServiceServer) mustEmbedUnimplementedConvServiceServer() {}
 func (UnimplementedConvServiceServer) testEmbeddedByValue()                     {}
@@ -408,6 +454,42 @@ func _ConvService_UnbanUser_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConvService_UpdateConvInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateConvInfoRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConvServiceServer).UpdateConvInfo(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConvService_UpdateConvInfo_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConvServiceServer).UpdateConvInfo(ctx, req.(*UpdateConvInfoRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConvService_ListMembers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListMembersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConvServiceServer).ListMembers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConvService_ListMembers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConvServiceServer).ListMembers(ctx, req.(*ListMembersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConvService_ServiceDesc is the grpc.ServiceDesc for ConvService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -450,6 +532,14 @@ var ConvService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UnbanUser",
 			Handler:    _ConvService_UnbanUser_Handler,
+		},
+		{
+			MethodName: "UpdateConvInfo",
+			Handler:    _ConvService_UpdateConvInfo_Handler,
+		},
+		{
+			MethodName: "ListMembers",
+			Handler:    _ConvService_ListMembers_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

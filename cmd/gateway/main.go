@@ -24,6 +24,7 @@ import (
 	"github.com/plsenp/linkx/internal/caller"
 	"github.com/plsenp/linkx/internal/clients/authclient"
 	"github.com/plsenp/linkx/internal/clients/convclient"
+	"github.com/plsenp/linkx/internal/clients/profileclient"
 	"github.com/plsenp/linkx/internal/clients/historyclient"
 	"github.com/plsenp/linkx/internal/clients/ingressclient"
 	"github.com/plsenp/linkx/internal/clients/readclient"
@@ -74,6 +75,8 @@ func run(path string) error {
 	hc := historyclient.NewFromConn(mc.Conn())
 	rc := readclient.NewFromConn(mc.Conn())
 	cc := convclient.NewFromConn(mc.Conn())
+	// 用户资料与 ConvService 同一个 core 进程,复用同一条连接。
+	pc := profileclient.NewFromConn(mc.Conn())
 
 	// 认证先装配:配错(两个都配/都不配/证书文件缺失)是部署时能立刻发现的
 	// 错,没必要先花时间建 gRPC 连接和 Redis 探针,再在一个更远的报错里
@@ -111,6 +114,7 @@ func run(path string) error {
 		// 会话管理与消息服务在同一个 core 进程(ConvService 注册在同一个
 		// gRPC server),复用这条连接;convclient 是纯包装,不建新连接。
 		Convs:               cc,
+		Profiles:            pc,
 		SendTimeout:         cfg.SendTimeout.Std(),
 		HistoryTimeout:      cfg.HistoryTimeout.Std(),
 		ConvTimeout:         cfg.ConvTimeout.Std(),

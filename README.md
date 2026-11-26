@@ -50,7 +50,7 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 
 | 目录 | 内容 | 状态 |
 |---|---|---|
-| `sdk/` | SDK:`spec/` 语言无关基准、`rust/` 客户端内核(P0)、`go/` 服务端接入(P1) | P0/P1 |
+| `sdk/` | SDK:`spec/` 语言无关基准、`rust/` 客户端内核(P0–P2 + P3 I/O/C ABI)、`dart/` Flutter 绑定、`flutter/` Android 真机 IM demo、`go/` 服务端接入(P1) | P0/P1/P2,绑定见 §14 |
 | `proto/` | 协议定义的唯一来源(protobuf + buf),**公共契约** | 可用 |
 | `internal/app/` | 进程骨架:日志、PG/NATS 连接、信号、子系统记账、gRPC 优雅关停 | 可用 |
 | `internal/wire/` | 装配层:core / ingress 共用的配置形状(`EntrySettings`)与入口服务装配(`NewEntry`) | 可用 |

@@ -30,6 +30,7 @@
           "/linkx.read.v1.ReadService/GetReads",
           "/linkx.conv.v1.ConvService/*",
           "/linkx.read.v1.ReadService/ListDialogs",
+          "/linkx.profile.v1.ProfileService/BatchGetProfiles",
           "/linkx.conv.v1.ConvService/*"
         ]
       },
@@ -57,6 +58,12 @@
         ],
         "allow": [
           "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
+      },
+      "oa": {
+        "token": "CHANGE-ME-oa",
+        "allow": [
+          "/linkx.profile.v1.ProfileService/UpsertProfiles"
         ]
       }
     }

@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+// 用户资料投影。
+//
+// linkx 的消息、会话、已读全链路只有 uid —— 这是对的(IM 不该拥有身份模型),
+// 但客户端要显示"谁发的",就必须有昵称和头像。两种做法:
+//
+//   1. 让客户端回查业务方(OA):第二个业务方接入时就要再拼一套,且每条消息
+//      都要跨系统查一次;
+//   2. linkx 存一份**只读投影**,由业务方在用户创建/改名/换头像/离职时同步。
+//
+// 这里选 2。投影不是权威数据:业务方是唯一写入方,schema 故意做得很窄,
+// 不做部门/职位这类组织信息 —— 那属于业务方。
+package linkx.profile.v1;
+
+option go_package = "github.com/plsenp/linkx/proto/linkx/profile/v1;profilev1";
+
+message Profile {
+  int64  uid        = 1;
+  string name       = 2;
+  string avatar     = 3;
+  // updated_ms 由服务端填,客户端可用它做本地缓存的版本判断。
+  int64  updated_ms = 4;
+}
+
+// UpsertProfiles 由业务方调用:批量写入/更新资料。幂等,按 uid 覆盖。
+//
+// 不做增量/冲突解决:资料只有一个写入方(该 uid 所属的业务系统),
+// 后写覆盖是正确语义。
+message UpsertProfilesRequest {
+  repeated Profile profiles = 1;
+}
+
+message UpsertProfilesResponse {
+  // upserted 是实际写入的行数(便于调用方对账)。
+  int32 upserted = 1;
+}
+
+// BatchGetProfiles 批量取资料。未知 uid 不会出现在结果里 —— 客户端应显示
+// "uid:1001" 兜底,而不是把查询失败当成错误。
+message BatchGetProfilesRequest {
+  repeated int64 uids = 1;
+}
+
+message BatchGetProfilesResponse {
+  repeated Profile profiles = 1;
+}
+
+// ProfileService 是资料的读写入口。
+//
+// 读:客户端经网关的 CMD_PROFILES(批量),内部服务也可以直接调 BatchGetProfiles。
+// 写:只有业务方(caller 白名单 profile:write)。
+service ProfileService {
+  rpc UpsertProfiles(UpsertProfilesRequest) returns (UpsertProfilesResponse);
+  rpc BatchGetProfiles(BatchGetProfilesRequest) returns (BatchGetProfilesResponse);
+}

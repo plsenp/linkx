@@ -1195,6 +1195,96 @@ LinkxCardUpdate decodeCardUpdate(List<int> bytes) {
   );
 }
 
+/// 会话事件类型(linkx.conv.v1.ConvEventType)。
+enum LinkxConvEventType {
+  unspecified,
+  dissolved,
+  memberJoined,
+  memberLeft,
+  memberKicked,
+  memberMuted,
+  memberUnmuted,
+  memberRoleChanged,
+  ownerTransferred,
+}
+
+/// 会话事件(kind="conv_event" 的消息体)。
+///
+/// 服务端用它在状态变化时通知所有成员:有人入群/退群/被踢、群名改了、
+/// 群解散。客户端据此刷新会话列表,**并把「被拉进的新群」自动订阅上**
+/// —— 内核只交付已订阅会话的消息,不订阅就永远收不到群消息。
+class LinkxConvEvent {
+  const LinkxConvEvent({
+    required this.type,
+    required this.convId,
+    required this.actorUid,
+    required this.targetUid,
+    required this.atMs,
+    this.untilMs = 0,
+    this.reason = '',
+    this.role = 0,
+  });
+  final LinkxConvEventType type;
+  final String convId;
+  final int actorUid;
+  final int targetUid;
+  final int atMs;
+  final int untilMs;
+  final String reason;
+  final int role;
+}
+
+/// 解码 kind="conv_event" 的消息正文。
+LinkxConvEvent decodeConvEvent(List<int> bytes) {
+  final r = _Reader(bytes);
+  var type = 0;
+  var convId = '';
+  var actorUid = 0;
+  var targetUid = 0;
+  var atMs = 0;
+  var untilMs = 0;
+  var reason = '';
+  var role = 0;
+  while (!r.done) {
+    final key = r.varint();
+    final field = key >> 3;
+    final wire = key & 7;
+    switch (field) {
+      case 1:
+        type = r.varint();
+      case 2:
+        convId = utf8.decode(r.bytes(), allowMalformed: true);
+      case 3:
+        actorUid = r.varint();
+      case 4:
+        targetUid = r.varint();
+      case 5:
+        atMs = r.varint();
+      case 6:
+        untilMs = r.varint();
+      case 7:
+        reason = utf8.decode(r.bytes(), allowMalformed: true);
+      case 8:
+        role = r.varint();
+      default:
+        r.skip(wire);
+    }
+  }
+  final typeEnum = (type >= 0 && type < LinkxConvEventType.values.length)
+      ? LinkxConvEventType.values[type]
+      : LinkxConvEventType.unspecified;
+  return LinkxConvEvent(
+    type: typeEnum,
+    convId: convId,
+    actorUid: actorUid,
+    targetUid: targetUid,
+    atMs: atMs,
+    untilMs: untilMs,
+    reason: reason,
+    role: role,
+  );
+}
+
 /// 解码后的一条消息正文。
 sealed class LinkxContentData {
   const LinkxContentData();

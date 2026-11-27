@@ -138,6 +138,15 @@ impl Sync {
         }
         if !st.subscribed {
             // 未订阅:只记账,不缓存正文(订阅时会整体补拉)。
+            //
+            // 例外:conv_event 是会话级管理事件,必须交付 —— 否则「被拉进
+            // 新群」永远收不到,客户端就不会去订阅这个群,群消息会在未订阅
+            // 状态下被永久丢弃(只推进 max_seq,订阅时已过的消息也不会补)。
+            // 交付但不推进 last_seq:订阅补拉会把这条再给一次,客户端按
+            // seq 去重即可(conv_event 的处理本身是幂等的)。
+            if rec.kind == Kind::ConvEvent {
+                effects.push(Effect::Deliver(rec));
+            }
             return effects;
         }
         let mut fetch_from = None;
@@ -425,6 +434,23 @@ mod tests {
                 .any(|e| matches!(e, Effect::HistoryIdle { .. }))
         );
         assert_eq!(s.last_seq("c1"), 0);
+    }
+
+    #[test]
+    fn unsubscribed_conv_event_is_delivered() {
+        let mut s = Sync::new();
+        let mut r = rec("c1", 3);
+        r.kind = Kind::ConvEvent;
+        let effects = s.on_push(Push {
+            record: r,
+            revoke_target: None,
+        });
+        // 交付,让客户端知道「被拉进群」并去订阅。
+        assert_eq!(delivered(&effects).len(), 1);
+        assert_eq!(s.last_seq("c1"), 0, "不推进游标:订阅补拉会再给一次");
+        // 订阅后补拉(含这条):客户端按 seq 幂等。
+        let effects = s.subscribe("c1");
+        assert_eq!(fetch_requests(&effects), vec![("c1".into(), 0)]);
     }
 
     #[test]

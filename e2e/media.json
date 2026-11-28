@@ -1,7 +1,7 @@
 {
   "listen": "127.0.0.1:8200",
   "auth_service": {
-    "addr": "127.0.0.1:9100",
+    "addr": "127.0.0.1:9200",
     "timeout": "500ms"
   },
   "object_store": {
@@ -13,7 +13,7 @@
     "secure": false,
     "prefix": "media"
   },
-  "max_bytes": 1048576,
+  "max_bytes": 52428800,
   "max_inflight_per_uid": 3,
   "log_level": "info",
   "obs": {

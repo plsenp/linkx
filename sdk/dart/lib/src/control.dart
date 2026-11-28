@@ -1324,6 +1324,23 @@ class FileContent extends LinkxContentData {
   final int size;
 }
 
+class VideoContent extends LinkxContentData {
+  const VideoContent({
+    required this.url,
+    this.thumbUrl = '',
+    this.durationMs = 0,
+    this.width = 0,
+    this.height = 0,
+    this.size = 0,
+  });
+  final String url;
+  final String thumbUrl;
+  final int durationMs;
+  final int width;
+  final int height;
+  final int size;
+}
+
 class CardContent extends LinkxContentData {
   const CardContent(this.card);
   final LinkxCard card;
@@ -1376,6 +1393,25 @@ abstract final class LinkxContent {
       ..uint(4, height)
       ..uint(5, size);
     return (_Writer()..message(2, body.take())).take();
+  }
+
+  /// 视频消息。
+  static Uint8List video({
+    required String url,
+    String thumbUrl = '',
+    int durationMs = 0,
+    int width = 0,
+    int height = 0,
+    int size = 0,
+  }) {
+    final body = _Writer()
+      ..string(1, url)
+      ..string(2, thumbUrl)
+      ..uint(3, durationMs)
+      ..uint(4, width)
+      ..uint(5, height)
+      ..uint(6, size);
+    return (_Writer()..message(5, body.take())).take();
   }
 
   /// 文件消息。
@@ -1455,6 +1491,15 @@ abstract final class LinkxContent {
             name: _messageString(body, 2),
             mime: _messageString(body, 3),
             size: _messageUint(body, 4),
+          );
+        case 5:
+          return VideoContent(
+            url: _messageString(body, 1),
+            thumbUrl: _messageString(body, 2),
+            durationMs: _messageUint(body, 3).toSigned(32),
+            width: _messageUint(body, 4).toSigned(32),
+            height: _messageUint(body, 5).toSigned(32),
+            size: _messageUint(body, 6),
           );
         case 7:
           return CardContent(

@@ -64,6 +64,9 @@ type config struct {
 		// MaxObjectBytes 是单个归档对象上限,默认 1GiB。超过则跳过该
 		// conv-month 并告警,不拖垮整轮归档。
 		MaxObjectBytes int64 `json:"max_object_bytes"`
+		// MaxExportBytes 是单次导出产物上限,默认 256MiB。超限任务直接失败,
+		// 客户端缩小范围后重建。
+		MaxExportBytes int64 `json:"max_export_bytes"`
 	} `json:"archive"`
 	// GC 是对象与任务行的清理。默认开启 —— 它删的都是「已经过期」或
 	// 「没有任何索引引用」的东西,不开只会让存储和任务表无限增长。
@@ -121,6 +124,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.Archive.MaxObjectBytes <= 0 {
 		c.Archive.MaxObjectBytes = 1 << 30
+	}
+	if c.Archive.MaxExportBytes <= 0 {
+		c.Archive.MaxExportBytes = 256 << 20
 	}
 	if c.ObjectStore.Prefix == "" {
 		c.ObjectStore.Prefix = "v1"
@@ -203,6 +209,7 @@ func run(path string, once bool, mode string) error {
 		ObjectTTL:         cfg.Archive.ObjectTTL.Std(),
 		ChunkRows:         cfg.Archive.ChunkRows,
 		MaxObjectBytes:    cfg.Archive.MaxObjectBytes,
+		MaxExportBytes:    cfg.Archive.MaxExportBytes,
 	}
 	writer := archive.NewWriter(pool, blob, acfg, log)
 	exporter := archive.NewExporter(pool, blob, conv.NewStore(pool), acfg, log)

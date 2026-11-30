@@ -310,3 +310,53 @@ func TestNewRejectsMissingDeps(t *testing.T) {
 		t.Fatal("want error for nil Access")
 	}
 }
+
+// TestListCapsPageByBytes 验证 RD-02:条数没超上限但正文超字节预算时
+// 提前截断,并置 has_more —— 否则 200 × 64KB ≈ 12.5MiB 的响应会撞上
+// gRPC 默认 4MiB 的接收上限(客户端报 ResourceExhausted)。
+func TestListCapsPageByBytes(t *testing.T) {
+	const bodySize = 300 << 10 // 每条 300KB:15 条就超过 4MiB 预算
+	msgs := make([]seqmsg.Message, 0, 20)
+	for i := int64(1); i <= 20; i++ {
+		msgs = append(msgs, seqmsg.Message{
+			Conv: "g:big", Seq: i, Sender: 1001,
+			Body: make([]byte, bodySize), Ts: 1000 + i,
+		})
+	}
+	loader := &fakeLoader{data: map[string][]seqmsg.Message{"g:big": msgs}}
+	s := newService(t, loader, &fakeAccess{allow: true}, 50)
+
+	resp, err := s.List(context.Background(), &historyv1.ListRequest{
+		Uid: 1001, Conv: "g:big", Limit: 200,
+	})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(resp.GetMsgs()) >= 20 {
+		t.Fatalf("page = %d 条, want 字节预算截断后更少", len(resp.GetMsgs()))
+	}
+	if !resp.GetHasMore() {
+		t.Fatal("has_more = false, 截断后必须为 true(否则客户端会以为到底了)")
+	}
+	// BACKWARD:保留最新一段,最后一条应是 seq 20。
+	got := resp.GetMsgs()
+	if last := got[len(got)-1]; last.GetSeq() != 20 {
+		t.Fatalf("last seq = %d, want 20(BACKWARD 保留最新)", last.GetSeq())
+	}
+}
+
+// TestCapPageBytesDirections 守截断方向:FORWARD 保留最早一段。
+func TestCapPageBytesDirections(t *testing.T) {
+	msgs := make([]seqmsg.Message, 0, 10)
+	for i := int64(1); i <= 10; i++ {
+		msgs = append(msgs, seqmsg.Message{Seq: i, Body: make([]byte, 100)})
+	}
+	kept, truncated := capPageBytes(msgs, 500, true) // 每条约 164B,只够 3 条
+	if !truncated || len(kept) != 3 || kept[0].Seq != 1 || kept[2].Seq != 3 {
+		t.Fatalf("forward kept=%d truncated=%v, want 3 条 seq 1..3", len(kept), truncated)
+	}
+	kept, truncated = capPageBytes(msgs, 500, false)
+	if !truncated || len(kept) != 3 || kept[0].Seq != 8 || kept[2].Seq != 10 {
+		t.Fatalf("backward kept=%d truncated=%v, want 3 条 seq 8..10", len(kept), truncated)
+	}
+}

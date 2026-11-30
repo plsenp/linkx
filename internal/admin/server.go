@@ -6,6 +6,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	adminv1 "github.com/plsenp/linkx/proto/linkx/admin/v1"
 	"google.golang.org/grpc"
+
+	"github.com/plsenp/linkx/internal/app"
 )
 
 // NewServer 装好 admin 的 gRPC server:service + token 拦截器。
@@ -21,6 +23,7 @@ import (
 func NewServer(pool *pgxpool.Pool, token string, log *slog.Logger, opts ...grpc.ServerOption) *grpc.Server {
 	// 调用方选项在前(观测拦截器在最外层),令牌校验在最后一道。
 	opts = append(opts, grpc.ChainUnaryInterceptor(TokenUnaryInterceptor(token)))
+	opts = append(opts, app.ServerOptions()...)
 	gs := grpc.NewServer(opts...)
 	adminv1.RegisterAdminServiceServer(gs, NewService(NewStore(pool)))
 	log.Info("admin service registered")

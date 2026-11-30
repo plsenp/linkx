@@ -97,7 +97,11 @@ func (d *Download) serveExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	// 元数据阶段(查任务/权限)用短超时;下载本体用请求 ctx,不设总时限 ——
+	// 慢移动网下 MB 级 gzip 会被 30s 截断,而 gzip 流没有 Range 续传,
+	// 截断等于让用户重来。服务端不设 WriteTimeout(见 wire/entry.go 的说明),
+	// 上限由客户端断开/前置代理控制。
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
 	task, err := d.tasks.ValidateDownload(ctx, taskID, token)
@@ -110,7 +114,7 @@ func (d *Download) serveExport(w http.ResponseWriter, r *http.Request) {
 
 	// 成员校验放在这里,而不是信任「建任务时验过了」:建任务到下载之间
 	// 可能隔了几分钟到几小时(token TTL 1 小时),中间用户可能已经退群。
-	ok, err := d.access.CanAccess(ctx, task.ConvID, task.UID)
+	ok, err := d.access.CanAccess(r.Context(), task.ConvID, task.UID)
 	if err != nil {
 		d.log.Error("download access check failed", "task", taskID, "conv", task.ConvID, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -129,7 +133,7 @@ func (d *Download) serveExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rc, err := d.blob.Get(ctx, task.ObjectKey)
+	rc, err := d.blob.Get(r.Context(), task.ObjectKey)
 	if err != nil {
 		if errors.Is(err, archive.ErrNotFound) {
 			// 对象过了保留期被 GC 删了,而任务行还在。客户端应该重建任务。

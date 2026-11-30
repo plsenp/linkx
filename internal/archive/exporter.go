@@ -1,11 +1,12 @@
 package archive
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -207,8 +208,18 @@ func (e *Exporter) runTask(ctx context.Context, tk Task) error {
 	}
 
 	key := ExportKey(tk.ConvID, tk.ID)
-	var buf bytes.Buffer
-	gz := newGzipWriter(&buf)
+	// 流式压缩到临时文件,不再把整个产物放进 bytes.Buffer:导出体积上限
+	// 5000 条 × 单条 body(受帧/gRPC 约束),全量缓冲的峰值就是导出体积。
+	// 临时文件同时能拿到准确大小(对象存储的 Put 要求 size)。
+	f, err := os.CreateTemp("", "linkx-export-*")
+	if err != nil {
+		return e.retryLater(ctx, tk, fmt.Errorf("导出临时文件: %w", err))
+	}
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}()
+	gz := newGzipWriter(f)
 	if _, _, err := writeJSONL(gz, msgs); err != nil {
 		_ = gz.Close()
 		return e.retryLater(ctx, tk, err)
@@ -216,16 +227,28 @@ func (e *Exporter) runTask(ctx context.Context, tk Task) error {
 	if err := gz.Close(); err != nil {
 		return e.retryLater(ctx, tk, err)
 	}
-	if err := e.blob.Put(ctx, key, bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+	fi, err := f.Stat()
+	if err != nil {
+		return e.retryLater(ctx, tk, fmt.Errorf("导出临时文件大小: %w", err))
+	}
+	size := fi.Size()
+	if e.cfg.MaxExportBytes > 0 && size > e.cfg.MaxExportBytes {
+		// 超大导出是终态失败:重试不会变小,缩小范围(limit)由客户端做。
+		return e.failTask(ctx, tk, "export_too_large")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return e.retryLater(ctx, tk, err)
+	}
+	if err := e.blob.Put(ctx, key, f, size); err != nil {
 		return e.retryLater(ctx, tk, err)
 	}
 	if got, err := e.blob.Stat(ctx, key); err != nil {
 		return e.retryLater(ctx, tk, err)
-	} else if got != int64(buf.Len()) {
-		return e.retryLater(ctx, tk, fmt.Errorf("导出对象大小不符 want=%d got=%d", buf.Len(), got))
+	} else if got != size {
+		return e.retryLater(ctx, tk, fmt.Errorf("导出对象大小不符 want=%d got=%d", size, got))
 	}
 
-	return e.markReady(ctx, tk, msgs, int64(buf.Len()), msgs[0].Seq, msgs[len(msgs)-1].Seq, hasMore, key)
+	return e.markReady(ctx, tk, msgs, size, msgs[0].Seq, msgs[len(msgs)-1].Seq, hasMore, key)
 }
 
 // collect 从归档对象里按方向裁出这一段。

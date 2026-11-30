@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/deliver"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 	ingressv1 "github.com/plsenp/linkx/proto/linkx/ingress/v1"
@@ -30,6 +31,7 @@ type Client struct {
 // 与真正的原因(少了一个 DialOption)毫无关系。
 func Dial(addr string, opts ...grpc.DialOption) (*Client, error) {
 	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	opts = append(opts, app.DialOptions()...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("ingressclient: dial %s: %w", addr, err)

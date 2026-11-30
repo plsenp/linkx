@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/plsenp/linkx/internal/app"
 	"github.com/plsenp/linkx/internal/gateway"
 	authv1 "github.com/plsenp/linkx/proto/linkx/auth/v1"
 )
@@ -132,6 +133,7 @@ type entry struct {
 // 这样传了鉴权拦截器也不会丢掉传输凭证。
 func Dial(addr string, cfg Config, opts ...grpc.DialOption) (*Client, error) {
 	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	opts = append(opts, app.DialOptions()...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("authclient: dial %s: %w", addr, err)

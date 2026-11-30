@@ -151,6 +151,7 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 	}
 	// 观测拦截器放在最外层:先建 span/记指标,鉴权拒绝也会被记录。
 	serverOpts := obs.ServerOptionsFor(cfg.Callers.ServerOptions(), cfg.Obs)
+	serverOpts = append(serverOpts, app.ServerOptions()...)
 	e.gs = grpc.NewServer(serverOpts...)
 
 	// 后台撤回的判定。它不跟 validation 开关走:那个开关的语义是

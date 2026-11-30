@@ -39,6 +39,10 @@ type Config struct {
 	// 归档是流式写临时文件的:峰值内存 = 单块 + zstd 缓冲,不再随会话
 	// 一个月的消息量线性增长。
 	ChunkRows int
+	// MaxExportBytes 是单次导出产物的硬上限,默认 256MiB。
+	// 导出会把消息重新打包成 gzip,单任务超限时直接失败(客户端应缩小范围),
+	// 避免一个任务把进程内存/对象存储写爆。
+	MaxExportBytes int64
 	// MaxObjectBytes 是单个归档对象的硬上限,默认 1GiB。超过就跳过这个
 	// conv-month 并告警 —— 与其让一个超大对象拖垮进程/对象存储,不如让
 	// 人工介入(拆表、调大上限或换分片策略)。
@@ -54,5 +58,6 @@ func DefaultConfig() Config {
 		ExportConcurrency: 4,
 		ChunkRows:         5000,
 		MaxObjectBytes:    1 << 30,
+		MaxExportBytes:    256 << 20,
 	}
 }

@@ -185,7 +185,7 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCListen, err)
 	}
-	gs := grpc.NewServer(append(rt.ServerOptions(), cfg.Auth.ServerOptions()...)...)
+	gs := grpc.NewServer(append(append(rt.ServerOptions(), cfg.Auth.ServerOptions()...), app.ServerOptions()...)...)
 	gatewayv1.RegisterGatewayPushServiceServer(gs, srv.PushService())
 	go func() {
 		// GracefulStop / Stop 之后 Serve 返回 ErrServerStopped,那不是故障。

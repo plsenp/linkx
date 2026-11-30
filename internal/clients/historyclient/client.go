@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/plsenp/linkx/internal/app"
 	historyv1 "github.com/plsenp/linkx/proto/linkx/history/v1"
 )
 
@@ -24,6 +25,7 @@ type Client struct {
 // 不要写成「opts 为空才补」—— 那样传了鉴权拦截器就没有传输凭证。
 func Dial(addr string, opts ...grpc.DialOption) (*Client, error) {
 	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	opts = append(opts, app.DialOptions()...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("historyclient: dial %s: %w", addr, err)

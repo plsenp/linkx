@@ -29,6 +29,16 @@ import (
 const (
 	DefaultLimit = 50
 	MaxLimit     = 200
+	// MaxPageBytes 是单页消息正文的字节预算(粗估 + protobuf 信封)。
+	//
+	// MaxLimit 的 200 是按平均 1KB 估的;单条 body 没有服务端上限(只受
+	// 网关帧 64KB / gRPC 上限约束),200 × 64KB ≈ 12.5MiB —— 虽然服务间
+	// gRPC 已提到 16MiB,一次 12MB 的响应对客户端仍是明显的卡顿与内存尖峰。
+	// 4MiB 让「条数上限」与「字节上限」同时生效,后者在小 body 时永不触发。
+	MaxPageBytes = 4 << 20
+	// messageOverheadBytes 是单条 protobuf Message 信封的粗估
+	// (seq/sender/kind/ts 字段 + tag + 长度前缀)。
+	messageOverheadBytes = 64
 )
 
 // Loader 是消息历史的只读接口。store.Store 实现它。
@@ -149,6 +159,15 @@ func (s *Service) List(ctx context.Context, req *historyv1.ListRequest) (*histor
 		return nil, status.Error(codes.Internal, "load history failed")
 	}
 
+	// 按字节预算截断:超预算时丢离锚点最远的那一端(BACKWARD 保留最新一段,
+	// FORWARD 保留最早一段),并在响应里置 has_more —— 客户端继续翻页能拿全。
+	forward := req.GetDirection() == historyv1.Direction_DIRECTION_FORWARD
+	var truncated bool
+	msgs, truncated = capPageBytes(msgs, MaxPageBytes, forward)
+	if truncated {
+		hasMore = true
+	}
+
 	out := make([]*historyv1.Message, len(msgs))
 	for i, m := range msgs {
 		out[i] = &historyv1.Message{
@@ -162,6 +181,46 @@ func (s *Service) List(ctx context.Context, req *historyv1.ListRequest) (*histor
 	resp := &historyv1.ListResponse{Msgs: out, HasMore: hasMore}
 	s.fillOlder(ctx, req, msgs, hasMore, resp)
 	return resp, nil
+}
+
+// capPageBytes 按字节预算截断一页,返回 (保留的消息, 是否截断)。
+//
+// 截断方向与翻页语义一致:
+//   - FORWARD(从旧到新):保留开头(离锚点近的),客户端用末尾 seq 继续向前;
+//   - BACKWARD(从新到旧):保留末尾(最新一段),客户端用开头 seq 继续向旧翻。
+func capPageBytes(msgs []seqmsg.Message, maxBytes int64, forward bool) ([]seqmsg.Message, bool) {
+	if maxBytes <= 0 || len(msgs) == 0 {
+		return msgs, false
+	}
+	var total int64
+	for _, m := range msgs {
+		total += int64(len(m.Body)) + messageOverheadBytes
+	}
+	if total <= maxBytes {
+		return msgs, false
+	}
+	if forward {
+		var kept int
+		var acc int64
+		for _, m := range msgs {
+			acc += int64(len(m.Body)) + messageOverheadBytes
+			if acc > maxBytes {
+				break
+			}
+			kept++
+		}
+		return msgs[:kept], true
+	}
+	var kept int
+	var acc int64
+	for i := len(msgs) - 1; i >= 0; i-- {
+		acc += int64(len(msgs[i].Body)) + messageOverheadBytes
+		if acc > maxBytes {
+			break
+		}
+		kept++
+	}
+	return msgs[len(msgs)-kept:], true
 }
 
 // fillOlder 回答「热表到头之后还剩什么」。

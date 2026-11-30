@@ -34,6 +34,8 @@ type OutboxStore interface {
 	MarkOutboxFailed(ctx context.Context, id int64, reason string, nextAttemptMS int64) (bool, error)
 	MarkOutboxDead(ctx context.Context, id int64, reason string, deadMS int64) (bool, error)
 	PruneOutbox(ctx context.Context, beforeMS, deadBeforeMS int64) (int64, error)
+	// PendingOutboxCount 返回未投递+未死信的积压量,供 outbox_pending 指标。
+	PendingOutboxCount(ctx context.Context) (int64, error)
 }
 
 // RelayConfig 是 outbox relay 的依赖。
@@ -90,7 +92,9 @@ type Relay struct {
 	deadRetain     time.Duration
 	log            *slog.Logger
 
-	dead atomic.Int64
+	dead    atomic.Int64
+	failed  atomic.Int64
+	pending atomic.Int64
 }
 
 func NewRelay(cfg RelayConfig) *Relay {
@@ -213,6 +217,13 @@ func (r *Relay) DeliverPending(ctx context.Context, convID string) int {
 // drain 循环取批直到取空或出错。shutdown 为 true 时只投一轮:
 // 关停路径上不值得为了清空积压而无限循环。
 func (r *Relay) drain(ctx context.Context, shutdown bool) int {
+	// 每轮刷新一次积压 gauge。失败不影响投递,只是这一轮指标不更新。
+	if n, err := r.st.PendingOutboxCount(ctx); err == nil {
+		r.pending.Store(n)
+	} else if ctx.Err() == nil {
+		r.log.Warn("outbox pending count failed", "err", err)
+	}
+
 	n := 0
 	for {
 		rows, err := r.st.LoadUnsentOutbox(ctx, r.batch)
@@ -302,6 +313,17 @@ func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) deliverOutcome {
 		return deliverContinue
 	}
 
+	// sequencer 明确判定畸形(Invalid=true,Seq=0)。绝不能以 seq=0 标记
+	// sent —— 那是把事件静默丢弃。按永久失败处理:记退避,到上限后进死信
+	// (有 Error 日志与指标),而不是继续假装成功。
+	//
+	// 当前不可达:relay 自产记录的 Conv/Sender/Cmid 恒非空,sequencer 只在
+	// 这三项为空时回 Invalid。但字段一旦放宽这就是静默丢事件的缺口。
+	if res.Invalid {
+		r.fail(ctx, row, "sequencer rejected event as invalid (malformed)")
+		return deliverContinue
+	}
+
 	// 标记成功用独立 ctx:Send 已经成功,不能因为 dctx 刚好到期就漏标。
 	// 把 seq 一起记下来:下一次重投(如果标记失败)就能跳过 produce。
 	if err := r.markSent(ctx, row.ID, res.Seq); err != nil {
@@ -324,10 +346,16 @@ func (r *Relay) markSent(ctx context.Context, id, seq int64) error {
 type RelayStats struct {
 	// Dead 是累计进入死信的记录数。它 >0 说明有事件永久丢失,必须告警。
 	Dead int64
+	// Failed 是累计失败次数(含会重试的失败)。
+	Failed int64
+	// Pending 是最近一次扫描看到的未投递记录数(近似值,含退避中的)。
+	Pending int64
 }
 
 // Stats 返回累计计数,供监控采集。
-func (r *Relay) Stats() RelayStats { return RelayStats{Dead: r.dead.Load()} }
+func (r *Relay) Stats() RelayStats {
+	return RelayStats{Dead: r.dead.Load(), Failed: r.failed.Load(), Pending: r.pending.Load()}
+}
 
 // fail 记录一次失败:未超上限按指数退避安排下一次重试,超限转死信。
 //
@@ -336,6 +364,7 @@ func (r *Relay) fail(ctx context.Context, row OutboxRow, reason string) {
 	wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
+	r.failed.Add(1)
 	attempts := row.Attempts + 1
 	if r.maxAttempts > 0 && attempts >= r.maxAttempts {
 		ok, err := r.st.MarkOutboxDead(wctx, row.ID, reason, time.Now().UnixMilli())

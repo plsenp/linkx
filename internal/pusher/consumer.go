@@ -22,7 +22,11 @@ type ConsumerConfig struct {
 	// 互相抢分区,每个都只拿到一部分,全都缺数据。
 	Group  string
 	Fanout *Fanout
-	Logger *slog.Logger
+	// OnPartitionsRevoked 在分区被回收时调用(rebalance 或关停)。
+	// pusher 用它清空群成员缓存:缓存的一致性前提是「一个 conv 只被一个
+	// 进程按序处理」,分区迁走后旧成员表可能已过期。
+	OnPartitionsRevoked func()
+	Logger              *slog.Logger
 }
 
 // Consumer 消费 kafka-seq 并交给 Fanout 推送。
@@ -63,6 +67,14 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 		kgo.DisableAutoCommit(),
 		// 默认 5m。RetryBudget 必须小于它,否则退避期间会被踢出消费组。
 		kgo.SessionTimeout(10*time.Second),
+		// 分区被回收时清空成员缓存(CV-03):缓存按 conv 只在一个进程内
+		// 成立,分区迁走再迁回后旧条目可能过期(最长 TTL),窗口内会推给
+		// 已退群的人。
+		kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {
+			if cfg.OnPartitionsRevoked != nil {
+				cfg.OnPartitionsRevoked()
+			}
+		}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("pusher: new consumer: %w", err)

@@ -176,12 +176,19 @@ func NewPusher(cfg PusherConfig) (_ *Pusher, err error) {
 		return nil, err
 	}
 
+	// 成员缓存实现可选接口 invalidator:rebalance 时清空。
+	// 缓存关闭时 Members 是裸 Store,没有这个能力(也不需要)。
+	var onRevoke func()
+	if inv, ok := cfg.Members.(interface{ InvalidateAll() }); ok {
+		onRevoke = inv.InvalidateAll
+	}
 	p.Consumer, err = pusher.NewConsumer(pusher.ConsumerConfig{
-		Brokers: cfg.Brokers,
-		Topic:   cfg.Topic,
-		Group:   cfg.Group,
-		Fanout:  p.Fanout,
-		Logger:  log,
+		Brokers:             cfg.Brokers,
+		Topic:               cfg.Topic,
+		Group:               cfg.Group,
+		Fanout:              p.Fanout,
+		OnPartitionsRevoked: onRevoke,
+		Logger:              log,
 	})
 	if err != nil {
 		return nil, err

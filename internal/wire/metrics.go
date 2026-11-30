@@ -35,6 +35,10 @@ func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {
 // outbox_dead_total > 0 表示有事件超过重试上限被放弃:状态变更已经提交、
 // 事件却永久丢失,必须告警并人工补投。它不能只靠日志发现。
 func RegisterConvMetrics(mx *obs.Metrics, stats func() conv.RelayStats) {
+	mx.GaugeFunc("outbox_pending", "未投递+未死信的 outbox 积压量。",
+		func() float64 { return float64(stats().Pending) })
+	mx.CounterFunc("outbox_failed_total", "outbox 投递失败次数(含会重试的失败)。",
+		func() float64 { return float64(stats().Failed) })
 	mx.CounterFunc("outbox_dead_total",
 		"超过重试上限进入死信的事件数(>0 表示有事件永久丢失,必须告警)。",
 		func() float64 { return float64(stats().Dead) })

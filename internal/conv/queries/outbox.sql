@@ -67,6 +67,14 @@ SET attempts = attempts + 1,
     dead_ts = sqlc.arg(dead_ts)
 WHERE id = sqlc.arg(id) AND sent_ts = 0 AND dead_ts = 0;
 
+-- name: CountUnsentOutbox :one
+-- 未投递积压量,供 outbox_pending 指标。全表 count 是 O(表大小),
+-- 但 outbox 只保留短期未投递行(死信与已投递行由 prune 清理),
+-- 规模远小于消息表;relay 每轮查一次,频率由扫描间隔控制。
+SELECT count(*)::bigint AS pending
+FROM conv_outbox
+WHERE sent_ts = 0 AND dead_ts = 0;
+
 -- name: PruneOutbox :execrows
 -- 删已投递且超过保留期的记录,以及超过死信保留期的死信行。
 -- 已投递保留期至少要覆盖「最慢的补投」,否则一条长期失败的记录刚成功

@@ -238,3 +238,63 @@ func TestDoubleCheckedLoad(t *testing.T) {
 		t.Fatalf("size = %d/%d", convs, uids)
 	}
 }
+
+// TestInvalidateAllDropsRebalanceStaleEntries 验证 CV-03:rebalance(分区
+// 被回收)后旧缓存必须失效。
+//
+// 缓存的一致性前提是「一个 conv 只被一个进程按序处理」;分区迁走再迁回
+// 时旧实例仍持有旧成员表(最长 TTL 30s),窗口内会推给已退群的人 ——
+// 这是一条信息泄露,不能用「TTL 会兜底」说服自己。
+func TestInvalidateAllDropsRebalanceStaleEntries(t *testing.T) {
+	src := newCountingSource()
+	src.set("g:1", []int64{1, 2})
+	src.set("g:2", []int64{3})
+	c := NewCachedMembers(src, CacheConfig{TTL: time.Minute})
+	ctx := context.Background()
+
+	for _, conv := range []string{"g:1", "g:2"} {
+		if _, err := c.ActiveMembers(ctx, conv); err != nil {
+			t.Fatalf("warm %s: %v", conv, err)
+		}
+	}
+
+	c.InvalidateAll()
+
+	// 缓存清空后必须重新查源,而不是继续返回旧数据。
+	for _, conv := range []string{"g:1", "g:2"} {
+		if _, err := c.ActiveMembers(ctx, conv); err != nil {
+			t.Fatalf("refetch %s: %v", conv, err)
+		}
+	}
+	if n := src.count("g:1"); n != 2 {
+		t.Fatalf("g:1 source calls = %d, want 2 (warm + refetch after rebalance)", n)
+	}
+	if convs, uids := c.Size(); convs != 2 || uids != 3 {
+		t.Fatalf("size = %d convs / %d uids, want 2/3", convs, uids)
+	}
+}
+
+// TestPutLockedReplacesOldEntry 验证覆盖写不会留下悬挂的 LRU 节点:
+// 同一 conv 再次写入(缓存 miss 并发查库的防御路径)后,条目数与 uid 计数
+// 必须仍然正确。
+func TestPutLockedReplacesOldEntry(t *testing.T) {
+	src := newCountingSource()
+	c := NewCachedMembers(src, CacheConfig{TTL: time.Minute, MaxEntries: 10, MaxUIDs: 100})
+	now := time.Now()
+
+	c.mu.Lock()
+	c.putLocked("g:1", []int64{1, 2, 3}, now)
+	c.putLocked("g:1", []int64{9}, now) // 覆盖
+	c.mu.Unlock()
+
+	if convs, uids := c.Size(); convs != 1 || uids != 1 {
+		t.Fatalf("size = %d convs / %d uids, want 1/1 (覆盖后不能重复计数)", convs, uids)
+	}
+	got, err := c.ActiveMembers(context.Background(), "g:1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(got) != 1 || got[0] != 9 {
+		t.Fatalf("members = %v, want [9]", got)
+	}
+}

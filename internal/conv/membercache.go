@@ -191,7 +191,28 @@ func (c *CachedMembers) Size() (convs, uids int) {
 	return len(c.items), c.totalUIDs
 }
 
+// InvalidateAll 清空全部条目。
+//
+// rebalance(分区被回收)时调用:缓存的一致性前提是「一个 conv 只被一个
+// 进程按序处理」,分区迁走再迁回后旧成员表可能已经过期(最长 TTL 30s),
+// 窗口内会推给已退群的人 —— 注释里自己定义为信息泄露。清空的代价只是
+// 重新查库,远小于泄露的代价。
+func (c *CachedMembers) InvalidateAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lru.Init()
+	c.items = make(map[string]*memberEntry)
+	c.totalUIDs = 0
+	c.evictions += 0 // 不把 rebalance 清理计入淘汰:它是主动失效,不是容量压力
+}
+
 func (c *CachedMembers) putLocked(convID string, uids []int64, now time.Time) {
+	// 覆盖前先摘掉旧条目:同一 conv 并发查询时可能两条在途,后写覆盖先写
+	// 会留下悬挂的 LRU 节点(计数漂移、removeLocked 找不到)。当前 pusher
+	// 单 goroutine 消费使这条不可达,属防御性清理。
+	if old, ok := c.items[convID]; ok {
+		c.removeLocked(old)
+	}
 	e := &memberEntry{conv: convID, uids: uids, expires: now.Add(c.ttl)}
 	e.elem = c.lru.PushBack(e)
 	c.items[convID] = e

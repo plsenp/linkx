@@ -521,6 +521,9 @@ func (s *Store) LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow,
 // LoadUnsentOutboxByConv 取某个会话所有待投递的事件,按 id 升序。
 // 同步投递用,见 Relay.DeliverPending。
 func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error) {
+	// 补 Seq 映射:CV-02 发现这里漏了。当前 seq 与 sent_ts 同一条 UPDATE
+	// 写入,所以 sent_ts=0 的行 seq 恒为 0,relay 的「凭 seq 跳过 produce」
+	// 路径实际不可达 —— 但漏映射会让它在未来语义变化时静默失效,补上。
 	rows, err := s.q.LoadUnsentOutboxByConv(ctx, convgen.LoadUnsentOutboxByConvParams{
 		NowMs:  time.Now().UnixMilli(),
 		ConvID: convID,
@@ -538,9 +541,19 @@ func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch
 			Payload:   r.Payload,
 			CreatedTs: r.CreatedTs,
 			Attempts:  r.Attempts,
+			Seq:       r.Seq,
 		}
 	}
 	return out, nil
+}
+
+// PendingOutboxCount 返回未投递+未死信的积压量,供 outbox_pending 指标。
+func (s *Store) PendingOutboxCount(ctx context.Context) (int64, error) {
+	n, err := s.q.CountUnsentOutbox(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("conv: count pending outbox: %w", err)
+	}
+	return n, nil
 }
 
 // MarkOutboxSent 标记投递成功,并记下拿到 seq。返回 false 表示它已经被别的实例标记过。

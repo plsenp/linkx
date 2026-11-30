@@ -152,6 +152,8 @@ func (f *fakeOutbox) MarkOutboxDead(_ context.Context, id int64, reason string, 
 
 func (f *fakeOutbox) PruneOutbox(context.Context, int64, int64) (int64, error) { return 0, nil }
 
+func (f *fakeOutbox) PendingOutboxCount(context.Context) (int64, error) { return 0, nil }
+
 // fakeDeliverer 记录每次投递,并可按调用次数注入失败。
 type fakeDeliverer struct {
 	mu    sync.Mutex
@@ -656,4 +658,47 @@ func (f *failByConvDeliverer) Send(_ context.Context, m deliver.Outbound) (deliv
 		return deliver.Result{}, errors.New("permanent failure for this conv")
 	}
 	return deliver.Result{Seq: 1}, nil
+}
+
+// invalidDeliverer 模拟 sequencer 判定畸形:返回 Invalid=true 且 Seq=0。
+type invalidDeliverer struct{ calls int }
+
+func (d *invalidDeliverer) Send(context.Context, deliver.Outbound) (deliver.Result, error) {
+	d.calls++
+	return deliver.Result{Invalid: true}, nil
+}
+
+// TestRelayInvalidResultNotMarkedSent 验证 CV-04:sequencer 明确判畸形时
+// 绝不能以 seq=0 标记 sent —— 那是把事件静默丢弃。必须走失败路径(计
+// attempts,到上限进死信),留下 Error 日志与指标。
+func TestRelayInvalidResultNotMarkedSent(t *testing.T) {
+	evt := &convv1.ConvEvent{Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED, ConvId: "g:bad", ActorUid: 1, TargetUid: 2}
+	ob := newFakeOutbox(conv.OutboxRow{ID: 71, ConvID: "g:bad", Payload: eventPayload(t, evt)})
+	d := &invalidDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("drained %d, want 1", n)
+	}
+
+	ob.mu.Lock()
+	_, sent := ob.sent[71]
+	attempts := ob.rows[0].Attempts
+	ob.mu.Unlock()
+	if sent {
+		t.Fatal("invalid event must not be marked sent (seq=0 等于静默丢弃)")
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1(必须走失败/退避路径)", attempts)
+	}
+	if got := r.Stats().Failed; got != 1 {
+		t.Fatalf("Stats().Failed = %d, want 1", got)
+	}
+	if d.calls != 1 {
+		t.Fatalf("deliver calls = %d, want 1", d.calls)
+	}
 }

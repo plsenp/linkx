@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -131,7 +133,16 @@ type HandlerConfig struct {
 	// MaxPayload 是单帧 payload 上限,历史应答要按它截断。
 	// 默认 64KB,与 codec 的默认值一致。
 	MaxPayload int
-	Logger     *slog.Logger
+	// MaxAuthed 是已认证连接的全局上限,0 = 不限。
+	MaxAuthed int
+	// MaxAuthedPerUID 是每个 uid 的已认证连接上限,0 = 不限,默认 8。
+	// device 由客户端自报,同一 token 循环换 device 就能绕过 MaxUnauth;
+	// 这个上限是那个缺口的主要兜底。
+	MaxAuthedPerUID int
+	// MaxAuthedPerIP 是每个来源 IP 的已认证连接上限,0 = 不限。
+	// 注意 L4 代理是否保留源 IP 会改变这个值的实际含义。
+	MaxAuthedPerIP int
+	Logger          *slog.Logger
 }
 
 // Handler 实现 gwx.Handler 的上行链路。
@@ -157,7 +168,18 @@ type Handler struct {
 	maxFrame int
 	log      *slog.Logger
 
+	// 已认证连接配额。计数用一把锁保护:配额检查是认证路径上的一次性操作,
+	// 不在消息热路径上,没必要为它上分片/原子组合。
+	maxAuthed       int
+	maxAuthedPerUID int
+	maxAuthedPerIP  int
+	quotaMu         sync.Mutex
+	authedNow       int64
+	uidCount        map[int64]int
+	ipCount         map[string]int
+
 	authed, sent, failed atomic.Int64
+	quotaRejected        atomic.Int64
 }
 
 // NewHandler 构造 Handler。ctx 应当在整个进程生命周期内有效:它被取消时,
@@ -175,25 +197,34 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 	if cfg.MaxPayload <= 0 {
 		cfg.MaxPayload = defaultMaxPayload
 	}
+	if cfg.MaxAuthedPerUID <= 0 {
+		// 默认给多端设备留够余量,又不至于让一个 token 无限换 device。
+		cfg.MaxAuthedPerUID = 8
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Handler{
-		ctx:      ctx,
-		auth:     cfg.Auth,
-		sender:   cfg.Sender,
-		revoker:  cfg.Revoker,
-		presence: cfg.Presence,
-		history:  cfg.History,
-		exports:  cfg.Exports,
-		reads:    cfg.Reads,
-		convs:    cfg.Convs,
-		profiles: cfg.Profiles,
-		timeout:  cfg.SendTimeout,
-		histTmo:  cfg.HistoryTimeout,
-		convTmo:  cfg.ConvTimeout,
-		maxFrame: cfg.MaxPayload,
-		log:      cfg.Logger,
+		ctx:             ctx,
+		auth:            cfg.Auth,
+		sender:          cfg.Sender,
+		revoker:         cfg.Revoker,
+		presence:        cfg.Presence,
+		history:         cfg.History,
+		exports:         cfg.Exports,
+		reads:           cfg.Reads,
+		convs:           cfg.Convs,
+		profiles:        cfg.Profiles,
+		timeout:         cfg.SendTimeout,
+		histTmo:         cfg.HistoryTimeout,
+		convTmo:         cfg.ConvTimeout,
+		maxFrame:        cfg.MaxPayload,
+		log:             cfg.Logger,
+		maxAuthed:       cfg.MaxAuthed,
+		maxAuthedPerUID: cfg.MaxAuthedPerUID,
+		maxAuthedPerIP:  cfg.MaxAuthedPerIP,
+		uidCount:        make(map[int64]int),
+		ipCount:         make(map[string]int),
 	}
 }
 
@@ -202,12 +233,85 @@ func (h *Handler) Stats() (authed, sent, failed int64) {
 	return h.authed.Load(), h.sent.Load(), h.failed.Load()
 }
 
+// ConnStats 返回当前已认证连接数与配额拒绝累计数,供监控采集。
+func (h *Handler) ConnStats() (authedNow, rejected int64) {
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	return h.authedNow, h.quotaRejected.Load()
+}
+
+// admitAuthed 检查并登记一条已认证连接。拒绝时返回 error,gwx 会 Kick 该连接
+// (OnAuthed 返回 error 的既定语义),且不会触发 OnDeauthed —— 所以计数只在
+// 成功路径上增减。
+func (h *Handler) admitAuthed(c gwx.Conn) error {
+	uid := c.UID()
+	ip := remoteIP(c.RemoteAddr())
+
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	if h.maxAuthed > 0 && h.authedNow >= int64(h.maxAuthed) {
+		return fmt.Errorf("gateway: authed connections reached global limit %d", h.maxAuthed)
+	}
+	if h.maxAuthedPerUID > 0 && h.uidCount[uid] >= h.maxAuthedPerUID {
+		return fmt.Errorf("gateway: uid %d reached per-uid limit %d", uid, h.maxAuthedPerUID)
+	}
+	if h.maxAuthedPerIP > 0 && h.ipCount[ip] >= h.maxAuthedPerIP {
+		return fmt.Errorf("gateway: ip %s reached per-ip limit %d", ip, h.maxAuthedPerIP)
+	}
+	h.authedNow++
+	h.uidCount[uid]++
+	h.ipCount[ip]++
+	return nil
+}
+
+// releaseAuthed 归还 admitAuthed 的记账。顶号场景下 gwx 先关闭旧连接
+// (触发 OnDeauthed)再回调新连接的 OnAuthed,所以不会因为顶号误拒。
+func (h *Handler) releaseAuthed(c gwx.Conn) {
+	uid := c.UID()
+	ip := remoteIP(c.RemoteAddr())
+
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	if h.authedNow > 0 {
+		h.authedNow--
+	}
+	if n := h.uidCount[uid] - 1; n > 0 {
+		h.uidCount[uid] = n
+	} else {
+		delete(h.uidCount, uid)
+	}
+	if n := h.ipCount[ip] - 1; n > 0 {
+		h.ipCount[ip] = n
+	} else {
+		delete(h.ipCount, ip)
+	}
+}
+
+// remoteIP 取来源 IP(去掉端口)。解析失败按整串分桶 —— 宁可把不同来源
+// 合成一桶(可能误拒),也不要把同一来源拆成多桶(绕过配额)。
+func remoteIP(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
 func (h *Handler) OnConnect(c gwx.Conn) error {
 	h.log.Debug("connect", "id", c.ID(), "sid", sidOf(c), "remote", c.RemoteAddr())
 	return nil
 }
 
 func (h *Handler) OnAuthed(c gwx.Conn) error {
+	if err := h.admitAuthed(c); err != nil {
+		h.quotaRejected.Add(1)
+		h.log.Warn("authed connection rejected by quota",
+			"uid", c.UID(), "device", c.Device(), "remote", c.RemoteAddr(), "err", err)
+		return err
+	}
 	h.authed.Add(1)
 	uid, sid := c.UID(), sidOf(c)
 	h.log.Info("authed", "uid", uid, "device", c.Device(), "sid", sid)
@@ -224,6 +328,7 @@ func (h *Handler) OnAuthed(c gwx.Conn) error {
 }
 
 func (h *Handler) OnDeauthed(c gwx.Conn) {
+	h.releaseAuthed(c)
 	h.log.Info("deauthed", "uid", c.UID(), "sid", sidOf(c))
 }
 
@@ -654,14 +759,46 @@ func (h *Handler) clipHistory(msgs []*historyv1.Message, keepLatest bool) ([]*hi
 	return msgs, false
 }
 
+// frameBudget 按帧预算截断一组响应条目。
+//
+// 与 clipHistory 同一思路:逐条累加估算大小,不交给 codec 去报错 —— 编码
+// 失败发生在 reply 内部,那时没有优雅降级的余地,只能整帧丢弃,客户端看到
+// 的是一个超时。cost 由调用方给(每条固定开销 + 变长字段长度)。
+//
+// 返回截断后的切片和「是否还有下一页」。调用方负责用 kept 的最后一条填
+// 游标 —— 游标必须是 kept 里真实存在的条目,否则下一页会从错误的位置开始。
+func frameBudget[T any](maxFrame int, items []T, cost func(T) int) ([]T, bool) {
+	budget := maxFrame - historyFrameReserve
+	used := 0
+	for i, it := range items {
+		used += cost(it)
+		if used > budget {
+			return items[:i], true
+		}
+	}
+	return items, false
+}
+
 func (h *Handler) reply(c gwx.Conn, seq uint32, cmd uint16, m proto.Message) {
 	var payload []byte
 	if m != nil {
 		payload = encode(m)
+		if payload == nil {
+			// 编码失败(几乎只能是超限或内存)绝不能发空帧:客户端解析失败
+			// 后只会干等,服务端却没有任何信号。降级成错误帧并计数。
+			h.failed.Add(1)
+			h.log.Warn("encode reply failed, falling back to error frame",
+				"cmd", cmd, "sid", sidOf(c))
+			payload = encode(&gatewayv1.Error{Code: CodeInternal, Msg: "encode reply failed"})
+			cmd = CmdError
+		}
 	}
 	if err := c.Send(&gwx.Frame{Cmd: cmd, Seq: seq, Payload: payload}); err != nil {
 		// 下行是尽力而为:上行已经处理完,帧丢了由客户端超时重发兜底。
-		h.log.Debug("send frame failed", "cmd", cmd, "sid", sidOf(c), "err", err)
+		// 但超帧上限是确定性失败,必须计数并 Warn —— 否则「客户端永远收不到」
+		// 没有任何可观测信号。
+		h.failed.Add(1)
+		h.log.Warn("send frame failed", "cmd", cmd, "sid", sidOf(c), "err", err)
 	}
 }
 

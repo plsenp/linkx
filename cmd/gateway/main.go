@@ -121,6 +121,9 @@ func run(path string) error {
 		AuthTimeout:         cfg.AuthTimeout.Std(),
 		MaxUnauth:           cfg.MaxUnauth,
 		MaxUnauthPerIP:      cfg.MaxUnauthPerIP,
+		MaxAuthed:           cfg.MaxAuthed,
+		MaxAuthedPerUID:     cfg.MaxAuthedPerUID,
+		MaxAuthedPerIP:      cfg.MaxAuthedPerIP,
 		TLS:                 tlsCfg,
 		TLSHandshakeTimeout: cfg.TLS.HandshakeTimeout.Std(),
 		Logger:              log,
@@ -147,6 +150,15 @@ func run(path string) error {
 	mx.CounterFunc("gateway_authed_total", "认证通过的连接/请求数。", gst(srv.Stats, 0))
 	mx.CounterFunc("gateway_sent_total", "成功下发的帧数。", gst(srv.Stats, 1))
 	mx.CounterFunc("gateway_failed_total", "下发失败的帧数。", gst(srv.Stats, 2))
+	// 已认证连接配额:gauge 看当前水位,rejected 看是否有人撞墙。
+	mx.GaugeFunc("gateway_authed_connections", "当前已认证连接数。", func() float64 {
+		n, _ := srv.ConnStats()
+		return float64(n)
+	})
+	mx.CounterFunc("gateway_authed_rejected_total", "超过已认证连接配额被拒绝的连接数。", func() float64 {
+		_, rejected := srv.ConnStats()
+		return float64(rejected)
+	})
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- srv.Serve(rootCtx) }()
@@ -242,7 +254,20 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 		SelectDB:    cfg.Redis.DB,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("presence: 连接 redis %s 失败: %w", cfg.Redis.Addr, err)
+		// 启动瞬间连不上不该拖垮整个网关:Redis 的一次重启会让所有网关节点
+		// 起不来,而在线状态只是推送路由的索引,不是访问控制。降级为「本实例
+		// 不参与在线状态」并明确告知需要重启恢复 —— NewClient 失败意味着没有
+		// 可用的 client,运行期无法自动重连,这一点必须写进日志,不能沿用
+		// 「后续操作会自动重试」的说法。
+		//
+		// 需要严格 fail-closed 的部署(例如在线状态是硬依赖)可以设
+		// redis.require_on_start=true,让配置错误/依赖缺失在启动期暴露。
+		if cfg.Redis.RequireOnStart {
+			return nil, fmt.Errorf("presence: 连接 redis %s 失败(redis.require_on_start=true): %w", cfg.Redis.Addr, err)
+		}
+		log.Warn("presence: redis 启动时不可达,本实例暂不参与在线状态(需重启恢复);"+
+			"设 redis.require_on_start=true 可改为拒绝启动", "addr", cfg.Redis.Addr, "err", err)
+		return nil, nil
 	}
 	reg, err := presence.New(presence.Config{
 		Client:    rdb,
@@ -319,6 +344,10 @@ type config struct {
 		Password  string `json:"password"`
 		DB        int    `json:"db"`
 		KeyPrefix string `json:"key_prefix"`
+		// RequireOnStart=true 时,启动瞬间连不上 Redis 会拒绝启动;默认 false
+		// 表示降级为「本实例不参与在线状态」。在线状态是推送路由的索引、
+		// 不是访问控制,默认不应该因为一次 Redis 重启把所有网关打挂。
+		RequireOnStart bool `json:"require_on_start"`
 	} `json:"redis"`
 
 	// PresenceTTL 是单条连接在 Redis 里的存活时间,默认 90s。
@@ -335,7 +364,13 @@ type config struct {
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	MaxUnauth       int                `json:"max_unauth"`
 	MaxUnauthPerIP  int                `json:"max_unauth_per_ip"`
-	LogLevel        string             `json:"log_level"`
+	// MaxAuthed / MaxAuthedPerUID / MaxAuthedPerIP 是已认证连接的配额。
+	// 只配 MaxUnauth 不够:拿到有效 token 后循环换 device 就能无限建连。
+	// 0 = 不限(per_uid 缺省 8);L4 代理是否保留源 IP 会改变 per_ip 的实际含义。
+	MaxAuthed       int    `json:"max_authed"`
+	MaxAuthedPerUID int    `json:"max_authed_per_uid"`
+	MaxAuthedPerIP  int    `json:"max_authed_per_ip"`
+	LogLevel        string `json:"log_level"`
 
 	// Auth 两个方向都要:入站是 pusher 调 GatewayPushService,出站是网关
 	// 自己调 IngressService / HistoryService。

@@ -65,7 +65,7 @@ enum Cmd {
   CMD_READ_ACK = 19;           // S→C ReadAck
   CMD_READ_QUERY = 20;         // C→S ReadQuery
   CMD_READ_QUERY_RESULT = 21;  // S→C ReadQueryResult
-  CMD_DIALOGS = 22;            // C→S 空 payload
+  CMD_DIALOGS = 22;            // C→S DialogsRequest(旧客户端发空 payload,按第一页处理)
   CMD_DIALOGS_RESULT = 23;     // S→C DialogsResult
   // 群管理。一个命令而不是每操作一对:Cmd 是 uint8(上限 255),是最稀缺的
   // 协议资源;而这些操作的响应形状统一(成功/失败),状态变化全部通过已有的
@@ -304,10 +304,23 @@ message ReadQueryResult {
   repeated linkx.read.v1.ReadState reads = 1;
 }
 
+// DialogsRequest 是会话列表的分页请求。
+//
+// 旧客户端不发 payload(CMD_DIALOGS 原本是空请求),服务端必须把空 payload
+// 当成第一页,不能因此回 BadRequest。
+message DialogsRequest {
+  // after_conv 是上一页最后一条会话的 conv_id;空 = 第一页。
+  string after_conv = 1;
+}
+
 message DialogsResult {
   // 只包含群会话。单聊列表由客户端本地维护 —— 服务端没有"我有哪些
   // 单聊"的记录(单聊没有加入动作)。详见 linkx.read.v1 的包注释。
   repeated linkx.read.v1.Dialog dialogs = 1;
+  // has_more 表示按帧预算截断后还有下一页;next_conv 是下一页的游标
+  // (本页最后一条的 conv_id)。两者都为空/false 时列表已完整。
+  bool has_more = 2;
+  string next_conv = 3;
 }
 
 // ---- 会话管理 ----
@@ -407,11 +420,17 @@ message ConvMembersRequest {
   string conv = 1;
   // include_left=true 时返回已退群/被踢的行(客户端一般不需要)。
   bool include_left = 2;
+  // after_uid 是上一页最后一个成员的 uid;0 = 第一页。
+  // 成员按 uid 升序返回,分页与截断都依赖这个顺序。
+  int64 after_uid = 3;
 }
 
 message ConvMembersResult {
   repeated linkx.conv.v1.ConvMember members = 1;
   linkx.conv.v1.ConvInfo info = 2;
+  // has_more 表示按帧预算截断后还有下一页;next_uid 是下一页的游标。
+  bool has_more = 3;
+  int64 next_uid = 4;
 }
 
 // ProfilesRequest 批量取用户资料。一次最多 200 个 uid,超出按上限截断。

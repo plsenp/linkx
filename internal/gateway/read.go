@@ -86,6 +86,14 @@ func (h *Handler) handleDialogs(c gwx.Conn, f *gwx.Frame) error {
 		h.replyError(c, f.Seq, CodeInternal, "dialogs are not available on this gateway")
 		return nil
 	}
+	// 旧客户端发空 payload(CMD_DIALOGS 原本是空请求),按第一页处理。
+	var req gatewayv1.DialogsRequest
+	if len(f.Payload) > 0 {
+		if err := proto.Unmarshal(f.Payload, &req); err != nil {
+			h.replyError(c, f.Seq, CodeBadRequest, "malformed dialogs payload")
+			return nil
+		}
+	}
 	ctx, cancel := context.WithTimeout(h.ctx, h.histTmo)
 	defer cancel()
 	resp, err := h.reads.ListDialogs(ctx, &readv1.ListDialogsRequest{Uid: c.UID()})
@@ -94,10 +102,31 @@ func (h *Handler) handleDialogs(c gwx.Conn, f *gwx.Frame) error {
 		return nil
 	}
 
-	// 会话列表可能很长,但每条只有四个整数。这里不做帧预算裁剪:
-	// 200 个会话 × 每个约 30 字节 ≈ 6KB,离 64KB 的上限还差一个数量级。
-	// 真要撑爆的话说明一个用户有几千个群,那时该做的是分页,不是裁剪 ——
-	// 裁剪会让客户端以为"我的群变少了"。
-	h.reply(c, f.Seq, CmdDialogsResult, &gatewayv1.DialogsResult{Dialogs: resp.GetDialogs()})
+	// 会话按 conv_id 升序返回(SQL ORDER BY m.conv_id),游标是上一页最后
+	// 一条的 conv_id —— 用 conv_id 而不是下标,两次请求之间加群/退群不会
+	// 让分页漂移。
+	dialogs := resp.GetDialogs()
+	if after := req.GetAfterConv(); after != "" {
+		i := 0
+		for i < len(dialogs) && dialogs[i].GetConv() <= after {
+			i++
+		}
+		dialogs = dialogs[i:]
+	}
+
+	// 帧预算:每条 = conv/name/avatar 三个变长字段 + 五个 varint 与 tag。
+	// 按实际长度估,再加 48 字节固定开销(偏大,截断宁早不晚)。
+	kept, truncated := frameBudget(h.maxFrame, dialogs, func(d *readv1.Dialog) int {
+		return len(d.GetConv()) + len(d.GetName()) + len(d.GetAvatar()) + 48
+	})
+	var nextConv string
+	if n := len(kept); n > 0 {
+		nextConv = kept[n-1].GetConv()
+	}
+	h.reply(c, f.Seq, CmdDialogsResult, &gatewayv1.DialogsResult{
+		Dialogs:  kept,
+		HasMore:  truncated,
+		NextConv: nextConv,
+	})
 	return nil
 }

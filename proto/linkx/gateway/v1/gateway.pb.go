@@ -72,7 +72,7 @@ const (
 	Cmd_CMD_READ_ACK          Cmd = 19 // S→C ReadAck
 	Cmd_CMD_READ_QUERY        Cmd = 20 // C→S ReadQuery
 	Cmd_CMD_READ_QUERY_RESULT Cmd = 21 // S→C ReadQueryResult
-	Cmd_CMD_DIALOGS           Cmd = 22 // C→S 空 payload
+	Cmd_CMD_DIALOGS           Cmd = 22 // C→S DialogsRequest(旧客户端发空 payload,按第一页处理)
 	Cmd_CMD_DIALOGS_RESULT    Cmd = 23 // S→C DialogsResult
 	// 群管理。一个命令而不是每操作一对:Cmd 是 uint8(上限 255),是最稀缺的
 	// 协议资源;而这些操作的响应形状统一(成功/失败),状态变化全部通过已有的
@@ -1437,18 +1437,71 @@ func (x *ReadQueryResult) GetReads() []*v11.ReadState {
 	return nil
 }
 
+// DialogsRequest 是会话列表的分页请求。
+//
+// 旧客户端不发 payload(CMD_DIALOGS 原本是空请求),服务端必须把空 payload
+// 当成第一页,不能因此回 BadRequest。
+type DialogsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// after_conv 是上一页最后一条会话的 conv_id;空 = 第一页。
+	AfterConv     string `protobuf:"bytes,1,opt,name=after_conv,json=afterConv,proto3" json:"after_conv,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DialogsRequest) Reset() {
+	*x = DialogsRequest{}
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DialogsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DialogsRequest) ProtoMessage() {}
+
+func (x *DialogsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DialogsRequest.ProtoReflect.Descriptor instead.
+func (*DialogsRequest) Descriptor() ([]byte, []int) {
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *DialogsRequest) GetAfterConv() string {
+	if x != nil {
+		return x.AfterConv
+	}
+	return ""
+}
+
 type DialogsResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 只包含群会话。单聊列表由客户端本地维护 —— 服务端没有"我有哪些
 	// 单聊"的记录(单聊没有加入动作)。详见 linkx.read.v1 的包注释。
-	Dialogs       []*v11.Dialog `protobuf:"bytes,1,rep,name=dialogs,proto3" json:"dialogs,omitempty"`
+	Dialogs []*v11.Dialog `protobuf:"bytes,1,rep,name=dialogs,proto3" json:"dialogs,omitempty"`
+	// has_more 表示按帧预算截断后还有下一页;next_conv 是下一页的游标
+	// (本页最后一条的 conv_id)。两者都为空/false 时列表已完整。
+	HasMore       bool   `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	NextConv      string `protobuf:"bytes,3,opt,name=next_conv,json=nextConv,proto3" json:"next_conv,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DialogsResult) Reset() {
 	*x = DialogsResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1460,7 +1513,7 @@ func (x *DialogsResult) String() string {
 func (*DialogsResult) ProtoMessage() {}
 
 func (x *DialogsResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[19]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1473,7 +1526,7 @@ func (x *DialogsResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DialogsResult.ProtoReflect.Descriptor instead.
 func (*DialogsResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{19}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *DialogsResult) GetDialogs() []*v11.Dialog {
@@ -1481,6 +1534,20 @@ func (x *DialogsResult) GetDialogs() []*v11.Dialog {
 		return x.Dialogs
 	}
 	return nil
+}
+
+func (x *DialogsResult) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
+}
+
+func (x *DialogsResult) GetNextConv() string {
+	if x != nil {
+		return x.NextConv
+	}
+	return ""
 }
 
 // ---- 会话管理 ----
@@ -1513,7 +1580,7 @@ type ConvOpRequest struct {
 
 func (x *ConvOpRequest) Reset() {
 	*x = ConvOpRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1525,7 +1592,7 @@ func (x *ConvOpRequest) String() string {
 func (*ConvOpRequest) ProtoMessage() {}
 
 func (x *ConvOpRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[20]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1538,7 +1605,7 @@ func (x *ConvOpRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpRequest.ProtoReflect.Descriptor instead.
 func (*ConvOpRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{20}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ConvOpRequest) GetOp() isConvOpRequest_Op {
@@ -1659,7 +1726,7 @@ type ConvOpUpdateInfo struct {
 
 func (x *ConvOpUpdateInfo) Reset() {
 	*x = ConvOpUpdateInfo{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1671,7 +1738,7 @@ func (x *ConvOpUpdateInfo) String() string {
 func (*ConvOpUpdateInfo) ProtoMessage() {}
 
 func (x *ConvOpUpdateInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[21]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1684,7 +1751,7 @@ func (x *ConvOpUpdateInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpUpdateInfo.ProtoReflect.Descriptor instead.
 func (*ConvOpUpdateInfo) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{21}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ConvOpUpdateInfo) GetConv() string {
@@ -1733,7 +1800,7 @@ type ConvOpCreate struct {
 
 func (x *ConvOpCreate) Reset() {
 	*x = ConvOpCreate{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1745,7 +1812,7 @@ func (x *ConvOpCreate) String() string {
 func (*ConvOpCreate) ProtoMessage() {}
 
 func (x *ConvOpCreate) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[22]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1758,7 +1825,7 @@ func (x *ConvOpCreate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpCreate.ProtoReflect.Descriptor instead.
 func (*ConvOpCreate) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{22}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ConvOpCreate) GetConv() string {
@@ -1788,7 +1855,7 @@ type ConvOpAdd struct {
 
 func (x *ConvOpAdd) Reset() {
 	*x = ConvOpAdd{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1800,7 +1867,7 @@ func (x *ConvOpAdd) String() string {
 func (*ConvOpAdd) ProtoMessage() {}
 
 func (x *ConvOpAdd) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[23]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1813,7 +1880,7 @@ func (x *ConvOpAdd) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpAdd.ProtoReflect.Descriptor instead.
 func (*ConvOpAdd) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{23}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ConvOpAdd) GetConv() string {
@@ -1847,7 +1914,7 @@ type ConvOpRemove struct {
 
 func (x *ConvOpRemove) Reset() {
 	*x = ConvOpRemove{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1859,7 +1926,7 @@ func (x *ConvOpRemove) String() string {
 func (*ConvOpRemove) ProtoMessage() {}
 
 func (x *ConvOpRemove) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[24]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1872,7 +1939,7 @@ func (x *ConvOpRemove) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpRemove.ProtoReflect.Descriptor instead.
 func (*ConvOpRemove) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{24}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ConvOpRemove) GetConv() string {
@@ -1904,7 +1971,7 @@ type ConvOpTransferOwner struct {
 
 func (x *ConvOpTransferOwner) Reset() {
 	*x = ConvOpTransferOwner{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1916,7 +1983,7 @@ func (x *ConvOpTransferOwner) String() string {
 func (*ConvOpTransferOwner) ProtoMessage() {}
 
 func (x *ConvOpTransferOwner) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[25]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1929,7 +1996,7 @@ func (x *ConvOpTransferOwner) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpTransferOwner.ProtoReflect.Descriptor instead.
 func (*ConvOpTransferOwner) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{25}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ConvOpTransferOwner) GetConv() string {
@@ -1956,7 +2023,7 @@ type ConvOpDissolve struct {
 
 func (x *ConvOpDissolve) Reset() {
 	*x = ConvOpDissolve{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[26]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1968,7 +2035,7 @@ func (x *ConvOpDissolve) String() string {
 func (*ConvOpDissolve) ProtoMessage() {}
 
 func (x *ConvOpDissolve) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[26]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1981,7 +2048,7 @@ func (x *ConvOpDissolve) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpDissolve.ProtoReflect.Descriptor instead.
 func (*ConvOpDissolve) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{26}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ConvOpDissolve) GetConv() string {
@@ -2005,7 +2072,7 @@ type ConvOpResult struct {
 
 func (x *ConvOpResult) Reset() {
 	*x = ConvOpResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[27]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2017,7 +2084,7 @@ func (x *ConvOpResult) String() string {
 func (*ConvOpResult) ProtoMessage() {}
 
 func (x *ConvOpResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[27]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2030,7 +2097,7 @@ func (x *ConvOpResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvOpResult.ProtoReflect.Descriptor instead.
 func (*ConvOpResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{27}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{28}
 }
 
 // ConvMembersRequest 拉群成员列表。uid 由网关从连接取。
@@ -2038,14 +2105,17 @@ type ConvMembersRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Conv  string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
 	// include_left=true 时返回已退群/被踢的行(客户端一般不需要)。
-	IncludeLeft   bool `protobuf:"varint,2,opt,name=include_left,json=includeLeft,proto3" json:"include_left,omitempty"`
+	IncludeLeft bool `protobuf:"varint,2,opt,name=include_left,json=includeLeft,proto3" json:"include_left,omitempty"`
+	// after_uid 是上一页最后一个成员的 uid;0 = 第一页。
+	// 成员按 uid 升序返回,分页与截断都依赖这个顺序。
+	AfterUid      int64 `protobuf:"varint,3,opt,name=after_uid,json=afterUid,proto3" json:"after_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConvMembersRequest) Reset() {
 	*x = ConvMembersRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[28]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2057,7 +2127,7 @@ func (x *ConvMembersRequest) String() string {
 func (*ConvMembersRequest) ProtoMessage() {}
 
 func (x *ConvMembersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[28]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2070,7 +2140,7 @@ func (x *ConvMembersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvMembersRequest.ProtoReflect.Descriptor instead.
 func (*ConvMembersRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{28}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ConvMembersRequest) GetConv() string {
@@ -2087,17 +2157,27 @@ func (x *ConvMembersRequest) GetIncludeLeft() bool {
 	return false
 }
 
+func (x *ConvMembersRequest) GetAfterUid() int64 {
+	if x != nil {
+		return x.AfterUid
+	}
+	return 0
+}
+
 type ConvMembersResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Members       []*v12.ConvMember      `protobuf:"bytes,1,rep,name=members,proto3" json:"members,omitempty"`
-	Info          *v12.ConvInfo          `protobuf:"bytes,2,opt,name=info,proto3" json:"info,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Members []*v12.ConvMember      `protobuf:"bytes,1,rep,name=members,proto3" json:"members,omitempty"`
+	Info    *v12.ConvInfo          `protobuf:"bytes,2,opt,name=info,proto3" json:"info,omitempty"`
+	// has_more 表示按帧预算截断后还有下一页;next_uid 是下一页的游标。
+	HasMore       bool  `protobuf:"varint,3,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	NextUid       int64 `protobuf:"varint,4,opt,name=next_uid,json=nextUid,proto3" json:"next_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConvMembersResult) Reset() {
 	*x = ConvMembersResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[29]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2109,7 +2189,7 @@ func (x *ConvMembersResult) String() string {
 func (*ConvMembersResult) ProtoMessage() {}
 
 func (x *ConvMembersResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[29]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2122,7 +2202,7 @@ func (x *ConvMembersResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvMembersResult.ProtoReflect.Descriptor instead.
 func (*ConvMembersResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{29}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ConvMembersResult) GetMembers() []*v12.ConvMember {
@@ -2139,6 +2219,20 @@ func (x *ConvMembersResult) GetInfo() *v12.ConvInfo {
 	return nil
 }
 
+func (x *ConvMembersResult) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
+}
+
+func (x *ConvMembersResult) GetNextUid() int64 {
+	if x != nil {
+		return x.NextUid
+	}
+	return 0
+}
+
 // ProfilesRequest 批量取用户资料。一次最多 200 个 uid,超出按上限截断。
 type ProfilesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2149,7 +2243,7 @@ type ProfilesRequest struct {
 
 func (x *ProfilesRequest) Reset() {
 	*x = ProfilesRequest{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[30]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2161,7 +2255,7 @@ func (x *ProfilesRequest) String() string {
 func (*ProfilesRequest) ProtoMessage() {}
 
 func (x *ProfilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[30]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2174,7 +2268,7 @@ func (x *ProfilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfilesRequest.ProtoReflect.Descriptor instead.
 func (*ProfilesRequest) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{30}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ProfilesRequest) GetUids() []int64 {
@@ -2193,7 +2287,7 @@ type ProfilesResult struct {
 
 func (x *ProfilesResult) Reset() {
 	*x = ProfilesResult{}
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[31]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2205,7 +2299,7 @@ func (x *ProfilesResult) String() string {
 func (*ProfilesResult) ProtoMessage() {}
 
 func (x *ProfilesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[31]
+	mi := &file_linkx_gateway_v1_gateway_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2218,7 +2312,7 @@ func (x *ProfilesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfilesResult.ProtoReflect.Descriptor instead.
 func (*ProfilesResult) Descriptor() ([]byte, []int) {
-	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{31}
+	return file_linkx_gateway_v1_gateway_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ProfilesResult) GetProfiles() []*v13.Profile {
@@ -2300,9 +2394,14 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x12\n" +
 	"\x04uids\x18\x02 \x03(\x03R\x04uids\"A\n" +
 	"\x0fReadQueryResult\x12.\n" +
-	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"@\n" +
+	"\x05reads\x18\x01 \x03(\v2\x18.linkx.read.v1.ReadStateR\x05reads\"/\n" +
+	"\x0eDialogsRequest\x12\x1d\n" +
+	"\n" +
+	"after_conv\x18\x01 \x01(\tR\tafterConv\"x\n" +
 	"\rDialogsResult\x12/\n" +
-	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs\"\x91\x03\n" +
+	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs\x12\x19\n" +
+	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x1b\n" +
+	"\tnext_conv\x18\x03 \x01(\tR\bnextConv\"\x91\x03\n" +
 	"\rConvOpRequest\x128\n" +
 	"\x06create\x18\x01 \x01(\v2\x1e.linkx.gateway.v1.ConvOpCreateH\x00R\x06create\x12/\n" +
 	"\x03add\x18\x02 \x01(\v2\x1b.linkx.gateway.v1.ConvOpAddH\x00R\x03add\x128\n" +
@@ -2334,13 +2433,16 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x03uid\x18\x02 \x01(\x03R\x03uid\"$\n" +
 	"\x0eConvOpDissolve\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\"\x0e\n" +
-	"\fConvOpResult\"K\n" +
+	"\fConvOpResult\"h\n" +
 	"\x12ConvMembersRequest\x12\x12\n" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12!\n" +
-	"\finclude_left\x18\x02 \x01(\bR\vincludeLeft\"u\n" +
+	"\finclude_left\x18\x02 \x01(\bR\vincludeLeft\x12\x1b\n" +
+	"\tafter_uid\x18\x03 \x01(\x03R\bafterUid\"\xab\x01\n" +
 	"\x11ConvMembersResult\x123\n" +
 	"\amembers\x18\x01 \x03(\v2\x19.linkx.conv.v1.ConvMemberR\amembers\x12+\n" +
-	"\x04info\x18\x02 \x01(\v2\x17.linkx.conv.v1.ConvInfoR\x04info\"%\n" +
+	"\x04info\x18\x02 \x01(\v2\x17.linkx.conv.v1.ConvInfoR\x04info\x12\x19\n" +
+	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x19\n" +
+	"\bnext_uid\x18\x04 \x01(\x03R\anextUid\"%\n" +
 	"\x0fProfilesRequest\x12\x12\n" +
 	"\x04uids\x18\x01 \x03(\x03R\x04uids\"G\n" +
 	"\x0eProfilesResult\x125\n" +
@@ -2412,7 +2514,7 @@ func file_linkx_gateway_v1_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_linkx_gateway_v1_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_linkx_gateway_v1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(Cmd)(0),                    // 0: linkx.gateway.v1.Cmd
 	(ErrorCode)(0),              // 1: linkx.gateway.v1.ErrorCode
@@ -2435,48 +2537,49 @@ var file_linkx_gateway_v1_gateway_proto_goTypes = []any{
 	(*ReadAck)(nil),             // 18: linkx.gateway.v1.ReadAck
 	(*ReadQuery)(nil),           // 19: linkx.gateway.v1.ReadQuery
 	(*ReadQueryResult)(nil),     // 20: linkx.gateway.v1.ReadQueryResult
-	(*DialogsResult)(nil),       // 21: linkx.gateway.v1.DialogsResult
-	(*ConvOpRequest)(nil),       // 22: linkx.gateway.v1.ConvOpRequest
-	(*ConvOpUpdateInfo)(nil),    // 23: linkx.gateway.v1.ConvOpUpdateInfo
-	(*ConvOpCreate)(nil),        // 24: linkx.gateway.v1.ConvOpCreate
-	(*ConvOpAdd)(nil),           // 25: linkx.gateway.v1.ConvOpAdd
-	(*ConvOpRemove)(nil),        // 26: linkx.gateway.v1.ConvOpRemove
-	(*ConvOpTransferOwner)(nil), // 27: linkx.gateway.v1.ConvOpTransferOwner
-	(*ConvOpDissolve)(nil),      // 28: linkx.gateway.v1.ConvOpDissolve
-	(*ConvOpResult)(nil),        // 29: linkx.gateway.v1.ConvOpResult
-	(*ConvMembersRequest)(nil),  // 30: linkx.gateway.v1.ConvMembersRequest
-	(*ConvMembersResult)(nil),   // 31: linkx.gateway.v1.ConvMembersResult
-	(*ProfilesRequest)(nil),     // 32: linkx.gateway.v1.ProfilesRequest
-	(*ProfilesResult)(nil),      // 33: linkx.gateway.v1.ProfilesResult
-	(v1.Direction)(0),           // 34: linkx.history.v1.Direction
-	(*v1.Message)(nil),          // 35: linkx.history.v1.Message
-	(v1.OlderState)(0),          // 36: linkx.history.v1.OlderState
-	(*v1.ExportTask)(nil),       // 37: linkx.history.v1.ExportTask
-	(*v11.ReadState)(nil),       // 38: linkx.read.v1.ReadState
-	(*v11.Dialog)(nil),          // 39: linkx.read.v1.Dialog
-	(*v12.ConvMember)(nil),      // 40: linkx.conv.v1.ConvMember
-	(*v12.ConvInfo)(nil),        // 41: linkx.conv.v1.ConvInfo
-	(*v13.Profile)(nil),         // 42: linkx.profile.v1.Profile
+	(*DialogsRequest)(nil),      // 21: linkx.gateway.v1.DialogsRequest
+	(*DialogsResult)(nil),       // 22: linkx.gateway.v1.DialogsResult
+	(*ConvOpRequest)(nil),       // 23: linkx.gateway.v1.ConvOpRequest
+	(*ConvOpUpdateInfo)(nil),    // 24: linkx.gateway.v1.ConvOpUpdateInfo
+	(*ConvOpCreate)(nil),        // 25: linkx.gateway.v1.ConvOpCreate
+	(*ConvOpAdd)(nil),           // 26: linkx.gateway.v1.ConvOpAdd
+	(*ConvOpRemove)(nil),        // 27: linkx.gateway.v1.ConvOpRemove
+	(*ConvOpTransferOwner)(nil), // 28: linkx.gateway.v1.ConvOpTransferOwner
+	(*ConvOpDissolve)(nil),      // 29: linkx.gateway.v1.ConvOpDissolve
+	(*ConvOpResult)(nil),        // 30: linkx.gateway.v1.ConvOpResult
+	(*ConvMembersRequest)(nil),  // 31: linkx.gateway.v1.ConvMembersRequest
+	(*ConvMembersResult)(nil),   // 32: linkx.gateway.v1.ConvMembersResult
+	(*ProfilesRequest)(nil),     // 33: linkx.gateway.v1.ProfilesRequest
+	(*ProfilesResult)(nil),      // 34: linkx.gateway.v1.ProfilesResult
+	(v1.Direction)(0),           // 35: linkx.history.v1.Direction
+	(*v1.Message)(nil),          // 36: linkx.history.v1.Message
+	(v1.OlderState)(0),          // 37: linkx.history.v1.OlderState
+	(*v1.ExportTask)(nil),       // 38: linkx.history.v1.ExportTask
+	(*v11.ReadState)(nil),       // 39: linkx.read.v1.ReadState
+	(*v11.Dialog)(nil),          // 40: linkx.read.v1.Dialog
+	(*v12.ConvMember)(nil),      // 41: linkx.conv.v1.ConvMember
+	(*v12.ConvInfo)(nil),        // 42: linkx.conv.v1.ConvInfo
+	(*v13.Profile)(nil),         // 43: linkx.profile.v1.Profile
 }
 var file_linkx_gateway_v1_gateway_proto_depIdxs = []int32{
 	1,  // 0: linkx.gateway.v1.Error.code:type_name -> linkx.gateway.v1.ErrorCode
-	34, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
-	35, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
-	36, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
-	34, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
-	37, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
-	37, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
-	38, // 7: linkx.gateway.v1.ReadQueryResult.reads:type_name -> linkx.read.v1.ReadState
-	39, // 8: linkx.gateway.v1.DialogsResult.dialogs:type_name -> linkx.read.v1.Dialog
-	24, // 9: linkx.gateway.v1.ConvOpRequest.create:type_name -> linkx.gateway.v1.ConvOpCreate
-	25, // 10: linkx.gateway.v1.ConvOpRequest.add:type_name -> linkx.gateway.v1.ConvOpAdd
-	26, // 11: linkx.gateway.v1.ConvOpRequest.remove:type_name -> linkx.gateway.v1.ConvOpRemove
-	28, // 12: linkx.gateway.v1.ConvOpRequest.dissolve:type_name -> linkx.gateway.v1.ConvOpDissolve
-	27, // 13: linkx.gateway.v1.ConvOpRequest.transfer_owner:type_name -> linkx.gateway.v1.ConvOpTransferOwner
-	23, // 14: linkx.gateway.v1.ConvOpRequest.update_info:type_name -> linkx.gateway.v1.ConvOpUpdateInfo
-	40, // 15: linkx.gateway.v1.ConvMembersResult.members:type_name -> linkx.conv.v1.ConvMember
-	41, // 16: linkx.gateway.v1.ConvMembersResult.info:type_name -> linkx.conv.v1.ConvInfo
-	42, // 17: linkx.gateway.v1.ProfilesResult.profiles:type_name -> linkx.profile.v1.Profile
+	35, // 1: linkx.gateway.v1.HistoryRequest.direction:type_name -> linkx.history.v1.Direction
+	36, // 2: linkx.gateway.v1.HistoryResult.msgs:type_name -> linkx.history.v1.Message
+	37, // 3: linkx.gateway.v1.HistoryResult.older:type_name -> linkx.history.v1.OlderState
+	35, // 4: linkx.gateway.v1.ExportCreateRequest.direction:type_name -> linkx.history.v1.Direction
+	38, // 5: linkx.gateway.v1.ExportCreateResult.task:type_name -> linkx.history.v1.ExportTask
+	38, // 6: linkx.gateway.v1.ExportGetResult.task:type_name -> linkx.history.v1.ExportTask
+	39, // 7: linkx.gateway.v1.ReadQueryResult.reads:type_name -> linkx.read.v1.ReadState
+	40, // 8: linkx.gateway.v1.DialogsResult.dialogs:type_name -> linkx.read.v1.Dialog
+	25, // 9: linkx.gateway.v1.ConvOpRequest.create:type_name -> linkx.gateway.v1.ConvOpCreate
+	26, // 10: linkx.gateway.v1.ConvOpRequest.add:type_name -> linkx.gateway.v1.ConvOpAdd
+	27, // 11: linkx.gateway.v1.ConvOpRequest.remove:type_name -> linkx.gateway.v1.ConvOpRemove
+	29, // 12: linkx.gateway.v1.ConvOpRequest.dissolve:type_name -> linkx.gateway.v1.ConvOpDissolve
+	28, // 13: linkx.gateway.v1.ConvOpRequest.transfer_owner:type_name -> linkx.gateway.v1.ConvOpTransferOwner
+	24, // 14: linkx.gateway.v1.ConvOpRequest.update_info:type_name -> linkx.gateway.v1.ConvOpUpdateInfo
+	41, // 15: linkx.gateway.v1.ConvMembersResult.members:type_name -> linkx.conv.v1.ConvMember
+	42, // 16: linkx.gateway.v1.ConvMembersResult.info:type_name -> linkx.conv.v1.ConvInfo
+	43, // 17: linkx.gateway.v1.ProfilesResult.profiles:type_name -> linkx.profile.v1.Profile
 	18, // [18:18] is the sub-list for method output_type
 	18, // [18:18] is the sub-list for method input_type
 	18, // [18:18] is the sub-list for extension type_name
@@ -2489,7 +2592,7 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 	if File_linkx_gateway_v1_gateway_proto != nil {
 		return
 	}
-	file_linkx_gateway_v1_gateway_proto_msgTypes[20].OneofWrappers = []any{
+	file_linkx_gateway_v1_gateway_proto_msgTypes[21].OneofWrappers = []any{
 		(*ConvOpRequest_Create)(nil),
 		(*ConvOpRequest_Add)(nil),
 		(*ConvOpRequest_Remove)(nil),
@@ -2497,14 +2600,14 @@ func file_linkx_gateway_v1_gateway_proto_init() {
 		(*ConvOpRequest_TransferOwner)(nil),
 		(*ConvOpRequest_UpdateInfo)(nil),
 	}
-	file_linkx_gateway_v1_gateway_proto_msgTypes[21].OneofWrappers = []any{}
+	file_linkx_gateway_v1_gateway_proto_msgTypes[22].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_linkx_gateway_v1_gateway_proto_rawDesc), len(file_linkx_gateway_v1_gateway_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   32,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

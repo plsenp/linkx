@@ -53,6 +53,12 @@ type Config struct {
 	AuthTimeout    time.Duration // 接入后必须完成认证的时限,默认 10s
 	MaxUnauth      int           // 全进程未认证连接上限,默认 10000
 	MaxUnauthPerIP int           // 每 IP 未认证连接上限,默认 200
+	// MaxAuthed / MaxAuthedPerUID / MaxAuthedPerIP 是**已认证**连接的配额。
+	// MaxUnauth 只覆盖认证前的窗口:拿到有效 token 后循环换 device 就能无限
+	// 建连,所以认证后还需要这三道闸。0 = 不限;MaxAuthedPerUID 默认 8。
+	MaxAuthed       int
+	MaxAuthedPerUID int
+	MaxAuthedPerIP  int
 	// TLS 非 nil 时**整条监听链路强制 TLS**:监听器被 tls.NewListener 包装,
 	// 解密后的字节流才交给 mux 做帧/WS 分流。所以配了它之后客户端只能用
 	// tls:// 或 wss://,明文连接在握手阶段就失败 —— 这正是生产要的:
@@ -93,6 +99,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxUnauthPerIP <= 0 {
 		c.MaxUnauthPerIP = 200
+	}
+	if c.MaxAuthedPerUID <= 0 {
+		c.MaxAuthedPerUID = 8
 	}
 	if c.TLSHandshakeTimeout <= 0 {
 		c.TLSHandshakeTimeout = 10 * time.Second
@@ -145,20 +154,23 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	h := NewHandler(ctx, HandlerConfig{
-		Auth:           cfg.Auth,
-		Sender:         cfg.Sender,
-		Revoker:        cfg.Revoker,
-		Presence:       cfg.Presence,
-		History:        cfg.History,
-		Exports:        cfg.Exports,
-		Reads:          cfg.Reads,
-		Convs:          cfg.Convs,
-		Profiles:       cfg.Profiles,
-		SendTimeout:    cfg.SendTimeout,
-		HistoryTimeout: cfg.HistoryTimeout,
-		ConvTimeout:    cfg.ConvTimeout,
-		MaxPayload:     cfg.MaxPayload,
-		Logger:         cfg.Logger,
+		Auth:            cfg.Auth,
+		Sender:          cfg.Sender,
+		Revoker:         cfg.Revoker,
+		Presence:        cfg.Presence,
+		History:         cfg.History,
+		Exports:         cfg.Exports,
+		Reads:           cfg.Reads,
+		Convs:           cfg.Convs,
+		Profiles:        cfg.Profiles,
+		SendTimeout:     cfg.SendTimeout,
+		HistoryTimeout:  cfg.HistoryTimeout,
+		ConvTimeout:     cfg.ConvTimeout,
+		MaxPayload:      cfg.MaxPayload,
+		MaxAuthed:       cfg.MaxAuthed,
+		MaxAuthedPerUID: cfg.MaxAuthedPerUID,
+		MaxAuthedPerIP:  cfg.MaxAuthedPerIP,
+		Logger:          cfg.Logger,
 	})
 
 	opts := append([]gwx.Option{gwx.WithTransport(tr, cd)}, serverOptions(h, cfg)...)
@@ -231,6 +243,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // Stats 返回接入层的累计计数。
 func (s *Server) Stats() (authed, sent, failed int64) { return s.h.Stats() }
+
+// ConnStats 返回当前已认证连接数与配额拒绝累计数,供监控采集。
+func (s *Server) ConnStats() (authedNow, rejected int64) { return s.h.ConnStats() }
 
 // Online 返回当前连接数(含未认证)。
 func (s *Server) Online() int64 { return s.srv.Online() }

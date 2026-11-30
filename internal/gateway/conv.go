@@ -201,9 +201,36 @@ func (h *Handler) handleConvMembers(c gwx.Conn, f *gwx.Frame) error {
 		h.replyGRPCError(c, f.Seq, err, "list members failed", "conv", req.GetConv(), "uid", c.UID())
 		return nil
 	}
+
+	// 成员按 uid 升序返回(ConvService 的 ORDER BY uid),分页游标就是
+	// 「上一页最后一个 uid」—— 用 uid 而不是下标,因为两次请求之间成员可能
+	// 变化,下标会漂移。
+	members := resp.GetMembers()
+	if after := req.GetAfterUid(); after > 0 {
+		i := 0
+		for i < len(members) && members[i].GetUid() <= after {
+			i++
+		}
+		members = members[i:]
+	}
+
+	// 帧预算:ConvInfo 的变长字段(name/avatar/announcement)也要占预算,
+	// 否则「成员刚好装下、info 把帧撑爆」照样整帧丢弃。每条成员按 16 字节
+	// 估(uid/role/state/muted_until/joined_ms 五个 varint + tag),偏大。
+	infoCost := len(resp.GetInfo().GetName()) + len(resp.GetInfo().GetAvatar()) +
+		len(resp.GetInfo().GetAnnouncement()) + 128
+	kept, truncated := frameBudget(h.maxFrame-infoCost, members, func(m *convv1.ConvMember) int {
+		return 16
+	})
+	var nextUID int64
+	if n := len(kept); n > 0 {
+		nextUID = kept[n-1].GetUid()
+	}
 	h.reply(c, f.Seq, CmdConvMembersResult, &gatewayv1.ConvMembersResult{
-		Members: resp.GetMembers(),
+		Members: kept,
 		Info:    resp.GetInfo(),
+		HasMore: truncated,
+		NextUid: nextUID,
 	})
 	return nil
 }

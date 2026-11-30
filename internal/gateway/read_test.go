@@ -210,9 +210,9 @@ func TestReadQueryPassesUIDs(t *testing.T) {
 	}
 }
 
-// Dialogs 的 payload 是空的(uid 来自连接),所以不解析它 —— 客户端传
-// 什么都不影响结果。这条断言守的是"别把 uid 从 payload 里读出来"。
-func TestDialogsIgnoresPayload(t *testing.T) {
+// Dialogs 的 payload 现在只承载分页游标(after_conv);uid 仍然来自连接。
+// 这条断言守的是"别把 uid 从 payload 里读出来"。
+func TestDialogsUsesConnectionIdentity(t *testing.T) {
 	rd := &fakeReads{}
 	cfg := testConfig()
 	cfg.Reads = rd
@@ -220,8 +220,8 @@ func TestDialogsIgnoresPayload(t *testing.T) {
 	p := connect(t, tr, "10.1.0.6:1000")
 	auth(t, p, "tk-1", "ios")
 
-	// 故意塞一段垃圾 payload:它不该导致 BAD_REQUEST。
-	if err := p.Send(&gwx.Frame{Cmd: CmdDialogs, Seq: 9, Payload: []byte{0xff, 0x01}}); err != nil {
+	// 合法分页请求:游标透传,uid 必须取自连接(7),不是 payload 里能编造的东西。
+	if err := p.Send(&gwx.Frame{Cmd: CmdDialogs, Seq: 9, Payload: mustEncode(t, &gatewayv1.DialogsRequest{AfterConv: "g:0"})}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	f := recv(t, p)
@@ -239,6 +239,25 @@ func TestDialogsIgnoresPayload(t *testing.T) {
 	defer rd.mu.Unlock()
 	if len(rd.dialogs) != 1 || rd.dialogs[0].GetUid() != 7 {
 		t.Fatalf("dialogs 请求 = %+v", rd.dialogs)
+	}
+}
+
+// 非法分页 payload 回 BAD_REQUEST:旧版 CMD_DIALOGS 是空请求,只有新客户端
+// 才会带 payload,畸形说明客户端 bug,静默当第一页会让分页永远停在原地。
+func TestDialogsMalformedPayload(t *testing.T) {
+	rd := &fakeReads{}
+	cfg := testConfig()
+	cfg.Reads = rd
+	_, tr := start(t, cfg, &fakeSender{})
+	p := connect(t, tr, "10.1.0.8:1000")
+	auth(t, p, "tk-1", "ios")
+
+	if err := p.Send(&gwx.Frame{Cmd: CmdDialogs, Seq: 9, Payload: []byte{0xff, 0x01}}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	f := recv(t, p)
+	if f.Cmd != CmdError {
+		t.Fatalf("cmd=%d, want CmdError for malformed dialogs payload", f.Cmd)
 	}
 }
 

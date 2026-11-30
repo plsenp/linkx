@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,6 +114,10 @@ type Registry struct {
 
 	mu    sync.Mutex
 	local map[sessKey]struct{}
+
+	// 注销队列:批量删 field,见 flushDeletes。
+	delMu      sync.Mutex
+	pendingDel map[int64][]string
 }
 
 type sessKey struct {
@@ -157,12 +162,13 @@ func New(cfg Config) (*Registry, error) {
 			opTimeout: cfg.OpTimeout,
 			prefix:    cfg.KeyPrefix,
 		},
-		gw:      cfg.Gateway,
-		ttl:     cfg.TTL,
-		ttlSec:  int64(cfg.TTL / time.Second),
-		refresh: cfg.Refresh,
-		log:     cfg.Logger,
-		local:   make(map[sessKey]struct{}),
+		gw:         cfg.Gateway,
+		ttl:        cfg.TTL,
+		ttlSec:     int64(cfg.TTL / time.Second),
+		refresh:    cfg.Refresh,
+		log:        cfg.Logger,
+		local:      make(map[sessKey]struct{}),
+		pendingDel: make(map[int64][]string),
 	}, nil
 }
 
@@ -191,14 +197,30 @@ func (r *Registry) Check(ctx context.Context) error {
 		r.rdb.B().Hexpire().Key(key).Seconds(10).Fields().Numfields(1).Field("f").Build(),
 	).AsIntSlice()
 	if err != nil {
-		// 命令不存在时服务端返回 unknown command,能被 HSET 成功的连接
-		// 却答不出 HEXPIRE,只可能是版本问题。
-		return fmt.Errorf("%w: %v", ErrFieldTTLUnsupported, err)
+		// 只有「服务端不认识 HEXPIRE」才是版本问题(Redis < 7.4);
+		// 超时/ACL/连接错误是暂时故障,重试能好。原实现把所有错误都判成
+		// 版本不支持 —— 权限配错时网关会以「Redis 版本太老」为由拒绝启动,
+		// 把排查引到完全错误的方向。
+		if isUnknownCommand(err) {
+			return fmt.Errorf("%w: %v", ErrFieldTTLUnsupported, err)
+		}
+		return fmt.Errorf("presence: redis probe failed: %w", err)
 	}
-	if len(ttls) != 1 || ttls[0] < 0 {
-		return fmt.Errorf("%w: HEXPIRE returned %v", ErrFieldTTLUnsupported, ttls)
+	if len(ttls) != 1 {
+		return fmt.Errorf("presence: HEXPIRE returned %v, retry", ttls)
+	}
+	if ttls[0] < 0 {
+		// -2 = field 不存在(探针 key 被并发清理),-1 = 没设过期(不该发生)。
+		// 都不是「版本不支持」:重试一次通常就好。
+		return fmt.Errorf("presence: HEXPIRE returned %d (field missing?), retry", ttls[0])
 	}
 	return nil
+}
+
+// isUnknownCommand 判断 Redis 错误是否为「不认识这个命令」。
+// 只有这一种错误能推出「版本不支持」;其他错误都按暂时故障处理。
+func isUnknownCommand(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown command")
 }
 
 // Register 把一条连接登记为在线。
@@ -216,22 +238,28 @@ func (r *Registry) Register(ctx context.Context, uid int64, sid string) error {
 	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
 	defer cancel()
 
-	// DoMulti 把两条命令一起发出、一起收结果,中间不等第一个的返回 ——
-	// 也就是一次往返。顺序由服务端保证(单线程执行),HSET 一定先于 HEXPIRE。
-	//
-	// 不用两个连续的 Do:rueidis 的自动 pipeline 只在「同时有多个在途命令」
-	// 时生效,串行 Do 仍然是两次往返。
+	// HSET 与 HEXPIRE 必须原子:DoMulti 只是同批发送,不是事务 ——
+	// 连接在「HSET 已执行、HEXPIRE 未执行」之间断开,会留下一个没有 TTL
+	// 的 field。本地账本随进程消失后没人再补,这个 field 永久在线,
+	// 推送会一直打向一个不存在的连接。Lua 脚本在服务端原子执行两条命令。
 	key := r.key(uid)
-	for _, res := range r.rdb.DoMulti(ctx,
-		r.rdb.B().Hset().Key(key).FieldValue().FieldValue(sid, r.gw).Build(),
-		r.rdb.B().Hexpire().Key(key).Seconds(r.ttlSec).Fields().Numfields(1).Field(sid).Build(),
-	) {
-		if err := res.Error(); err != nil {
-			return fmt.Errorf("presence: register uid %d sid %s: %w", uid, sid, err)
-		}
+	err := r.rdb.Do(ctx, r.rdb.B().Eval().
+		Script(registerScript).
+		Numkeys(1).
+		Key(key).
+		Arg(sid, r.gw, strconv.FormatInt(r.ttlSec, 10)).
+		Build()).Error()
+	if err != nil {
+		return fmt.Errorf("presence: register uid %d sid %s: %w", uid, sid, err)
 	}
 	return nil
 }
+
+// registerScript 原子写 field 与 field 级 TTL(Redis >= 7.4 的 HEXPIRE)。
+const registerScript = `
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return redis.call('HEXPIRE', KEYS[1], ARGV[3], 'FIELDS', 1, ARGV[1])
+`
 
 // Unregister 注销一条连接。幂等:field 不存在也算成功。
 //
@@ -239,13 +267,39 @@ func (r *Registry) Register(ctx context.Context, uid int64, sid string) error {
 // 否则续期循环会不断把一条已经关掉的连接续成「活着」。
 func (r *Registry) Unregister(ctx context.Context, uid int64, sid string) error {
 	r.untrack(uid, sid)
-
-	ctx, cancel := context.WithTimeout(ctx, r.opTimeout)
-	defer cancel()
-	if err := r.rdb.Do(ctx, r.rdb.B().Hdel().Key(r.key(uid)).Field(sid).Build()).Error(); err != nil {
-		return fmt.Errorf("presence: unregister uid %d sid %s: %w", uid, sid, err)
-	}
+	// 删除入队,由 Run 的 tick 批量执行:断连风暴/关停时每条连接一个同步
+	// HDEL 是 N 次往返,而删除失败有 TTL 兜底 —— 不值得为它阻塞 OnClose。
+	// 进程在 flush 前退出时这些 field 会留到 TTL 过期,那是可接受的兜底。
+	r.delMu.Lock()
+	r.pendingDel[uid] = append(r.pendingDel[uid], sid)
+	r.delMu.Unlock()
 	return nil
+}
+
+// FlushDeletes 立刻刷一次待注销队列。
+//
+// 给测试与「关停前手动收尾」用:正常情况下由 Run 的 tick 自动刷。
+func (r *Registry) FlushDeletes(ctx context.Context) { r.flushDeletes(ctx) }
+
+// flushDeletes 批量删除待注销的 field:每个 uid 一次 HDEL(多个 field)。
+//
+// 失败只打日志:TTL 会兜底。但失败持续说明 Redis 有问题,日志有信号价值。
+func (r *Registry) flushDeletes(ctx context.Context) {
+	r.delMu.Lock()
+	batch := r.pendingDel
+	r.pendingDel = make(map[int64][]string)
+	r.delMu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.opTimeout*3)
+	defer cancel()
+	for uid, sids := range batch {
+		if err := r.rdb.Do(ctx, r.rdb.B().Hdel().Key(r.key(uid)).Field(sids...).Build()).Error(); err != nil {
+			r.log.Warn("presence unregister batch failed; TTL will clean it",
+				"uid", uid, "fields", len(sids), "err", err)
+		}
+	}
 }
 
 // Lookup 返回该用户当前所在的网关地址(去重)。
@@ -326,8 +380,12 @@ func (r *Registry) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// 退出前把待删除的 field 刷掉一次:关停时 OnClose 会集中注销,
+			// 留着它们多活一个 TTL 没有必要。失败也无所谓(TTL 兜底)。
+			r.flushDeletes(context.Background())
 			return nil
 		case <-t.C:
+			r.flushDeletes(ctx)
 			r.refreshAll(ctx)
 		}
 	}

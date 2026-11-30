@@ -181,6 +181,7 @@ func TestUnregisterRemovesOnlyItsOwnField(t *testing.T) {
 	if err := reg.Unregister(ctx, 4001, "sid-a"); err != nil {
 		t.Fatalf("unregister a: %v", err)
 	}
+	reg.FlushDeletes(ctx) // 删除由 Run 的 tick 批量执行,测试里显式刷一次
 
 	// 另一个连接的 field 必须还在:这正是 field 用 sid 而不是设备号的理由。
 	gws, err := reg.Lookup(ctx, 4001)
@@ -194,6 +195,7 @@ func TestUnregisterRemovesOnlyItsOwnField(t *testing.T) {
 	if err := reg.Unregister(ctx, 4001, "sid-b"); err != nil {
 		t.Fatalf("unregister b: %v", err)
 	}
+	reg.FlushDeletes(ctx)
 	gws, _ = reg.Lookup(ctx, 4001)
 	if len(gws) != 0 {
 		t.Fatalf("lookup = %v, want empty after both unregistered", gws)
@@ -337,6 +339,7 @@ func TestRefreshDoesNotResurrectUnregistered(t *testing.T) {
 	if err := reg.Unregister(ctx, 9001, "sid-a"); err != nil {
 		t.Fatalf("unregister: %v", err)
 	}
+	reg.FlushDeletes(ctx)
 
 	reg.RefreshOnce(ctx)
 

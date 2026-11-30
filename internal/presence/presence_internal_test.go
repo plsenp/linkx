@@ -70,6 +70,7 @@ func TestRewriteMissingDoesNotResurrectUntracked(t *testing.T) {
 	if err := reg.Unregister(ctx, 9101, "sid-a"); err != nil {
 		t.Fatalf("unregister: %v", err)
 	}
+	reg.flushDeletes(ctx) // 批量删除由 Run 的 tick 执行,测试里显式刷一次
 
 	if err := reg.rewriteMissing(ctx, map[int64][]string{9101: stale}); err != nil {
 		t.Fatalf("rewriteMissing: %v", err)

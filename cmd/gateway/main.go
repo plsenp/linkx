@@ -123,6 +123,7 @@ func run(path string) error {
 		HistoryTimeout:      cfg.HistoryTimeout.Std(),
 		ConvTimeout:         cfg.ConvTimeout.Std(),
 		AuthTimeout:         cfg.AuthTimeout.Std(),
+		IdleTimeout:         cfg.IdleTimeout.Std(),
 		MaxUnauth:           cfg.MaxUnauth,
 		MaxUnauthPerIP:      cfg.MaxUnauthPerIP,
 		MaxAuthed:           cfg.MaxAuthed,
@@ -162,6 +163,14 @@ func run(path string) error {
 	mx.CounterFunc("gateway_authed_rejected_total", "超过已认证连接配额被拒绝的连接数。", func() float64 {
 		_, rejected := srv.ConnStats()
 		return float64(rejected)
+	})
+	// 读空闲回收与下行慢消费者:两者如果只留在日志里,容量问题会表现为
+	// 「用户说消息没收到」而监控看不出来。
+	mx.CounterFunc("gateway_idle_closed_total", "因服务端读空闲超时被回收的连接数。", func() float64 {
+		return float64(srv.IdleClosed())
+	})
+	mx.CounterFunc("gateway_push_slow_failed_total", "下行扇出失败的连接数累计(慢消费者/正在关闭)。", func() float64 {
+		return float64(srv.SlowPushFailed())
 	})
 
 	errCh := make(chan error, 2)
@@ -372,8 +381,11 @@ type config struct {
 	SendTimeout    appconfig.Duration `json:"send_timeout"`
 	HistoryTimeout appconfig.Duration `json:"history_timeout"`
 	// ConvTimeout 是单次会话管理操作(建群/加人/退群/解散)的上限,默认 5s。
-	ConvTimeout     appconfig.Duration `json:"conv_timeout"`
-	AuthTimeout     appconfig.Duration `json:"auth_timeout"`
+	ConvTimeout appconfig.Duration `json:"conv_timeout"`
+	AuthTimeout appconfig.Duration `json:"auth_timeout"`
+	// IdleTimeout 是已认证连接的服务端读空闲超时,默认 120s。
+	// 死连接回收的第三道(FIN/RST、TCP keepalive 之外的可控一道)。
+	IdleTimeout     appconfig.Duration `json:"idle_timeout"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	MaxUnauth       int                `json:"max_unauth"`
 	MaxUnauthPerIP  int                `json:"max_unauth_per_ip"`
@@ -444,6 +456,9 @@ func (c *config) setDefaults() error {
 	}
 	if c.AuthTimeout <= 0 {
 		c.AuthTimeout = appconfig.Duration(10 * time.Second)
+	}
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = appconfig.Duration(120 * time.Second)
 	}
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)

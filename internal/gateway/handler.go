@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -180,6 +181,11 @@ type Handler struct {
 
 	authed, sent, failed atomic.Int64
 	quotaRejected        atomic.Int64
+	// idleClosed 是因服务端读空闲超时被回收的连接数;slowPushFailed 是
+	// 下行扇出失败的连接数累计。两者都必须可观测:空闲回收与慢消费者
+	// 驱逐如果只发生在日志里,容量问题会表现为「用户说消息没收到」。
+	idleClosed     atomic.Int64
+	slowPushFailed atomic.Int64
 }
 
 // NewHandler 构造 Handler。ctx 应当在整个进程生命周期内有效:它被取消时,
@@ -343,6 +349,13 @@ func (h *Handler) OnDeauthed(c gwx.Conn) {
 func (h *Handler) OnClose(c gwx.Conn, cause error) {
 	uid, sid := c.UID(), sidOf(c)
 	h.log.Info("close", "uid", uid, "sid", sid, "cause", cause)
+
+	// 读空闲超时是可观测的第三道回收(前两道是 FIN/RST 与 TCP keepalive):
+	// 单独计数,而不是和「客户端正常关闭」混在一个 OnClose 总数里 ——
+	// 否则容量排查时分不清「用户走了」和「我们把他踢了」。
+	if errors.Is(cause, os.ErrDeadlineExceeded) {
+		h.idleClosed.Add(1)
+	}
 
 	// uid == 0 是从未认证的连接:它从来没注册过,不必打一次 Redis。
 	if h.presence != nil && uid > 0 {

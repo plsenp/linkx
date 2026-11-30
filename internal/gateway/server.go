@@ -70,6 +70,14 @@ type Config struct {
 	TLS *tls.Config
 	// TLSHandshakeTimeout 是单连接握手上限,默认 10s。
 	TLSHandshakeTimeout time.Duration
+	// IdleTimeout 是已认证连接的服务端读空闲超时,默认 120s。
+	//
+	// 死连接的回收有三道:客户端进程被杀走 FIN/RST(立刻 EOF)、NAT 黑洞靠
+	// TCP keepalive(Go accept 默认开,分钟级)、以及这个读空闲超时。
+	// 前两道都不归我们控制,读空闲超时是可配置、可观测的那一道 ——
+	// 分钟级的 keepalive 对「用户手机进电梯」这种场景还是太长。
+	// gwx 的 reaper 只覆盖认证前窗口,已认证连接靠 std.WithIdleTimeout。
+	IdleTimeout time.Duration
 	Logger              *slog.Logger
 }
 
@@ -105,6 +113,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.TLSHandshakeTimeout <= 0 {
 		c.TLSHandshakeTimeout = 10 * time.Second
+	}
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = 120 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -193,6 +204,10 @@ func transportOptions(cfg Config) []std.Option {
 		std.WithConnUpgrade(mux.Handler(mux.Config{
 			WS: wsstream.UpgradeConn,
 		})),
+		// 读空闲超时:每次读前刷新 deadline,超时即关连接(原因
+		// os.ErrDeadlineExceeded),走 OnClose 注销 presence。
+		// 0 在 gwx 里表示不设,这里 setDefaults 保证 >0。
+		std.WithIdleTimeout(cfg.IdleTimeout),
 	}
 	if cfg.TLS != nil {
 		opts = append(opts,
@@ -246,6 +261,12 @@ func (s *Server) Stats() (authed, sent, failed int64) { return s.h.Stats() }
 
 // ConnStats 返回当前已认证连接数与配额拒绝累计数,供监控采集。
 func (s *Server) ConnStats() (authedNow, rejected int64) { return s.h.ConnStats() }
+
+// IdleClosed 返回因读空闲超时被回收的连接数。
+func (s *Server) IdleClosed() int64 { return s.h.idleClosed.Load() }
+
+// SlowPushFailed 返回下行扇出里失败的连接数累计(Broadcast 的 queued 差额)。
+func (s *Server) SlowPushFailed() int64 { return s.h.slowPushFailed.Load() }
 
 // Online 返回当前连接数(含未认证)。
 func (s *Server) Online() int64 { return s.srv.Online() }

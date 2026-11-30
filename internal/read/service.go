@@ -27,8 +27,14 @@ type Access interface {
 type Reader interface {
 	MarkRead(ctx context.Context, convID string, uid int64, seq int64) (State, error)
 	GetReads(ctx context.Context, convID string, uids []int64) ([]State, error)
-	ListDialogs(ctx context.Context, uid int64) ([]Dialog, error)
+	ListDialogs(ctx context.Context, uid int64, afterConv string, limit int32) ([]Dialog, error)
 }
+
+const (
+	// defaultDialogsLimit / maxDialogsLimit 是会话列表的分页默认值与上限。
+	defaultDialogsLimit = 500
+	maxDialogsLimit     = 1000
+)
 
 type Config struct {
 	Store  Reader
@@ -132,11 +138,23 @@ func (s *Service) GetReads(ctx context.Context, req *readv1.GetReadsRequest) (*r
 //
 // 权限由 uid 本身表达(只能查自己的),不需要额外判定 —— 传别人的 uid
 // 只可能来自网关的 bug,而网关的 uid 来自连接认证。
+// ListDialogs 返回我的群会话与未读数。
+//
+// 分页:按 conv_id 升序,游标是上一页末条的 conv_id。limit 默认 500、
+// 上限 1000 —— 不设上限时一个有几千群的用户一次能拉回全部会话,单次响应
+// 会撞上 gRPC 的默认 4MB 消息上限。
 func (s *Service) ListDialogs(ctx context.Context, req *readv1.ListDialogsRequest) (*readv1.ListDialogsResponse, error) {
 	if req.GetUid() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "uid is required")
 	}
-	ds, err := s.st.ListDialogs(ctx, req.GetUid())
+	limit := req.GetLimit()
+	if limit <= 0 {
+		limit = defaultDialogsLimit
+	}
+	if limit > maxDialogsLimit {
+		limit = maxDialogsLimit
+	}
+	ds, err := s.st.ListDialogs(ctx, req.GetUid(), req.GetAfterConv(), limit)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "list dialogs: %v", err)
 	}

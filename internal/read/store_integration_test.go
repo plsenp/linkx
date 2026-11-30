@@ -212,7 +212,7 @@ func TestListDialogsClampsNegativeUnread(t *testing.T) {
 	if _, err := s.MarkRead(ctx, "g:ahead", 1001, 999); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	ds, err := s.ListDialogs(ctx, 1001)
+	ds, err := s.ListDialogs(ctx, 1001, "", 500)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestListDialogsUnread(t *testing.T) {
 		t.Fatalf("mark half: %v", err)
 	}
 
-	ds, err := s.ListDialogs(ctx, 1001)
+	ds, err := s.ListDialogs(ctx, 1001, "", 500)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestListDialogsSkipsLeftAndDissolved(t *testing.T) {
 	exec(t, pool, `UPDATE conv_member SET state = 3 WHERE conv_id = 'g:kicked'`)
 	exec(t, pool, `UPDATE conv SET state = 2 WHERE conv_id = 'g:dissolved'`)
 
-	ds, err := s.ListDialogs(ctx, 1001)
+	ds, err := s.ListDialogs(ctx, 1001, "", 500)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestListDialogsIncludesConvProfile(t *testing.T) {
 		t.Fatalf("update avatar: changed=%v err=%v", changed, err)
 	}
 
-	ds, err := rs.ListDialogs(ctx, owner)
+	ds, err := rs.ListDialogs(ctx, owner, "", 500)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestListDialogsReflectsRenamedConv(t *testing.T) {
 		t.Fatalf("rename: changed=%v err=%v", changed, err)
 	}
 
-	ds, err := rs.ListDialogs(ctx, owner)
+	ds, err := rs.ListDialogs(ctx, owner, "", 500)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}

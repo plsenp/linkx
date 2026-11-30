@@ -78,4 +78,6 @@ LEFT JOIN conv_seq s
 LEFT JOIN conv_read r
   ON r.conv_id = m.conv_id AND r.uid = m.uid
 WHERE m.uid = sqlc.arg(uid) AND m.state = 1
-ORDER BY m.conv_id;
+  AND m.conv_id > sqlc.arg(after_conv)
+ORDER BY m.conv_id
+LIMIT sqlc.arg(row_limit);

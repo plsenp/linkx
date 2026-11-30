@@ -450,8 +450,13 @@ func (x *Dialog) GetOwnerUid() int64 {
 }
 
 type ListDialogsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Uid           int64                  `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Uid   int64                  `protobuf:"varint,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	// after_conv 是上一页最后一条会话的 conv_id;空 = 第一页。
+	// 分页按 conv_id 升序,游标就是上一页末条的 conv_id。
+	AfterConv string `protobuf:"bytes,2,opt,name=after_conv,json=afterConv,proto3" json:"after_conv,omitempty"`
+	// limit 是本页最多返回多少条;0 = 服务端默认(500),上限 1000。
+	Limit         int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -489,6 +494,20 @@ func (*ListDialogsRequest) Descriptor() ([]byte, []int) {
 func (x *ListDialogsRequest) GetUid() int64 {
 	if x != nil {
 		return x.Uid
+	}
+	return 0
+}
+
+func (x *ListDialogsRequest) GetAfterConv() string {
+	if x != nil {
+		return x.AfterConv
+	}
+	return ""
+}
+
+func (x *ListDialogsRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
 	}
 	return 0
 }
@@ -659,9 +678,12 @@ const file_linkx_read_v1_read_proto_rawDesc = "" +
 	"\x04name\x18\x05 \x01(\tR\x04name\x12\x16\n" +
 	"\x06avatar\x18\x06 \x01(\tR\x06avatar\x12!\n" +
 	"\fmember_count\x18\a \x01(\x05R\vmemberCount\x12\x1b\n" +
-	"\towner_uid\x18\b \x01(\x03R\bownerUid\"&\n" +
+	"\towner_uid\x18\b \x01(\x03R\bownerUid\"[\n" +
 	"\x12ListDialogsRequest\x12\x10\n" +
-	"\x03uid\x18\x01 \x01(\x03R\x03uid\"F\n" +
+	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x1d\n" +
+	"\n" +
+	"after_conv\x18\x02 \x01(\tR\tafterConv\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\"F\n" +
 	"\x13ListDialogsResponse\x12/\n" +
 	"\adialogs\x18\x01 \x03(\v2\x15.linkx.read.v1.DialogR\adialogs\"U\n" +
 	"\vReadReceipt\x12\x12\n" +

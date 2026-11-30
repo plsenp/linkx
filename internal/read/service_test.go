@@ -20,6 +20,10 @@ type fakeStore struct {
 	markErr   error
 	getErr    error
 	listErr   error
+
+	// 最近一次 ListDialogs 的分页参数,供断言透传。
+	listAfter string
+	listLimit int32
 }
 
 func (f *fakeStore) MarkRead(_ context.Context, conv string, uid int64, seq int64) (State, error) {
@@ -43,7 +47,9 @@ func (f *fakeStore) GetReads(_ context.Context, _ string, uids []int64) ([]State
 	return nil, nil
 }
 
-func (f *fakeStore) ListDialogs(_ context.Context, _ int64) ([]Dialog, error) {
+func (f *fakeStore) ListDialogs(_ context.Context, _ int64, afterConv string, limit int32) ([]Dialog, error) {
+	f.listAfter = afterConv
+	f.listLimit = limit
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -189,6 +195,31 @@ func TestListDialogsPassesThrough(t *testing.T) {
 	if d.GetName() != "研发一组" || d.GetAvatar() != "a.png" ||
 		d.GetMemberCount() != 3 || d.GetOwnerUid() != 1002 {
 		t.Fatalf("dialog profile = %+v", d)
+	}
+}
+
+// TestListDialogsPagination 验证分页参数透传与归一:
+//   - after_conv 原样传给存储层(SQL 用它做 keyset 分页);
+//   - limit=0 → 默认 500,超上限 → clamp 到 1000(不设上限时一次能拉回
+//     几千个会话,单次响应会撞上 gRPC 的 4MB 上限)。
+func TestListDialogsPagination(t *testing.T) {
+	st := &fakeStore{}
+	s := newSvc(st, accessAll{})
+
+	if _, err := s.ListDialogs(context.Background(),
+		&readv1.ListDialogsRequest{Uid: 1001, AfterConv: "g:9"}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if st.listAfter != "g:9" || st.listLimit != 500 {
+		t.Fatalf("after=%q limit=%d, want g:9 / 500", st.listAfter, st.listLimit)
+	}
+
+	if _, err := s.ListDialogs(context.Background(),
+		&readv1.ListDialogsRequest{Uid: 1001, Limit: 5000}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if st.listLimit != 1000 {
+		t.Fatalf("limit = %d, want clamp to 1000", st.listLimit)
 	}
 }
 

@@ -97,6 +97,11 @@ message Dialog {
 
 message ListDialogsRequest {
   int64 uid = 1;
+  // after_conv 是上一页最后一条会话的 conv_id;空 = 第一页。
+  // 分页按 conv_id 升序,游标就是上一页末条的 conv_id。
+  string after_conv = 2;
+  // limit 是本页最多返回多少条;0 = 服务端默认(500),上限 1000。
+  int32 limit = 3;
 }
 
 // ListDialogsResponse 只包含**群会话**。

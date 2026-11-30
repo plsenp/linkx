@@ -80,8 +80,12 @@ func (s *Store) GetReads(ctx context.Context, convID string, uids []int64) ([]St
 // ListDialogs 返回用户当前在群的所有会话与未读数。
 //
 // 只返回群:单聊没有 conv_member 行,也就无从枚举(见包注释第 3 条)。
-func (s *Store) ListDialogs(ctx context.Context, uid int64) ([]Dialog, error) {
-	rows, err := s.q.ListDialogs(ctx, uid)
+func (s *Store) ListDialogs(ctx context.Context, uid int64, afterConv string, limit int32) ([]Dialog, error) {
+	rows, err := s.q.ListDialogs(ctx, readgen.ListDialogsParams{
+		Uid:       uid,
+		AfterConv: afterConv,
+		RowLimit:  limit,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read: list dialogs %d: %w", uid, err)
 	}

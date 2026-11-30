@@ -72,8 +72,16 @@ LEFT JOIN conv_seq s
 LEFT JOIN conv_read r
   ON r.conv_id = m.conv_id AND r.uid = m.uid
 WHERE m.uid = $1 AND m.state = 1
+  AND m.conv_id > $2
 ORDER BY m.conv_id
+LIMIT $3
 `
+
+type ListDialogsParams struct {
+	Uid       int64
+	AfterConv string
+	RowLimit  int32
+}
 
 type ListDialogsRow struct {
 	ConvID      string
@@ -107,8 +115,8 @@ type ListDialogsRow struct {
 // owner_uid 从成员行的 role=2 取,不能读 conv.owner_uid —— 那一列从一开始就不存在
 // 就被删了(群主只留 role 这一份真相),真实库重放完全部 migration 后不存在。
 // 「每群最多一个在群群主」有部分唯一索引兜着,LEFT JOIN 不会把行数放大。
-func (q *Queries) ListDialogs(ctx context.Context, uid int64) ([]ListDialogsRow, error) {
-	rows, err := q.db.Query(ctx, listDialogs, uid)
+func (q *Queries) ListDialogs(ctx context.Context, arg ListDialogsParams) ([]ListDialogsRow, error) {
+	rows, err := q.db.Query(ctx, listDialogs, arg.Uid, arg.AfterConv, arg.RowLimit)
 	if err != nil {
 		return nil, err
 	}

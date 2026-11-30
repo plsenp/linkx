@@ -96,7 +96,13 @@ func (h *Handler) handleDialogs(c gwx.Conn, f *gwx.Frame) error {
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, h.histTmo)
 	defer cancel()
-	resp, err := h.reads.ListDialogs(ctx, &readv1.ListDialogsRequest{Uid: c.UID()})
+	// 分页下沉到读服务:SQL 按 conv_id keyset 分页,不再把全部会话拉回网关
+	// 再过滤。limit 取一页的默认值(500),帧预算在下面还会再截断一次。
+	resp, err := h.reads.ListDialogs(ctx, &readv1.ListDialogsRequest{
+		Uid:       c.UID(),
+		AfterConv: req.GetAfterConv(),
+		Limit:     500,
+	})
 	if err != nil {
 		h.replyGRPCError(c, f.Seq, err, "list dialogs failed", "uid", c.UID())
 		return nil
@@ -104,7 +110,8 @@ func (h *Handler) handleDialogs(c gwx.Conn, f *gwx.Frame) error {
 
 	// 会话按 conv_id 升序返回(SQL ORDER BY m.conv_id),游标是上一页最后
 	// 一条的 conv_id —— 用 conv_id 而不是下标,两次请求之间加群/退群不会
-	// 让分页漂移。
+	// 让分页漂移。分页已在读服务的 SQL 里做;这里再过滤一次是防御
+	// (读服务返回的数据超出游标时也不会串页)。
 	dialogs := resp.GetDialogs()
 	if after := req.GetAfterConv(); after != "" {
 		i := 0

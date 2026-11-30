@@ -83,10 +83,18 @@ func (r *Runtime) unaryServerInterceptor() grpc.UnaryServerInterceptor {
 			span.SetStatus(codes.Error, code.String())
 			// Canceled 是客户端主动断开(例如翻历史时取消),不是服务端故障;
 			// 打 Warn 会把正常行为刷成告警。
+			//
+			// 其余失败按 2 的幂采样:下游宕机时每个请求都会失败,逐条 Warn
+			// 会形成日志洪峰,把真正有用的信号淹掉。前 1000 条全打(摸索期
+			// 需要细节),之后只在 1/2/4/8… 次打一条,总数仍在指标里。
 			if code != gcodes.Canceled {
-				r.log.WarnContext(ctx, "grpc failed",
-					"method", info.FullMethod, "code", code.String(),
-					"duration_ms", time.Since(start).Milliseconds(), "err", err)
+				n := r.grpcFailed.Add(1)
+				if n <= 1000 || n&(n-1) == 0 {
+					r.log.WarnContext(ctx, "grpc failed",
+						"method", info.FullMethod, "code", code.String(),
+						"duration_ms", time.Since(start).Milliseconds(),
+						"total_failed", n, "err", err)
+				}
 			}
 		} else {
 			span.SetStatus(codes.Ok, "")

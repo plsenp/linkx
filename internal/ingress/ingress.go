@@ -44,6 +44,10 @@ type Config struct {
 	// 调用方应当重发同一个 cmid,命中去重拿回原 seq。
 	ReplyTimeout time.Duration
 	Logger       *slog.Logger
+	// NATSName 是这条 NATS 连接的名字。NATS 侧按它归因到进程。
+	// 空值用 "linkx-ingress"(原实现写死 "linkx-gateway",ingress 进程在
+	// NATS 侧被误认成网关)。
+	NATSName string
 }
 
 type Ingress struct {
@@ -120,8 +124,12 @@ func New(cfg Config) (*Ingress, error) {
 	// 连接状态进原子标志:Send 在 produce 之前检查它,断连时快速失败。
 	// 不做「断连期间只写 raw 不等 seq」—— 调用方拿不到 seq 就没法确认,
 	// 快速失败让客户端退避重试比静默拖满超时更可控。
+	natsName := cfg.NATSName
+	if natsName == "" {
+		natsName = "linkx-ingress"
+	}
 	nc, err := nats.Connect(cfg.NATSURL,
-		nats.Name("linkx-gateway"),
+		nats.Name(natsName),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, derr error) {

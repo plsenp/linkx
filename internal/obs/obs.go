@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	appconfig "github.com/plsenp/linkx/internal/config"
@@ -126,6 +127,9 @@ type Runtime struct {
 	prop     propagation.TextMapPropagator
 	httpSrv  *http.Server
 	listener net.Listener
+
+	// grpcFailed 只用于失败日志采样(2 的幂),不对外暴露。
+	grpcFailed atomic.Int64
 }
 
 // Setup 按配置装配三件套。ctx 只用于初始化 provider。

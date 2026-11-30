@@ -628,3 +628,65 @@ func TestIndexOlderExpired(t *testing.T) {
 		t.Fatalf("purge 之后应当是 expired,得到 %v", st)
 	}
 }
+
+// TestArchiveStreamsMultipleChunks 验证 AR-01:行数超过 ChunkRows 时,
+// 分块读取必须把所有块写进同一个对象,且顺序/内容与全量读一致。
+func TestArchiveStreamsMultipleChunks(t *testing.T) {
+	resetData(t)
+	old := sealedMonth()
+	seed(t, "g:big", 1, 25, old) // 25 行
+	cfg := testCfg
+	cfg.ChunkRows = 7 // 7+7+7+4 = 4 块
+	w := archive.NewWriter(testPool, testBlob, cfg, quietLog)
+
+	st, err := w.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if st.Convs != 1 || st.Rows != 25 {
+		t.Fatalf("统计不对: %+v", st)
+	}
+	if hotRows(t, "g:big") != 0 {
+		t.Fatalf("分块归档后热行没删干净: %d", hotRows(t, "g:big"))
+	}
+	if coldObjects(t, "g:big") != 1 {
+		t.Fatalf("应只有 1 个对象,实际 %d", coldObjects(t, "g:big"))
+	}
+
+	var key string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT object_key FROM conv_msg_cold_index WHERE conv_id='g:big'`).Scan(&key); err != nil {
+		t.Fatalf("取 key: %v", err)
+	}
+	msgs := readColdMessages(t, key)
+	if len(msgs) != 25 {
+		t.Fatalf("对象内容 %d 条, want 25", len(msgs))
+	}
+	for i, m := range msgs {
+		if m.Seq != int64(i+1) {
+			t.Fatalf("第 %d 条 seq = %d, want %d(分块顺序错)", i, m.Seq, i+1)
+		}
+	}
+}
+
+// TestArchiveSkipsOversizedObject 验证 AR-01 的单对象上限:超过上限的
+// conv-month 被跳过并计数,热行保留(不能删——删了就真丢了)。
+func TestArchiveSkipsOversizedObject(t *testing.T) {
+	resetData(t)
+	old := sealedMonth()
+	seed(t, "g:huge", 1, 5, old)
+	cfg := testCfg
+	cfg.MaxObjectBytes = 10 // 极小:压缩后必超
+	w := archive.NewWriter(testPool, testBlob, cfg, quietLog)
+
+	st, err := w.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if st.Skipped != 1 || st.Convs != 0 || st.Objects != 0 {
+		t.Fatalf("统计不对(应跳过 1 个会话): %+v", st)
+	}
+	if hotRows(t, "g:huge") != 5 {
+		t.Fatalf("跳过后热行必须保留,实际 %d", hotRows(t, "g:huge"))
+	}
+}

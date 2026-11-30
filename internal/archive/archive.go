@@ -35,6 +35,14 @@ type Config struct {
 	// ObjectTTL 是导出产物的有效期。零值用 24 小时。过了这个点 GC 删对象,
 	// 任务行再留几天,让客户端看到「产物过期了,重建一个」而不是「任务消失」。
 	ObjectTTL time.Duration
+	// ChunkRows 是归档时每次从热表读多少行,默认 5000。
+	// 归档是流式写临时文件的:峰值内存 = 单块 + zstd 缓冲,不再随会话
+	// 一个月的消息量线性增长。
+	ChunkRows int
+	// MaxObjectBytes 是单个归档对象的硬上限,默认 1GiB。超过就跳过这个
+	// conv-month 并告警 —— 与其让一个超大对象拖垮进程/对象存储,不如让
+	// 人工介入(拆表、调大上限或换分片策略)。
+	MaxObjectBytes int64
 }
 
 // DefaultConfig 是保守的默认值,生产要按对象存储吞吐调。
@@ -44,5 +52,7 @@ func DefaultConfig() Config {
 		Retention:         5 * 365 * 24 * time.Hour,
 		BatchConvs:        200,
 		ExportConcurrency: 4,
+		ChunkRows:         5000,
+		MaxObjectBytes:    1 << 30,
 	}
 }

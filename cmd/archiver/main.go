@@ -60,6 +60,12 @@ type config struct {
 		// 昨天的产物已经过期,而服务端还在承诺 24 小时」。
 		TokenTTL  appconfig.Duration `json:"token_ttl"`
 		ObjectTTL appconfig.Duration `json:"object_ttl"`
+		// ChunkRows 是归档时每次从热表读多少行,默认 5000。
+		// 归档流式写临时文件,峰值内存 = 单块 + zstd 缓冲。
+		ChunkRows int `json:"chunk_rows"`
+		// MaxObjectBytes 是单个归档对象上限,默认 1GiB。超过则跳过该
+		// conv-month 并告警,不拖垮整轮归档。
+		MaxObjectBytes int64 `json:"max_object_bytes"`
 	} `json:"archive"`
 	// GC 是对象与任务行的清理。默认开启 —— 它删的都是「已经过期」或
 	// 「没有任何索引引用」的东西,不开只会让存储和任务表无限增长。
@@ -111,6 +117,12 @@ func (c *config) setDefaults() error {
 	}
 	if c.Archive.ExportConcurrency <= 0 {
 		c.Archive.ExportConcurrency = 4
+	}
+	if c.Archive.ChunkRows <= 0 {
+		c.Archive.ChunkRows = 5000
+	}
+	if c.Archive.MaxObjectBytes <= 0 {
+		c.Archive.MaxObjectBytes = 1 << 30
 	}
 	if c.ObjectStore.Prefix == "" {
 		c.ObjectStore.Prefix = "v1"
@@ -179,6 +191,8 @@ func run(path string, once bool, mode string) error {
 		ExportConcurrency: cfg.Archive.ExportConcurrency,
 		TokenTTL:          cfg.Archive.TokenTTL.Std(),
 		ObjectTTL:         cfg.Archive.ObjectTTL.Std(),
+		ChunkRows:         cfg.Archive.ChunkRows,
+		MaxObjectBytes:    cfg.Archive.MaxObjectBytes,
 	}
 	writer := archive.NewWriter(pool, blob, acfg, log)
 	exporter := archive.NewExporter(pool, blob, conv.NewStore(pool), acfg, log)

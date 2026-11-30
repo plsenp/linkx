@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"time"
 
 	"github.com/plsenp/linkx/internal/conv"
 	adminv1 "github.com/plsenp/linkx/proto/linkx/admin/v1"
@@ -16,6 +17,9 @@ const MaxPage = 500
 
 // DefaultPage 是未指定 limit 时的默认值。
 const DefaultPage = 100
+
+// defaultSearchWindow 是无 conv / 无 ts 下界检索的默认时间窗(见 SearchMessages)。
+const defaultSearchWindow = 7 * 24 * time.Hour
 
 // Queries 是 service 对 store 的依赖视图。抽接口不是为了装饰:
 // service 层的策略逻辑(过滤必填、limit 夹取、游标构造)要能脱离
@@ -54,6 +58,20 @@ func (s *Service) SearchMessages(ctx context.Context, req *adminv1.SearchMessage
 	}
 	if f.TsFrom > 0 && f.TsTo > 0 && f.TsFrom >= f.TsTo {
 		return nil, status.Error(codes.InvalidArgument, "ts_from must be < ts_to")
+	}
+
+	// 性能护栏:sender-only / kind-only 查询没有可用索引 —— conv_msg 只有
+	// PK(conv_id,seq) 与 (ts,conv_id,seq),既无 conv 又无 ts 下界时 PG 会
+	// 扫全部 64 个分区再排序。后台是低流量运营场景,不值得为它给每条消息
+	// 多维护两个索引;补一个时间窗(默认近 7 天)让查询走 (ts,conv_id,seq)
+	// 索引,同时把「无边界搜索」的代价限制在窗口内。
+	if f.Conv == "" && f.TsFrom <= 0 {
+		from := time.Now().Add(-defaultSearchWindow)
+		if f.TsTo > 0 {
+			// TsTo 是独占上界:窗口必须落在它之前,否则区间为空。
+			from = time.UnixMilli(f.TsTo).Add(-defaultSearchWindow)
+		}
+		f.TsFrom = from.UnixMilli()
 	}
 
 	limit := int(req.GetLimit())

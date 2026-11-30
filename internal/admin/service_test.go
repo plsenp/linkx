@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/plsenp/linkx/internal/conv"
 	adminv1 "github.com/plsenp/linkx/proto/linkx/admin/v1"
@@ -167,5 +168,44 @@ func TestInterceptorRequiresToken(t *testing.T) {
 		nil, &grpc.UnaryServerInfo{}, handlerOK)
 	if err != nil || v != "ok" {
 		t.Fatalf("对密钥 = %v, %v; want ok", v, err)
+	}
+}
+
+// TestSearchDefaultsTimeWindow 验证 AD-01 的性能护栏:sender-only /
+// kind-only 查询(无 conv、无 ts 下界)自动补近 7 天窗口。
+//
+// conv_msg 只有 PK(conv_id,seq) 与 (ts,conv_id,seq) 索引,无边界的
+// sender/kind 过滤会扫全部 64 个分区再排序;后台是低流量运营场景,
+// 不值得为此给每条消息多维护两个索引,补时间窗让查询走 ts 索引。
+func TestSearchDefaultsTimeWindow(t *testing.T) {
+	fq := &fakeQueries{}
+	s := NewService(fq)
+	before := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
+
+	if _, err := s.SearchMessages(context.Background(),
+		&adminv1.SearchMessagesRequest{Sender: 1001}); err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	got := fq.gotFilter.TsFrom
+	if got < before-60_000 || got > before+60_000 {
+		t.Fatalf("ts_from = %d, want ~now-7d (%d)", got, before)
+	}
+
+	// 显式 ts_from 原样保留(只在没有下界时补)。
+	if _, err := s.SearchMessages(context.Background(),
+		&adminv1.SearchMessagesRequest{Sender: 1001, TsFrom: 12345}); err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if fq.gotFilter.TsFrom != 12345 {
+		t.Fatalf("ts_from = %d, want 12345", fq.gotFilter.TsFrom)
+	}
+
+	// conv 过滤走 HASH 分区裁剪,不需要时间窗。
+	if _, err := s.SearchMessages(context.Background(),
+		&adminv1.SearchMessagesRequest{Conv: "g:1"}); err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if fq.gotFilter.TsFrom != 0 {
+		t.Fatalf("conv filter must not set ts_from, got %d", fq.gotFilter.TsFrom)
 	}
 }

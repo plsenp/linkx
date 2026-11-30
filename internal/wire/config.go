@@ -161,6 +161,10 @@ type SequencerTuning struct {
 	PersistTimeout   appconfig.Duration `json:"persist_timeout"`
 	MaxConvs         int                `json:"max_convs"`
 	QueueBatches     int                `json:"queue_batches"`
+	// QueueMaxBytes 是 poller→worker 队列的字节上限(每分区),默认 256MiB。
+	// queue_batches 只在「批次大小有界」时才等价于内存上界;按字节限流
+	// 才是真实的上界(SQ-03)。
+	QueueMaxBytes int64 `json:"queue_max_bytes"`
 	// MaxPendingEntries 是每个 worker 的待持久化条目硬上限,默认 200 万。
 	// 快照持续失败时内存只增不减;达到上限后消费暂停,把背压传回 Kafka。
 	// 生产应按进程内存预算调小:上限 × 分区数 × ~100B 是内存上界。
@@ -188,7 +192,9 @@ func (s *SequencerTuning) SetDefaults() {
 		s.SnapshotInterval = appconfig.Duration(4 * time.Second)
 	}
 	if s.ShutdownTimeout <= 0 {
-		s.ShutdownTimeout = appconfig.Duration(10 * time.Second)
+		// 必须 > persist_timeout(默认 15s):stop() 串行等每个分区的最终
+		// 快照,shutdown 比 persist 还短意味着快照永远等不完。
+		s.ShutdownTimeout = appconfig.Duration(20 * time.Second)
 	}
 	if s.PersistTimeout <= 0 {
 		s.PersistTimeout = appconfig.Duration(15 * time.Second)
@@ -198,6 +204,9 @@ func (s *SequencerTuning) SetDefaults() {
 	}
 	if s.QueueBatches <= 0 {
 		s.QueueBatches = 256
+	}
+	if s.QueueMaxBytes == 0 {
+		s.QueueMaxBytes = 256 << 20
 	}
 	if s.MaxPendingEntries <= 0 {
 		s.MaxPendingEntries = 2_000_000

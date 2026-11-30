@@ -72,3 +72,24 @@ func TestBackpressureReleasesAfterSnapshotRecovers(t *testing.T) {
 	before := rep.count()
 	waitFor(t, 3*time.Second, "consumption resumes", func() bool { return rep.count() > before })
 }
+
+// TestQueueBytesTracksConsumption 守 SQ-03 的字节计数:dispatch 侧累加,
+// worker 消费后扣减。字节限流依赖它,计数漏减会让分区被永久暂停。
+func TestQueueBytesTracksConsumption(t *testing.T) {
+	st, sink, rep := newFakeStore(), &fakeSink{}, newFakeReplier()
+	w := newTestWorker(st, sink, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+	defer func() { cancel(); <-errCh }()
+
+	batch := []RawRecord{
+		rec(0, 1000, "A", "u1", "m1"),
+		rec(1, 1001, "A", "u1", "m2"),
+	}
+	w.AddQueueBytes(BatchBytes(batch))
+	if got := w.QueueBytes(); got != int64(len("x"))*2 {
+		t.Fatalf("QueueBytes = %d, want 2(body 各 1 字节)", got)
+	}
+	w.In() <- batch
+	waitFor(t, 2*time.Second, "batch consumed", func() bool { return rep.count() == 2 })
+	waitFor(t, 2*time.Second, "queue bytes drained", func() bool { return w.QueueBytes() == 0 })
+}

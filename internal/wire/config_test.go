@@ -181,8 +181,12 @@ func TestSequencerTuningDefaults(t *testing.T) {
 	}{
 		{"dedup", s.DedupWindow.Std(), 5 * time.Minute},
 		{"snapshot", s.SnapshotInterval.Std(), 4 * time.Second},
-		{"shutdown", s.ShutdownTimeout.Std(), 10 * time.Second},
+		// shutdown 必须 > persist(15s):stop() 串行等每个分区的最终快照,
+		// 反过来的话关停永远等不完((SQ-06 的 validateTimeouts 也守着)。
+		{"shutdown", s.ShutdownTimeout.Std(), 20 * time.Second},
 		{"persist", s.PersistTimeout.Std(), 15 * time.Second},
+		{"queue_max_bytes", s.QueueMaxBytes, int64(256 << 20)},
+		{"max_pending_entries", s.MaxPendingEntries, 2_000_000},
 		{"max_convs", s.MaxConvs, 1 << 20},
 		{"queue_batches", s.QueueBatches, 256},
 		{"event_dedup_retain", s.EventDedupRetain.Std(), 7 * 24 * time.Hour},

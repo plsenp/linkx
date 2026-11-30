@@ -3,6 +3,7 @@ package seqrun
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plsenp/linkx/internal/wire"
 )
@@ -62,5 +63,18 @@ func TestValidateMemoryCeiling(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "max_memory_mb") {
 		t.Fatalf("err = %v, want 提到 max_memory_mb", err)
+	}
+}
+
+// TestValidateTimeouts 守 SQ-06 的逐层超时关系:persist ≤ shutdown < rebalance。
+func TestValidateTimeouts(t *testing.T) {
+	if err := validateTimeouts(15*time.Second, 20*time.Second, 60*time.Second); err != nil {
+		t.Fatalf("合法关系被拒绝: %v", err)
+	}
+	if err := validateTimeouts(20*time.Second, 10*time.Second, 60*time.Second); err == nil {
+		t.Fatal("persist > shutdown 必须拒绝:关停时等不完最终快照")
+	}
+	if err := validateTimeouts(15*time.Second, 60*time.Second, 60*time.Second); err == nil {
+		t.Fatal("shutdown >= rebalance 必须拒绝:rebalance 会被判超时")
 	}
 }

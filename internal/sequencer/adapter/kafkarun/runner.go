@@ -350,6 +350,22 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 			wcancel()
 			return
 		}
+		// SQ-05 防御:同一分区已有 handle 时,先停旧的再登记新的。
+		//
+		// 正常路径上 revoke/lost 必在再次 assign 之前完成(kgo 回调串行),
+		// 这条不可达;但一旦 kgo 语义变化或回调出现竞态,旧 worker 会永远
+		// 不被 stop —— 两个 worker 用同一 epoch 写快照,表现为 ErrFenced
+		// 与 goroutine 泄漏。先摘出旧 handle,解锁后等它真正退出,再登记。
+		if old := r.hs[p]; old != nil {
+			r.mu.Unlock()
+			old.cancel()
+			<-old.done
+			r.mu.Lock()
+			if r.hs[p] == old {
+				delete(r.hs, p)
+			}
+			delete(r.paused, p)
+		}
 		r.hs[p] = h
 		// 新 worker 从 paused=false 开始;防御性清掉可能残留的暂停记录
 		// (正常路径上 stop() 已经恢复过)。
@@ -474,7 +490,11 @@ func (r *Runner) dispatch(h *handle, p int32, batch []seq.RawRecord) {
 	case <-h.done:
 		return
 	}
-	if len(in) > cap(in)*3/4 {
+	h.w.AddQueueBytes(seq.BatchBytes(batch))
+	// 批数或字节任一超阈值都暂停拉取:少量大批次时批数还很浅,内存却已经
+	// 上去了(SQ-03)。字节上限 0 表示只用批数限流。
+	overBytes := h.w.Cfg().QueueMaxBytes > 0 && h.w.QueueBytes() > h.w.Cfg().QueueMaxBytes
+	if len(in) > cap(in)*3/4 || overBytes {
 		// pause 决策与 stop() 的摘除/恢复用同一把锁串行化:
 		//   - stop 先摘:这里看到 r.hs[p] != h,不再暂停(否则 stop 恢复后
 		//     又被这里暂停,分区永久停摆);
@@ -502,7 +522,8 @@ func (r *Runner) resumeLoop(ctx context.Context) {
 		r.mu.Lock()
 		for p, h := range r.hs {
 			in := h.w.In()
-			if r.paused[p] == h && len(in) < cap(in)/4 {
+			underBytes := h.w.Cfg().QueueMaxBytes <= 0 || h.w.QueueBytes() < h.w.Cfg().QueueMaxBytes/2
+			if r.paused[p] == h && len(in) < cap(in)/4 && underBytes {
 				delete(r.paused, p)
 				r.cons.ResumeFetchPartitions(map[string][]int32{r.cfg.RawTopic: {p}})
 			}

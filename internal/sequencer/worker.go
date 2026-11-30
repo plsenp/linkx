@@ -22,6 +22,11 @@ type Config struct {
 	PersistTimeout   time.Duration // 单次 PG 快照事务时限,默认 15s
 	MaxConvs         int           // 内存中会话状态上限,默认 1<<20
 	QueueBatches     int           // poller 到 worker 的队列容量(批数),默认 256
+	// QueueMaxBytes 是队列中积压 raw 批次的字节上限,默认 256MiB。
+	// 按批数限流在「少量大批次」时失效:QueueBatches×4MiB 才是真实内存
+	// 上界,而这个上界以前只写在 README 里。>0 时 dispatch 同时按字节暂停
+	// 拉取;<=0 退回纯批数限流(兼容旧配置)。
+	QueueMaxBytes int64
 	// MaxPendingEntries 是「待持久化条目」的硬上限,默认 200 万。
 	//
 	// 待持久化 = 自上次快照以来新增的去重条目 + 事件去重条目 + 脏会话。
@@ -78,6 +83,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.QueueBatches <= 0 {
 		c.QueueBatches = 256
+	}
+	if c.QueueMaxBytes == 0 {
+		c.QueueMaxBytes = 256 << 20
 	}
 	if c.MaxPendingEntries <= 0 {
 		// 200 万条约 150-200MB(去重条目 ~74B + 脏会话 ~100B),是「扛住
@@ -168,6 +176,7 @@ type Worker struct {
 	// 而 len(dedupNew) 等 slice 只在 Run goroutine 里改,直接读会 data race。
 	pendingEntries atomic.Int64
 	backpressure   atomic.Int64
+	queueBytes     atomic.Int64
 
 	// ---- 受 mu 保护 ----
 	mu        sync.Mutex
@@ -214,6 +223,15 @@ func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worke
 
 // In 是 poller 投递批次的通道。批内 offset 必须连续,批间必须按序。
 func (w *Worker) In() chan<- []RawRecord { return w.in }
+
+// QueueBytes 返回队列中积压批次的字节数(近似:发送与消费之间有时间差)。
+func (w *Worker) QueueBytes() int64 { return w.queueBytes.Load() }
+
+// AddQueueBytes 由 poller 在把批次放进队列后调用;消费侧在 Run 里扣减。
+func (w *Worker) AddQueueBytes(n int64) { w.queueBytes.Add(n) }
+
+// Cfg 返回 worker 的配置副本(只读用途:runner 的限流判断要读 QueueMaxBytes)。
+func (w *Worker) Cfg() Config { return w.cfg }
 
 // SkipFinalSnapshot 用于分区丢失(OnPartitionsLost)场景:不再尝试最终快照。
 func (w *Worker) SkipFinalSnapshot() { w.skipFinal.Store(true) }
@@ -323,6 +341,7 @@ func (w *Worker) Run(ctx context.Context) error {
 				return err
 			}
 		case batch := <-w.in:
+			w.queueBytes.Add(-BatchBytes(batch))
 			// ctx 已取消时立刻退出,不再消费队列。revoke 期间 channel 里可能积压
 			// 上百批,逐批处理会把 revoke 回调拖过 rebalance 超时(ShutdownTimeout
 			// 只约束最终快照,不约束这个循环)。这些批次的 offset 不在快照里,

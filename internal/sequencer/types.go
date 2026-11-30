@@ -72,6 +72,16 @@ const (
 	StatusInvalid
 )
 
+// BatchBytes 估算一批 raw 记录的 body 字节数。
+// 队列按字节限流用它作为「这一批会占多少内存」的近似。
+func BatchBytes(batch []RawRecord) int64 {
+	var n int64
+	for i := range batch {
+		n += int64(len(batch[i].Body))
+	}
+	return n
+}
+
 // Reply 是回给 ingress 的内容。
 type Reply struct {
 	Status    Status

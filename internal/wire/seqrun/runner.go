@@ -29,6 +29,7 @@ func workerConfig(s wire.SequencerTuning, log *slog.Logger) seq.Config {
 		PersistTimeout:    s.PersistTimeout.Std(),
 		MaxConvs:          s.MaxConvs,
 		QueueBatches:      s.QueueBatches,
+		QueueMaxBytes:     s.QueueMaxBytes,
 		MaxPendingEntries: s.MaxPendingEntries,
 		EventDedupRetain:  s.EventDedupRetain.Std(),
 		Logger:            log,
@@ -52,6 +53,9 @@ func NewRunner(
 	if err := validateMemoryCeiling(convMB, queueMB, t.MaxMemoryMB); err != nil {
 		return nil, err
 	}
+	if err := validateTimeouts(t.PersistTimeout.Std(), t.ShutdownTimeout.Std(), rebalanceTimeout); err != nil {
+		return nil, err
+	}
 	r, err := kafkarun.NewRunner(kafkarun.Config{
 		Brokers:        k.Brokers,
 		Group:          k.ConsumerGroup,
@@ -70,12 +74,41 @@ func NewRunner(
 		"max_convs_per_partition", t.MaxConvs,
 		"conv_cache_ceiling_mb", convMB,
 		"queue_batches_per_partition", t.QueueBatches,
+		"queue_max_bytes_per_partition", t.QueueMaxBytes,
 		"raw_queue_ceiling_mb", queueMB,
 		"max_pending_entries_per_partition", t.MaxPendingEntries,
 		"dedup_window", t.DedupWindow.Std(),
 		"producer_buffer_mb", kafkarun.ProducerMaxBufferedBytes>>20,
 	)
 	return r, nil
+}
+
+// rebalanceTimeout 是 kgo 默认的 RebalanceTimeout。
+//
+// 它是「revoke 回调 + 最终快照」能用的总时间。我们没显式改它(默认 60s),
+// 所以 shutdown_timeout 必须显著小于它,否则 rebalance 会被 kgo 判超时。
+const rebalanceTimeout = 60 * time.Second
+
+// validateTimeouts 校验逐层超时关系:persist ≤ shutdown < rebalance。
+//
+// 反过来的后果很具体:shutdown 比 persist 短,stop() 里等最终快照永远
+// 等不完(关停被拖长);shutdown 接近 rebalance 超时,kgo 会把整个 rebalance
+// 判超时,新 owner 在旧 owner 还没写完快照时就开始重放。
+func validateTimeouts(persist, shutdown, rebalance time.Duration) error {
+	if persist <= 0 || shutdown <= 0 {
+		return nil
+	}
+	if persist > shutdown {
+		return fmt.Errorf(
+			"sequencer 超时关系不合法:persist_timeout(%s) 必须 <= shutdown_timeout(%s),"+
+				"否则关停时等不完最终快照", persist, shutdown)
+	}
+	if rebalance > 0 && shutdown >= rebalance {
+		return fmt.Errorf(
+			"sequencer 超时关系不合法:shutdown_timeout(%s) 必须 < rebalance 超时(%s),"+
+				"否则 rebalance 会被判超时", shutdown, rebalance)
+	}
+	return nil
 }
 
 // validateMemoryCeiling 校验 sequencer 的缓存/队列在最坏情况下的内存上界。

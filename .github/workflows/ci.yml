@@ -5,7 +5,7 @@
 #           带真 PG/Redis 的集成测试、Go 公共 SDK;
 #   sdk  —— Rust 客户端内核(fmt/clippy/test)与 Dart SDK(analyze/format/test)。
 #
-# e2e(需要容器与长驻进程)放在 e2e.yml,手动触发,不占用每次 PR 的时间。
+# e2e(需要容器与长驻进程)放在 e2e.yml:每日定时 + 手动触发,不占用每次 PR。
 #
 # 依赖:linkx 的 go.mod 用 `replace github.com/plsenp/gwx => ../gwx`
 # (gwx 是 workspace 内的兄弟仓库),所以 go job 要把两个仓库检出成兄弟目录。

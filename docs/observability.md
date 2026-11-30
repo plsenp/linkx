@@ -1,7 +1,7 @@
 # 可观测性:日志、指标、链路追踪
 
 > 状态:已实施。代码在 `internal/obs`,进程装配在各 `cmd/*/main.go` 与
-> `internal/wire`。适用版本:`migrations/0001`–`0012`。
+> `internal/wire`。适用版本:`migrations/0001`–`0017`。
 
 三件事共用一份配置(服务名 / 实例 / 采样率),统一在 `internal/obs.Setup` 装配:
 

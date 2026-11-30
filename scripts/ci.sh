@@ -70,6 +70,25 @@ if want go; then
 		gen_check sqlc internal make sqlc
 	fi
 
+	step "文档一致性(目录存在 / 迁移版本号)"
+	missing=0
+	for d in $(grep -oE '`internal/[a-z0-9_/]+/`' README.md | tr -d '`' | sort -u); do
+		if [ ! -d "$d" ]; then
+			echo "README 提到不存在的目录:$d" >&2
+			missing=1
+		fi
+	done
+	[ "$missing" = 0 ] || exit 1
+	latest_num=$(ls migrations/*.sql | tail -1 | sed 's/.*\///' | cut -c1-4)
+	for f in docs/seq.md docs/observability.md; do
+		got=$(grep -oE '0001[^0-9]+[0-9]{4}' "$f" 2>/dev/null | grep -oE '[0-9]{4}$' | tail -1)
+		if [ -n "$got" ] && [ "$got" != "$latest_num" ]; then
+			echo "$f 的适用版本($got)与实际最新 migration($latest_num)不一致" >&2
+			exit 1
+		fi
+	done
+	echo "文档目录与迁移版本号一致(migrations 最新 $latest_num)"
+
 	step "go build"
 	go build ./...
 

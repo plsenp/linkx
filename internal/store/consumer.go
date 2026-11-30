@@ -32,6 +32,7 @@ type Consumer struct {
 	stored     atomic.Int64
 	duplicates atomic.Int64
 	invalid    atomic.Int64
+	dead       atomic.Int64 // 永久错误被跳过的记录数(死信)
 }
 
 func NewConsumer(cfg ConsumerConfig, st *Store) (*Consumer, error) {
@@ -73,6 +74,9 @@ type Stats struct {
 	Stored     int64
 	Duplicates int64
 	Invalid    int64
+	// Dead 是永久错误(约束/数据异常)被跳过的记录数。
+	// >0 表示有数据永久缺失,必须告警并人工补数据。
+	Dead int64
 }
 
 func (c *Consumer) Stats() Stats {
@@ -80,6 +84,7 @@ func (c *Consumer) Stats() Stats {
 		Stored:     c.stored.Load(),
 		Duplicates: c.duplicates.Load(),
 		Invalid:    c.invalid.Load(),
+		Dead:       c.dead.Load(),
 	}
 }
 
@@ -116,13 +121,16 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 		recs, msgs := c.decode(fetches)
 		if len(msgs) > 0 {
-			n, err := insertWithRetry(ctx, c.st.Insert, msgs, c.log)
+			n, skipped, err := insertWithRetry(ctx, c.st.Insert, msgs, c.log)
 			if err != nil {
 				// 进程关停:没写完的批不提交,下次启动从检查点重读。
 				return nil
 			}
 			c.stored.Add(int64(n))
-			if dup := int64(len(msgs) - n); dup > 0 {
+			if skipped > 0 {
+				c.dead.Add(int64(skipped))
+			}
+			if dup := int64(len(msgs) - n - skipped); dup > 0 {
 				c.duplicates.Add(dup)
 			}
 		}
@@ -144,15 +152,23 @@ func (c *Consumer) Run(ctx context.Context) error {
 //
 // Insert 是幂等的(主键 ON CONFLICT DO NOTHING),且部分分片可能已写入,
 // 重试整批安全。只有 ctx 取消才返回 error;调用方此时不该提交 offset。
-func insertWithRetry(ctx context.Context, insert func(context.Context, []Message) (int, error), msgs []Message, log *slog.Logger) (int, error) {
+//
+// 返回 (stored, skipped, err):skipped 是「重试不会好」的记录数,已跳过并
+// 计入死信。不跳过的话,一条毒消息会让整批无限重试、整个实例停摆 ——
+// 这是比「少一条」更严重的事故(其余分区的数据全都不落库)。
+func insertWithRetry(ctx context.Context, insert func(context.Context, []Message) (int, error), msgs []Message, log *slog.Logger) (stored, skipped int, err error) {
 	var backoff time.Duration
 	for {
 		n, err := insert(ctx, msgs)
 		if err == nil {
-			return n, nil
+			return n, 0, nil
 		}
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
+		}
+		if isPermanentInsertError(err) {
+			// 整批里有毒消息:逐条重试,把坏的挑出来跳过。
+			return insertSkippingPoison(ctx, insert, msgs, log)
 		}
 		if backoff == 0 {
 			backoff = 100 * time.Millisecond
@@ -164,9 +180,35 @@ func insertWithRetry(ctx context.Context, insert func(context.Context, []Message
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
 		}
 	}
+}
+
+// insertSkippingPoison 逐条插入,把永久失败的记录挑出来跳过。
+//
+// 逐条是 N 次往返,但只在出现永久错误时走这条路:毒消息是异常路径,
+// 而整批无限重试会让整个实例停摆(比慢严重得多)。
+func insertSkippingPoison(ctx context.Context, insert func(context.Context, []Message) (int, error), msgs []Message, log *slog.Logger) (stored, skipped int, err error) {
+	for _, m := range msgs {
+		n, ierr := insert(ctx, []Message{m})
+		if ierr == nil {
+			stored += n
+			continue
+		}
+		if ctx.Err() != nil {
+			return stored, skipped, ctx.Err()
+		}
+		if !isPermanentInsertError(ierr) {
+			// 期间出现暂时错误:已写入的部分是幂等的,交给外层整批重试。
+			return stored, skipped, ierr
+		}
+		skipped++
+		// 死信必须有 Error 级信号:一条记录被放弃 = 数据永久缺失。
+		log.Error("skipping poison record (permanent insert error)",
+			"conv", m.Conv, "seq", m.Seq, "err", ierr)
+	}
+	return stored, skipped, nil
 }
 
 // Close 关掉 Kafka 客户端。Run 返回之后再调。

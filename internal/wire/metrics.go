@@ -25,6 +25,9 @@ func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {
 		func() float64 { return float64(stats().Duplicates) })
 	mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
 		func() float64 { return float64(stats().Invalid) })
+	mx.CounterFunc("store_insert_permanent_errors_total",
+		"永久错误(约束/数据异常)被跳过并计入死信的记录数(>0 表示数据缺失)。",
+		func() float64 { return float64(stats().Dead) })
 }
 
 // RegisterConvMetrics 注册 outbox relay 的指标。

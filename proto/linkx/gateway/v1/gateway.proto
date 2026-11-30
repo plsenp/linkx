@@ -329,7 +329,8 @@ message ConvOpRequest {
     ConvOpAdd add = 2;
     ConvOpRemove remove = 3;
     ConvOpDissolve dissolve = 4;
-    // 8 是下一个空位(5-7 留给 mute/set_role/transfer,与 ConvService 对齐)。
+    ConvOpTransferOwner transfer_owner = 5;
+    // 6-7 留给 mute / set_role,与 ConvService 对齐,实现时再进。
     ConvOpUpdateInfo update_info = 8;
   }
 }
@@ -374,6 +375,16 @@ message ConvOpAdd {
 //
 // 限制:群主不能退群(先转让或解散);踢人要求操作者角色严格高于目标。
 message ConvOpRemove {
+  string conv = 1;
+  int64 uid = 2;
+}
+
+// ConvOpTransferOwner 转让群主。
+//
+// 与「群主不能退群」配套:群主要走人,唯一的两条路是解散群或把群主让出去。
+// uid 必须是群成员且不是自己 —— 判定在 ConvService(actor 角色 + 目标身份),
+// 网关只做翻译。
+message ConvOpTransferOwner {
   string conv = 1;
   int64 uid = 2;
 }

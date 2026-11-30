@@ -43,6 +43,10 @@ func (c *Client) RemoveMember(ctx context.Context, req *convv1.RemoveMemberReque
 	return c.svc.RemoveMember(ctx, req)
 }
 
+func (c *Client) TransferOwner(ctx context.Context, req *convv1.TransferOwnerRequest) (*convv1.TransferOwnerResponse, error) {
+	return c.svc.TransferOwner(ctx, req)
+}
+
 func (c *Client) DissolveConv(ctx context.Context, req *convv1.DissolveConvRequest) (*convv1.DissolveConvResponse, error) {
 	return c.svc.DissolveConv(ctx, req)
 }

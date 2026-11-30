@@ -20,7 +20,11 @@ pub fn execute(client: &mut Client, req: Request) -> Vec<Reply> {
             cmid,
             content,
         } => client.send(&conv, &cmid, content),
-        Request::Revoke { .. } => Outcome::default(), // 待 Client 暴露 Revoke
+        Request::Revoke {
+            conv,
+            cmid,
+            target_seq,
+        } => client.revoke(&conv, &cmid, target_seq),
         Request::Subscribe { conv } => client.subscribe(&conv),
         Request::Unsubscribe { conv } => client.unsubscribe(&conv),
         Request::NetworkChanged => client.on_network_changed(),
@@ -272,11 +276,16 @@ fn event_to_reply(event: ClientEvent) -> Vec<Reply> {
                 })
                 .collect(),
         },
-        ClientEvent::ConvOpDone { req_id, ok } => Event::ConvOpDone {
+        ClientEvent::ConvOpDone {
             req_id,
             ok,
-            code: 0,
-            msg: String::new(),
+            code,
+            msg,
+        } => Event::ConvOpDone {
+            req_id,
+            ok,
+            code,
+            msg,
         },
         ClientEvent::MembersPage {
             req_id,

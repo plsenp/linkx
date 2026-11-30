@@ -324,6 +324,16 @@ abstract final class LinkxConvOp {
   static List<int> leave({required String conv, required int selfUid}) =>
       remove(conv: conv, uid: selfUid);
 
+  /// 转让群主(群主专用)。uid 必须是群成员且不是自己。
+  ///
+  /// 与「群主不能退群」配套:群主要走人,只能先转让或解散。
+  static List<int> transferOwner({required String conv, required int uid}) {
+    final op = _Writer()
+      ..string(1, conv)
+      ..uint(2, uid);
+    return (_Writer()..message(5, op.take())).take();
+  }
+
   /// 解散群(群主)。
   static List<int> dissolve({required String conv}) {
     final op = _Writer()..string(1, conv);
@@ -1670,10 +1680,12 @@ LinkxEvent _decodeEvent(Uint8List bytes) {
         );
       case 14:
         return ReadQueryResultEvent(
+          // ReadState 字段:conv=1(string)、uid=2、last_seq=3、updated_ts=4。
+          // 之前按 1/2 读,uid 会被当成已读位置(显示成「已读到 10000003」)。
           reads: _messages(inner, 1)
               .map((b) => ReadStateItem(
-                    uid: _messageUint(b, 1),
-                    lastSeq: _messageUint(b, 2),
+                    uid: _messageUint(b, 2),
+                    lastSeq: _messageUint(b, 3),
                   ))
               .toList(growable: false),
         );

@@ -28,14 +28,15 @@ import (
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
-// Convs 是网关对会话管理的窄依赖。只包含客户端协议透传的四个操作;
-// MuteMember / SetRole / TransferOwner 与协议里的预留编号一起,实现时再进
-// 这个接口。BanUser / UnbanUser 不进 —— 全局封禁是运营操作,入口在后台。
+// Convs 是网关对会话管理的窄依赖。只包含客户端协议透传的操作;
+// MuteMember / SetRole 与协议里的预留编号一起,实现时再进这个接口。
+// BanUser / UnbanUser 不进 —— 全局封禁是运营操作,入口在后台。
 type Convs interface {
 	CreateConv(ctx context.Context, req *convv1.CreateConvRequest) (*convv1.CreateConvResponse, error)
 	AddMember(ctx context.Context, req *convv1.AddMemberRequest) (*convv1.AddMemberResponse, error)
 	RemoveMember(ctx context.Context, req *convv1.RemoveMemberRequest) (*convv1.RemoveMemberResponse, error)
 	DissolveConv(ctx context.Context, req *convv1.DissolveConvRequest) (*convv1.DissolveConvResponse, error)
+	TransferOwner(ctx context.Context, req *convv1.TransferOwnerRequest) (*convv1.TransferOwnerResponse, error)
 	UpdateConvInfo(ctx context.Context, req *convv1.UpdateConvInfoRequest) (*convv1.UpdateConvInfoResponse, error)
 	ListMembers(ctx context.Context, req *convv1.ListMembersRequest) (*convv1.ListMembersResponse, error)
 }
@@ -110,6 +111,19 @@ func (h *Handler) handleConvOp(c gwx.Conn, f *gwx.Frame) error {
 		// 群资料不是消息(没有 seq),不会走 conv_event 广播 —— 客户端刷新
 		// 靠下一次 ListDialogs,或操作者本地乐观更新。
 		h.finishConvOp(c, f, err, "update conv info", upd.GetConv())
+	case *gatewayv1.ConvOpRequest_TransferOwner:
+		if err := checkMemberOp(op.TransferOwner.GetConv(), op.TransferOwner.GetUid()); err != nil {
+			h.replyError(c, f.Seq, CodeBadRequest, err.Error())
+			return nil
+		}
+		// 群主要走人只能解散或转让:转让成功后旧群主变普通成员,
+		// 才允许走 CMD_CONV_OP remove 退群(判定在 ConvService)。
+		_, err := h.convs.TransferOwner(ctx, &convv1.TransferOwnerRequest{
+			ConvId:   op.TransferOwner.GetConv(),
+			ActorUid: actor,
+			Uid:      op.TransferOwner.GetUid(),
+		})
+		h.finishConvOp(c, f, err, "transfer owner", op.TransferOwner.GetConv())
 	case *gatewayv1.ConvOpRequest_Dissolve:
 		if op.Dissolve.GetConv() == "" {
 			h.replyError(c, f.Seq, CodeBadRequest, "conv is required")

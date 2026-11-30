@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -24,7 +25,7 @@ const revokeConv = "p:1001:1002"
 // 第二半是「为什么不能改写」的直接证据:改写在热区能做,归档之后做不到,
 // 而「不改写又返回原文」就是数据泄露。
 //
-// 前提:先跑 reset.sh,且 ingress/core 的 revoke_window 很短(见 ingress.json
+// 前提:先跑 reset.sh,且 ingress/core 的 revoke_window 很短(见 core-revoke.json
 // 的 5s)—— 过期用例靠等,不能真等两分钟。
 func runRevoke() bool {
 	before := failed
@@ -143,10 +144,21 @@ func runRevoke() bool {
 		ok("历史里撤回记录指向原文(kind=revoke, target_seq=%d)", rv.GetTargetSeq())
 	}
 
-	// 8. 超出窗口。等多久由配置的 revoke_window 决定(ingress.json 里是 5s)。
+	// 8. 超出窗口。等待时长必须跟随服务端配置的 revoke_window:
+	//    默认配置是 2m(方便开发),跑本套件时把 core/ingress 的 revoke_window
+	//    临时改成 5s,或用 LINKX_REVOKE_WINDOW 显式告诉本用例该等多久。
 	//    这条只能端到端验:判定的输入是消息的 ts,而 ts 由 sequencer 盖,
 	//    单测里只能喂假时钟。
-	time.Sleep(6 * time.Second)
+	window := 5 * time.Second
+	if v := os.Getenv("LINKX_REVOKE_WINDOW"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			fail("LINKX_REVOKE_WINDOW=%q 不是合法时长: %v", v, err)
+			return false
+		}
+		window = d
+	}
+	time.Sleep(window + time.Second)
 	if code := alice.revokeErr(revokeConv, "rv-4", msgSeq); code != gatewayv1.ErrorCode_ERROR_CODE_REVOKE_EXPIRED {
 		fail("超过窗口后撤回返回 %v, want REVOKE_EXPIRED", code)
 	} else {

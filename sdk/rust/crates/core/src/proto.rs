@@ -220,6 +220,73 @@ impl SendRequest {
     }
 }
 
+/// `linkx.gateway.v1.RevokeRequest`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RevokeRequest {
+    pub conv: String,
+    pub cmid: String,
+    pub target_seq: i64,
+}
+
+impl RevokeRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, 1, &self.conv);
+        put_string(&mut out, 2, &self.cmid);
+        put_varint_field(&mut out, 3, self.target_seq as u64);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 2) => m.conv = r.string()?,
+                (2, 2) => m.cmid = r.string()?,
+                (3, 0) => m.target_seq = r.varint()? as i64,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// `linkx.gateway.v1.RevokeAck`。
+///
+/// 只有 cmid 与「这条撤回记录自己的 seq」:被撤回的 target_seq 要客户端
+/// 自己按 cmid 关联回来(网关不知道也不必回显它)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RevokeAck {
+    pub cmid: String,
+    pub seq: i64,
+    pub dup: bool,
+}
+
+impl RevokeAck {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, 1, &self.cmid);
+        put_varint_field(&mut out, 2, self.seq as u64);
+        put_varint_field(&mut out, 3, self.dup as u64);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while let Some((tag, wt)) = r.tag()? {
+            match (tag, wt) {
+                (1, 2) => m.cmid = r.string()?,
+                (2, 0) => m.seq = r.varint()? as i64,
+                (3, 0) => m.dup = r.varint()? != 0,
+                _ => r.skip(wt)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
 /// `linkx.gateway.v1.SendAck`。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendAck {

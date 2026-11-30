@@ -28,6 +28,8 @@ const CMD_HISTORY_EXPORT_CREATE: u16 = 12;
 const CMD_HISTORY_EXPORT_CREATE_RESULT: u16 = 13;
 const CMD_HISTORY_EXPORT_GET: u16 = 14;
 const CMD_HISTORY_EXPORT_GET_RESULT: u16 = 15;
+const CMD_REVOKE: u16 = 16;
+const CMD_REVOKE_ACK: u16 = 17;
 const CMD_READ: u16 = 18;
 const CMD_READ_ACK: u16 = 19;
 const CMD_READ_QUERY: u16 = 20;
@@ -142,6 +144,9 @@ pub enum ClientEvent {
     ConvOpDone {
         req_id: u32,
         ok: bool,
+        /// 业务拒绝时的网关错误码/文案(成功时 0 / 空串)。
+        code: i32,
+        msg: String,
     },
     MembersPage {
         req_id: u32,
@@ -178,6 +183,7 @@ struct ReqInflight {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReqKind {
     History,
+    ConvOp,
     ExportCreate,
     ExportGet,
     Members,
@@ -210,6 +216,11 @@ pub struct Client {
     history_inflight: std::collections::HashMap<u32, String>,
     /// 宿主主动请求的在途表(历史页/导出/成员/资料)。
     req_inflight: std::collections::HashMap<u32, ReqInflight>,
+    /// 在途撤回:cmid -> (conv, target_seq)。
+    ///
+    /// RevokeAck 只回 cmid 和撤回记录自己的 seq,不带 target_seq —— 事件层
+    /// 要拿 target_seq 去标记原消息,只能靠这张表把 cmid 关联回来。
+    revoke_inflight: std::collections::HashMap<String, (String, i64)>,
     /// 自己刚确认的发送:(conv,seq) -> cmid。
     ///
     /// 服务端的 Push 不带 cmid(协议里它是「客户端消息 id」,只在 Send/SendAck
@@ -230,6 +241,7 @@ impl Client {
             conn_seq: 0,
             history_inflight: std::collections::HashMap::new(),
             req_inflight: std::collections::HashMap::new(),
+            revoke_inflight: std::collections::HashMap::new(),
             acked: std::collections::HashMap::new(),
             cfg,
         }
@@ -347,6 +359,32 @@ impl Client {
         out
     }
 
+    /// 撤回自己发的消息。content 不需要带:撤回的正文由服务端构造
+    /// (target_sender 只有库里有,客户端自报可伪造)。
+    pub fn revoke(&mut self, conv: &str, cmid: &str, target_seq: i64) -> Outcome {
+        if self.session.state() != State::Ready {
+            return Self::not_ready();
+        }
+        if conv.is_empty() || cmid.is_empty() || target_seq <= 0 {
+            return Outcome {
+                cmds: Vec::new(),
+                events: vec![ClientEvent::Error {
+                    code: 0,
+                    msg: "撤回参数不合法".into(),
+                }],
+            };
+        }
+        self.revoke_inflight
+            .insert(cmid.to_owned(), (conv.to_owned(), target_seq));
+        let payload = proto::RevokeRequest {
+            conv: conv.to_owned(),
+            cmid: cmid.to_owned(),
+            target_seq,
+        }
+        .encode();
+        self.send_now(CMD_REVOKE, payload).1
+    }
+
     // ---- 宿主主动查询/操作(2026-11-26 追加) ----
 
     fn not_ready() -> Outcome {
@@ -438,7 +476,18 @@ impl Client {
         if self.session.state() != State::Ready {
             return Self::not_ready();
         }
-        self.send_now(CMD_CONV_OP, op).1
+        let (conn, out) = self.send_now(CMD_CONV_OP, op);
+        // 失败走的是 CMD_ERROR(网关用请求帧的 seq 关联),不登记就分不出
+        // 「哪个操作失败了」——客户端只能等到 8 秒超时。
+        self.req_inflight.insert(
+            conn,
+            ReqInflight {
+                kind: ReqKind::ConvOp,
+                req_id: 0,
+                conv: String::new(),
+            },
+        );
+        out
     }
 
     /// 拉群成员列表。
@@ -610,11 +659,43 @@ impl Client {
                     msg: err.to_string(),
                 }),
             },
-            CMD_ERROR => match proto::Error::decode(&frame.payload) {
-                Ok(err) => out.events.push(ClientEvent::Error {
-                    code: err.code,
-                    msg: err.msg,
+            CMD_REVOKE_ACK => match proto::RevokeAck::decode(&frame.payload) {
+                Ok(ack) => {
+                    // cmid 关联不到说明不是我们发的(或重连后丢了在途表):
+                    // 撤回本身已经成功,只是事件没法定位 target_seq,交给
+                    // 推送里的 kind=revoke 补上即可,这里不能报错。
+                    if let Some((conv, target_seq)) = self.revoke_inflight.remove(&ack.cmid) {
+                        out.events.push(ClientEvent::RecordRevoked {
+                            conv,
+                            target_seq,
+                            revoke_seq: ack.seq,
+                        });
+                    }
+                }
+                Err(err) => out.events.push(ClientEvent::Error {
+                    code: 0,
+                    msg: err.to_string(),
                 }),
+            },
+            CMD_ERROR => match proto::Error::decode(&frame.payload) {
+                Ok(err) => {
+                    // 群操作的业务拒绝(越权/群主退群/已解散)走 ERROR 帧,
+                    // 用请求帧 seq 关联回对应的操作,否则客户端只能等到超时。
+                    match self.req_inflight.remove(&frame.seq) {
+                        Some(req) if req.kind == ReqKind::ConvOp => {
+                            out.events.push(ClientEvent::ConvOpDone {
+                                req_id: req.req_id,
+                                ok: false,
+                                code: err.code,
+                                msg: err.msg,
+                            });
+                        }
+                        _ => out.events.push(ClientEvent::Error {
+                            code: err.code,
+                            msg: err.msg,
+                        }),
+                    }
+                }
                 Err(err) => out.events.push(ClientEvent::Error {
                     code: 0,
                     msg: err.to_string(),
@@ -749,8 +830,12 @@ impl Client {
                     .remove(&frame.seq)
                     .map(|r| r.req_id)
                     .unwrap_or(0);
-                out.events
-                    .push(ClientEvent::ConvOpDone { req_id, ok: true });
+                out.events.push(ClientEvent::ConvOpDone {
+                    req_id,
+                    ok: true,
+                    code: 0,
+                    msg: String::new(),
+                });
             }
             CMD_CONV_MEMBERS_RESULT => match proto::ConvMembersResult::decode(&frame.payload) {
                 Ok(m) => {

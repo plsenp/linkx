@@ -1,0 +1,145 @@
+{
+  "grpc_listen": ":9090",
+  "admin_listen": "127.0.0.1:9290",
+  "admin_token": "e2e-admin-secret",
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
+  "nats_url": "nats://127.0.0.1:54222",
+  "kafka_brokers": [
+    "127.0.0.1:57909"
+  ],
+  "raw_topic": "raw",
+  "seq_topic": "kafka-seq",
+  "consumer_group": "linkx-sequencer",
+  "instance_id": "core-1",
+  "send_timeout": "5s",
+  "outbox_interval": "1s",
+  "event_sync_timeout": "2s",
+  "revoke_window": "5s",
+  "session_timeout": "10s",
+  "shutdown_timeout": "15s",
+  "log_level": "info",
+  "redis": {
+    "addr": "127.0.0.1:56379",
+    "username": "",
+    "password": "",
+    "db": 0,
+    "key_prefix": "online:"
+  },
+  "validation": {
+    "enabled": true
+  },
+  "store": {
+    "enabled": true,
+    "consumer_group": "linkx-store"
+  },
+  "pusher": {
+    "enabled": true,
+    "consumer_group": "linkx-pusher",
+    "lookup_batch": 500,
+    "push_timeout": "3s",
+    "route_timeout": "5s",
+    "retry_budget": "1m",
+    "member_cache": {
+      "ttl": "30s",
+      "max_entries": 4096,
+      "max_uids": 2000000
+    }
+  },
+  "sequencer": {
+    "dedup_window": "5m",
+    "snapshot_interval": "4s",
+    "shutdown_timeout": "10s",
+    "persist_timeout": "15s",
+    "max_convs": 1048576,
+    "queue_batches": 256
+  },
+  "object_store": {
+    "endpoint": "127.0.0.1:58333",
+    "bucket": "linkx-cold",
+    "access_key": "linkx",
+    "secret_key": "linkx-secret",
+    "region": "us-east-1",
+    "secure": false,
+    "prefix": "v1"
+  },
+  "cold_http": {
+    "addr": "127.0.0.1:9095"
+  },
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "tk-pusher"
+    },
+    "callers": {
+      "gateway": {
+        "token": "tk-gateway",
+        "allow": [
+          "/linkx.ingress.v1.IngressService/Send",
+          "/linkx.ingress.v1.IngressService/Revoke",
+          "/linkx.history.v1.HistoryService/List",
+          "/linkx.history.v1.HistoryService/CreateExport",
+          "/linkx.history.v1.HistoryService/GetExport",
+          "/linkx.history.v1.HistoryService/RefreshExport",
+          "/linkx.read.v1.ReadService/MarkRead",
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.read.v1.ReadService/GetReads",
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.read.v1.ReadService/ListDialogs",
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.profile.v1.ProfileService/BatchGetProfiles"
+        ]
+      },
+      "admin": {
+        "token": "tk-admin",
+        "admin": true,
+        "allow": [
+          "/linkx.ingress.v1.IngressService/AdminRevoke"
+        ]
+      },
+      "e2e": {
+        "token": "tk-e2e",
+        "allow": [
+          "/linkx.conv.v1.ConvService/*",
+          "/linkx.profile.v1.ProfileService/UpsertProfiles",
+          "/linkx.profile.v1.ProfileService/BatchGetProfiles"
+        ]
+      },
+      "bot": {
+        "token": "tk-bot",
+        "uid": 1004,
+        "content": [
+          "*"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
+      },
+      "call": {
+        "token": "tk-call",
+        "content": [
+          "call"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService"
+        ]
+      },
+      "oax": {
+        "token": "tk-oax",
+        "uid": 2001,
+        "content": [
+          "*"
+        ],
+        "allow": [
+          "/linkx.ingress.v1.IngressService/SendAsService",
+          "/linkx.ingress.v1.IngressService/Revoke",
+          "/linkx.ingress.v1.IngressService/UpdateCardState"
+        ]
+      }
+    }
+  },
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59701"
+    }
+  }
+}

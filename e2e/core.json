@@ -14,7 +14,7 @@
   "send_timeout": "5s",
   "outbox_interval": "1s",
   "event_sync_timeout": "2s",
-  "revoke_window": "5s",
+  "revoke_window": "2m",
   "session_timeout": "10s",
   "shutdown_timeout": "15s",
   "log_level": "info",

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,7 +133,13 @@ func buildSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		conv_msg_cold_floor, conv_msg_cold_export CASCADE`); err != nil {
 		return err
 	}
-	for _, f := range []string{"../../migrations/0006_msg.sql", "../../migrations/0007_msg_partition.sql", "../../migrations/0008_cold.sql"} {
+	for _, f := range []string{
+		"../../migrations/0006_msg.sql",
+		"../../migrations/0007_msg_partition.sql",
+		"../../migrations/0008_cold.sql",
+		"../../migrations/0016_export_dedup.sql", // 导出任务去重唯一索引(AR-03)
+		"../../migrations/0017_gc_cursor.sql",    // GC 悬空扫描游标(AR-04)
+	} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return err
@@ -688,5 +695,71 @@ func TestArchiveSkipsOversizedObject(t *testing.T) {
 	}
 	if hotRows(t, "g:huge") != 5 {
 		t.Fatalf("跳过后热行必须保留,实际 %d", hotRows(t, "g:huge"))
+	}
+}
+
+// TestCreateExportDedupConcurrent 验证 AR-03:并发创建等价导出任务只产生
+// 一条(唯一索引 + 冲突回查)。原实现是 findRecent 查询后 INSERT 的 TOCTOU,
+// 并发重试会各建一条,重复计算并互相覆盖 token。
+func TestCreateExportDedupConcurrent(t *testing.T) {
+	resetData(t)
+	ctx := context.Background()
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
+
+	req := archive.CreateRequest{ConvID: "g:dedup", UID: 7001, Direction: archive.DirBackward, AnchorSeq: 100, MaxMsgs: 10}
+	const n = 8
+	ids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tk, err := tasks.Create(ctx, req)
+			ids[i], errs[i] = tk.ID, err
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	for i := 1; i < n; i++ {
+		if ids[i] != ids[0] {
+			t.Fatalf("ids[%d]=%s != ids[0]=%s(并发创建必须收敛到同一条任务)", i, ids[i], ids[0])
+		}
+	}
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM conv_msg_cold_export WHERE conv_id='g:dedup'`).Scan(&rows); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("export rows = %d, want 1(唯一索引应挡住重复)", rows)
+	}
+}
+
+// TestCreateExportQuota 验证 AR-03 的 per-uid 配额:进行中任务达到上限后
+// 返回 ErrQuotaExceeded,而不是无限建任务把对象存储写满。
+func TestCreateExportQuota(t *testing.T) {
+	resetData(t)
+	ctx := context.Background()
+	tasks := archive.NewTasks(testPool, archive.TasksConfig{})
+
+	for i := 0; i < 20; i++ {
+		if _, err := tasks.Create(ctx, archive.CreateRequest{
+			ConvID: "g:quota", UID: 7002, Direction: archive.DirBackward,
+			AnchorSeq: int64(1000 + i), MaxMsgs: 10, // 不同锚点:不触发去重
+		}); err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	_, err := tasks.Create(ctx, archive.CreateRequest{
+		ConvID: "g:quota", UID: 7002, Direction: archive.DirBackward, AnchorSeq: 9999, MaxMsgs: 10,
+	})
+	if !errors.Is(err, archive.ErrQuotaExceeded) {
+		t.Fatalf("err = %v, want ErrQuotaExceeded", err)
 	}
 }

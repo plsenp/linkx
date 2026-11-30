@@ -264,3 +264,28 @@ func insertTask(t *testing.T, id, conv string, status int16, key string, created
 		t.Fatalf("插入任务 %s: %v", id, err)
 	}
 }
+
+// TestGCSweepCursorClearedAfterFullScan 验证 AR-04 的游标生命周期:
+// 一轮扫完(没有更多索引行)后游标必须清零,下一轮才从头开始。
+// 扫到一半崩溃/超时则保留游标,重启后从断点继续 —— 分段测试见
+// TestGCDanglingIndexBecomesExpired 的 Batch 设置。
+func TestGCSweepCursorClearedAfterFullScan(t *testing.T) {
+	resetData(t)
+	ctx := context.Background()
+
+	c := archive.NewCollector(testPool, testBlob, archive.GCConfig{Batch: 1}, quietLog)
+	if _, err := c.RunOnce(ctx); err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+
+	var conv string
+	var from int64
+	err := testPool.QueryRow(ctx,
+		`SELECT cursor_conv, cursor_from FROM archive_gc_cursor WHERE name='dangling'`).Scan(&conv, &from)
+	if err != nil {
+		t.Fatalf("cursor row: %v", err)
+	}
+	if conv != "" || from != 0 {
+		t.Fatalf("cursor = (%q,%d), want cleared after full scan", conv, from)
+	}
+}

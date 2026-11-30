@@ -37,6 +37,10 @@ func (s *Service) CreateExport(ctx context.Context, req *historyv1.CreateExportR
 		AnchorSeq: req.GetSeq(),
 		MaxMsgs:   req.GetLimit(),
 	})
+	if errors.Is(err, archive.ErrQuotaExceeded) {
+		// 配额是可预期的拒绝(不是故障):客户端应稍后再试,而不是重试风暴。
+		return nil, status.Error(codes.ResourceExhausted, "too many active export tasks")
+	}
 	if err != nil {
 		s.log.Error("create export failed", "conv", req.GetConv(), "uid", req.GetUid(), "err", err)
 		return nil, status.Error(codes.Internal, "create export failed")

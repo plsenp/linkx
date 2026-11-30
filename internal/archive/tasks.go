@@ -110,7 +110,13 @@ type CreateRequest struct {
 var (
 	ErrTaskNotFound  = errors.New("archive: export task not found")
 	ErrTaskForbidden = errors.New("archive: export task uid mismatch")
+	// ErrQuotaExceeded 表示该用户进行中的导出任务已达上限。
+	// 导出是重 IO 操作,不设配额时一个用户可以把对象存储写满。
+	ErrQuotaExceeded = errors.New("archive: too many active export tasks")
 )
+
+// maxActiveTasksPerUID 是单用户同时进行中的导出任务上限。
+const maxActiveTasksPerUID = 20
 
 // Create 建一个导出任务,或返回 10 分钟内参数完全相同的既有任务。
 //
@@ -138,18 +144,42 @@ func (t *Tasks) Create(ctx context.Context, req CreateRequest) (Task, error) {
 		return Task{}, err
 	}
 
+	// 配额:进行中的任务数上限。放在去重之后 —— 重复请求会命中既有任务,
+	// 不该把它们算成新的配额消耗。
+	var active int
+	if err := t.pool.QueryRow(ctx,
+		`SELECT count(*) FROM conv_msg_cold_export WHERE uid=$1 AND status IN (0,1)`,
+		req.UID).Scan(&active); err != nil {
+		return Task{}, fmt.Errorf("archive: 查导出配额: %w", err)
+	}
+	if active >= maxActiveTasksPerUID {
+		return Task{}, ErrQuotaExceeded
+	}
+
 	id, err := randomID()
 	if err != nil {
 		return Task{}, err
 	}
 	var tk Task
+	// 并发创建等价任务时,唯一索引(0016)会让后到者冲突。冲突后回查
+	// findRecent 拿到先建的那条 —— 这就是 TOCTOU 的收敛点。
 	err = t.pool.QueryRow(ctx, `
 		INSERT INTO conv_msg_cold_export
 			(task_id, conv_id, uid, direction, anchor_seq, max_msgs, status, created_at, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+		ON CONFLICT (conv_id, uid, direction, anchor_seq, max_msgs)
+			WHERE status IN (0, 1) DO NOTHING
 		RETURNING `+taskColumns,
 		id, req.ConvID, req.UID, req.Direction, req.AnchorSeq, limit, StatusPending, now.UnixMilli(),
 	).Scan(taskScan(&tk)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 冲突:另一个并发请求已经建了等价任务。
+		old, ferr := t.findRecent(ctx, req, limit, now.Add(-dedupWindow))
+		if ferr != nil {
+			return Task{}, fmt.Errorf("archive: 回查去重任务: %w", ferr)
+		}
+		return old, nil
+	}
 	if err != nil {
 		return Task{}, fmt.Errorf("archive: 建导出任务: %w", err)
 	}

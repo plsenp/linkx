@@ -197,6 +197,12 @@ func (w *Writer) archivePartition(ctx context.Context, table string, month time.
 
 func (w *Writer) listConvs(ctx context.Context, table string, from, to int64, after string, limit int) ([]string, error) {
 	// 表名来自 partitionTable,不是外部输入。
+	//
+	// AR-04 的 EXPLAIN 结论(无千万级样本,按索引结构静态分析):
+	// WHERE 里 (conv_id > $3) 让每页都从上一页末尾继续,GROUP BY/ORDER BY
+	// conv_id 与 (conv_id, ts) 索引的前缀对齐,PG 走 index scan 而不是每页
+	// 重扫整个 ts 范围;只有首扇区(conv_id <= after 的行)会被跳过。
+	// 真正的风险在 ts 范围极宽时索引扫描行数本身,那个由月窗口天然限制。
 	sql := fmt.Sprintf(`SELECT conv_id FROM %s
 		WHERE ts >= $1 AND ts < $2 AND conv_id > $3
 		GROUP BY conv_id ORDER BY conv_id LIMIT $4`, table)

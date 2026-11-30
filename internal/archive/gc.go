@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -58,6 +60,10 @@ type GCConfig struct {
 	OrphanGrace time.Duration
 	// Batch 是每批处理量,默认 200。
 	Batch int
+	// SweepConcurrency 是悬空扫描并发 HEAD 的对象存储请求数,默认 8。
+	// HEAD 是 2-5ms 的内网往返,串行扫百万行就是小时级;并发把往返叠起来,
+	// 但仍要限流:对象存储的每连接 QPS 与 GC 本身的正确性都不需要更高并发。
+	SweepConcurrency int
 }
 
 func (c GCConfig) withDefaults() GCConfig {
@@ -72,6 +78,9 @@ func (c GCConfig) withDefaults() GCConfig {
 	}
 	if c.Batch <= 0 {
 		c.Batch = 200
+	}
+	if c.SweepConcurrency <= 0 {
+		c.SweepConcurrency = 8
 	}
 	return c
 }
@@ -356,10 +365,12 @@ func collectKeys(ctx context.Context, pool *pgxpool.Pool, out map[string]bool, k
 // 为什么不试图恢复:对象没了就是没了。索引行留着只会让每一次冷读都失败,
 // 而且失败得毫无线索(worker 的 error 是 cold_data_expired,但没人会去看)。
 func (c *Collector) sweepDangling(ctx context.Context, st *GCStats) error {
-	var (
-		lastConv string
-		lastFrom int64
-	)
+	// 游标落库:每页处理完前进,一轮扫完清零。原来每轮从头开始,进程重启
+	// 或单轮超时后永远扫不到后半段。
+	lastConv, lastFrom, err := c.loadSweepCursor(ctx)
+	if err != nil {
+		return err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -394,34 +405,92 @@ func (c *Collector) sweepDangling(ctx context.Context, st *GCStats) error {
 			return err
 		}
 		if len(items) == 0 {
-			return nil
+			// 扫完一轮:游标清零,下一轮从头开始(索引行会被归档/GC 改变)。
+			return c.saveSweepCursor(ctx, "", 0)
 		}
 
-		for _, it := range items {
-			_, err := c.blobs.Stat(ctx, it.key)
-			switch {
-			case err == nil:
-				continue
-			case errors.Is(err, ErrNotFound):
-				// 真的没了,往下处理。
-			default:
-				// 存储抖动、权限、超时 —— 此时「对象不存在」是一个没有
-				// 证据的猜测,不能据此删索引。
-				c.log.Warn("GC 跳过:对象状态未知", "key", it.key, "err", err)
+		// 并发 HEAD,带背压(信号量 = 并发上限)。结果串行处理:删索引行
+		// 是事务,不值得并发,而 HEAD 才是耗时的大头。
+		type checked struct {
+			it      item
+			missing bool
+		}
+		results := make([]checked, len(items))
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, c.cfg.SweepConcurrency)
+		for i, it := range items {
+			wg.Add(1)
+			go func(i int, it item) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				_, err := c.blobs.Stat(ctx, it.key)
+				switch {
+				case err == nil:
+					results[i] = checked{it: it}
+				case errors.Is(err, ErrNotFound):
+					results[i] = checked{it: it, missing: true}
+				default:
+					// 存储抖动、权限、超时 —— 此时「对象不存在」是一个没有
+					// 证据的猜测,不能据此删索引。
+					c.log.Warn("GC 跳过:对象状态未知", "key", it.key, "err", err)
+					results[i] = checked{it: it}
+				}
+			}(i, it)
+		}
+		wg.Wait()
+
+		for _, r := range results {
+			if !r.missing {
 				continue
 			}
-
-			if err := c.dropIndexRow(ctx, it.conv, it.from, it.to, it.toTS); err != nil {
+			if err := c.dropIndexRow(ctx, r.it.conv, r.it.from, r.it.to, r.it.toTS); err != nil {
 				return err
 			}
 			st.DanglingIndex++
 			c.log.Error("索引指向的对象不存在,已按过期处理",
-				"conv", it.conv, "from", it.from, "to", it.to, "key", it.key)
+				"conv", r.it.conv, "from", r.it.from, "to", r.it.to, "key", r.it.key)
 		}
 
 		last := items[len(items)-1]
 		lastConv, lastFrom = last.conv, last.from
+		if err := c.saveSweepCursor(ctx, lastConv, lastFrom); err != nil {
+			return err
+		}
 	}
+}
+
+// loadSweepCursor / saveSweepCursor 读写悬空扫描的持久化游标。
+const sweepCursorName = "dangling"
+
+func (c *Collector) loadSweepCursor(ctx context.Context) (string, int64, error) {
+	var conv string
+	var from int64
+	err := c.pool.QueryRow(ctx,
+		`SELECT cursor_conv, cursor_from FROM archive_gc_cursor WHERE name=$1`,
+		sweepCursorName).Scan(&conv, &from)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("archive: 读 GC 游标: %w", err)
+	}
+	return conv, from, nil
+}
+
+func (c *Collector) saveSweepCursor(ctx context.Context, conv string, from int64) error {
+	_, err := c.pool.Exec(ctx, `
+		INSERT INTO archive_gc_cursor (name, cursor_conv, cursor_from, updated_at)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (name) DO UPDATE SET
+			cursor_conv = EXCLUDED.cursor_conv,
+			cursor_from = EXCLUDED.cursor_from,
+			updated_at  = EXCLUDED.updated_at`,
+		sweepCursorName, conv, from, time.Now().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("archive: 写 GC 游标: %w", err)
+	}
+	return nil
 }
 
 // dropIndexRow 删索引行并把清理水位推上去。两件事必须同一个事务:

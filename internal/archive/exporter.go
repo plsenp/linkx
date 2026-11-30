@@ -152,7 +152,37 @@ func (e *Exporter) claim(ctx context.Context, n int) ([]Task, error) {
 	return out, rows.Err()
 }
 
+// renewLease 在任务执行期间定期续租,直到 ctx 取消。
+//
+// 租约 5 分钟对「几秒结束的普通导出」足够宽,但大对象/慢 S3 可能超时;
+// 不续租的话,另一个实例会把它当成「worker 崩溃」抢走重复计算(内容确定,
+// 但白烧 CPU 与带宽,且 token 会被覆盖)。
+func (e *Exporter) renewLease(ctx context.Context, taskID string) {
+	t := time.NewTicker(leaseTTL / 3)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := e.pool.Exec(rctx,
+				`UPDATE conv_msg_cold_export SET updated_at=$2 WHERE task_id=$1 AND status=$3`,
+				taskID, time.Now().UnixMilli(), StatusRunning)
+			cancel()
+			if err != nil {
+				e.log.Warn("export lease renew failed, another worker may take over",
+					"task", taskID, "err", err)
+			}
+		}
+	}
+}
+
 func (e *Exporter) runTask(ctx context.Context, tk Task) error {
+	// 执行期续租,与 runTask 同生命周期。
+	renewCtx, stopRenew := context.WithCancel(ctx)
+	defer stopRenew()
+	go e.renewLease(renewCtx, tk.ID)
 	// 权限复核。失败是终态,不重试 —— 重试一万次也不会让一个已退群的人
 	// 重新有权限,只是把队列堵住。
 	ok, err := e.access.CanAccess(ctx, tk.ConvID, tk.UID)

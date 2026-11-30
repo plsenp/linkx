@@ -22,6 +22,13 @@ type Config struct {
 	PersistTimeout   time.Duration // 单次 PG 快照事务时限,默认 15s
 	MaxConvs         int           // 内存中会话状态上限,默认 1<<20
 	QueueBatches     int           // poller 到 worker 的队列容量(批数),默认 256
+	// MaxPendingEntries 是「待持久化条目」的硬上限,默认 200 万。
+	//
+	// 待持久化 = 自上次快照以来新增的去重条目 + 事件去重条目 + 脏会话。
+	// 快照持续失败时它们只增不减(失败会把旧条目回灌),PG 抖动十分钟就能
+	// 吃光内存。达到上限后 Worker 停止消费、等待快照成功,把背压经 dispatch
+	// 队列传回 Kafka —— 内存有界,进程不会 OOM。
+	MaxPendingEntries int
 	// EventDedupRetain 是非用户记录持久去重表的保留期,默认 7 天。
 	//
 	// 它必须大于 outbox 的重试地平线(conv_outbox 的 Retain 默认 24h):
@@ -72,6 +79,12 @@ func (c *Config) setDefaults() {
 	if c.QueueBatches <= 0 {
 		c.QueueBatches = 256
 	}
+	if c.MaxPendingEntries <= 0 {
+		// 200 万条约 150-200MB(去重条目 ~74B + 脏会话 ~100B),是「扛住
+		// 一次 PG 抖动」与「单进程内存可控」之间的折中。按分区算,64 分区
+		// 满载是 64×200MB,所以生产应按进程内存预算调小(见启动日志)。
+		c.MaxPendingEntries = 2_000_000
+	}
 }
 
 type Stats struct {
@@ -85,6 +98,11 @@ type Stats struct {
 	EventDedupErrors int64
 	DedupEntries     int // 去重表当前条目数,正常应在窗口内的消息量级
 	Inflight         int // 已 emit 但未被 kafka-seq 确认的记录数
+	// PendingEntries 是待持久化条目数(去重新增 + 事件新增 + 脏会话)。
+	// 持续接近 MaxPendingEntries 说明快照跟不上,下一步就是背压。
+	PendingEntries int
+	// Backpressure 是触发背压(达到硬上限并停止消费)的累计次数。
+	Backpressure int64
 }
 
 type conv struct {
@@ -145,6 +163,11 @@ type Worker struct {
 	kbuf        []byte
 	missSet     map[string]struct{}
 	persistDone chan persistResult
+
+	// pendingEntries 是 pendingCount 的原子快照:Stats 由监控 goroutine 读,
+	// 而 len(dedupNew) 等 slice 只在 Run goroutine 里改,直接读会 data race。
+	pendingEntries atomic.Int64
+	backpressure   atomic.Int64
 
 	// ---- 受 mu 保护 ----
 	mu        sync.Mutex
@@ -209,7 +232,74 @@ func (w *Worker) Stats() Stats {
 		EventDedupErrors: w.evtDedupErrs.Load(),
 		DedupEntries:     dedupEntries,
 		Inflight:         inflight,
+		PendingEntries:   int(w.pendingEntries.Load()),
+		Backpressure:     w.backpressure.Load(),
 	}
+}
+
+// pendingCount 返回待持久化条目数(Run goroutine 内调用)。
+func (w *Worker) pendingCount() int {
+	return len(w.dedupNew) + len(w.eventNew) + len(w.dirty)
+}
+
+// refreshPending 刷新原子快照。只在 Run goroutine 内、修改完三组切片后调用。
+func (w *Worker) refreshPending() {
+	w.pendingEntries.Store(int64(w.pendingCount()))
+}
+
+// waitPendingBelow 在待持久化状态达到硬上限时停止消费,等待快照把水位降下来。
+//
+// 快照持续失败时 onPersisted 会把条目回灌,这里会一直等下去 —— 这正是背压:
+// 消费停止 → dispatch 队列填满 → 分区被 pause → broker 上积压。内存有界,
+// 进程不会 OOM;PG 恢复后快照成功,循环自动退出。
+func (w *Worker) waitPendingBelow(ctx context.Context) error {
+	if w.pendingCount() < w.cfg.MaxPendingEntries {
+		return nil
+	}
+	w.backpressure.Add(1)
+	w.log.Warn("pending state reached hard limit, pausing consumption for backpressure",
+		"pending", w.pendingCount(), "limit", w.cfg.MaxPendingEntries,
+		"snapshot_failures", w.snapFails.Load())
+	for w.pendingCount() >= w.cfg.MaxPendingEntries {
+		// 必须主动触发快照:Run 卡在这个循环里时 tick 分支不会执行,而周期
+		// 快照只在 tick 里触发 —— 只等 persistDone 会死锁(等一个永远不会
+		// 开始的快照)。
+		if !w.persisting {
+			if err := w.trySnapshot(ctx); err != nil {
+				return err
+			}
+			if !w.persisting {
+				// 没有可快照的数据(理论上 pending 超限时不会发生):
+				// 短等一轮再检查,避免忙等。
+				select {
+				case <-time.After(100 * time.Millisecond):
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		select {
+		case res := <-w.persistDone:
+			failed := res.err != nil
+			if err := w.onPersisted(res); err != nil {
+				return err
+			}
+			if failed {
+				// 快照失败:按周期退避后再试,避免 PG 故障时打成紧循环。
+				select {
+				case <-time.After(w.cfg.SnapshotInterval):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	w.log.Info("pending state below limit, consumption resumes",
+		"pending", w.pendingCount(), "limit", w.cfg.MaxPendingEntries)
+	return nil
 }
 
 // Run 阻塞直到 ctx 取消(优雅退出,返回 nil)或发生必须放弃分区的错误。
@@ -241,9 +331,15 @@ func (w *Worker) Run(ctx context.Context) error {
 				w.shutdown()
 				return nil
 			}
+			// 待持久化状态达到硬上限时先等快照降水位(背压回 Kafka),
+			// 而不是继续吃批次把内存撑爆。
+			if err := w.waitPendingBelow(ctx); err != nil {
+				return w.exit(ctx, err)
+			}
 			if err := w.handleBatch(ctx, batch); err != nil {
 				return w.exit(ctx, err)
 			}
+			w.refreshPending()
 		case <-tick.C:
 			if err := w.trySnapshot(ctx); err != nil {
 				return w.exit(ctx, err)
@@ -326,6 +422,7 @@ func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 	w.dedup.evict(w.nextTs - w.windowMs)
 	w.mu.Unlock()
 	w.evictConvs()
+	w.refreshPending()
 	return nil
 }
 
@@ -619,6 +716,7 @@ func (w *Worker) onPersisted(res persistResult) error {
 	w.dedupNew = append(res.p.entries, w.dedupNew...)
 	w.eventNew = append(res.p.events, w.eventNew...)
 	w.snapOff = w.committedOff
+	w.refreshPending()
 	return nil
 }
 

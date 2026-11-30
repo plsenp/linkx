@@ -22,14 +22,15 @@ import (
 // 从这里推导去重窗口下界(见 kafkarun.NewRunner)。
 func workerConfig(s wire.SequencerTuning, log *slog.Logger) seq.Config {
 	return seq.Config{
-		DedupWindow:      s.DedupWindow.Std(),
-		SnapshotInterval: s.SnapshotInterval.Std(),
-		ShutdownTimeout:  s.ShutdownTimeout.Std(),
-		PersistTimeout:   s.PersistTimeout.Std(),
-		MaxConvs:         s.MaxConvs,
-		QueueBatches:     s.QueueBatches,
-		EventDedupRetain: s.EventDedupRetain.Std(),
-		Logger:           log,
+		DedupWindow:       s.DedupWindow.Std(),
+		SnapshotInterval:  s.SnapshotInterval.Std(),
+		ShutdownTimeout:   s.ShutdownTimeout.Std(),
+		PersistTimeout:    s.PersistTimeout.Std(),
+		MaxConvs:          s.MaxConvs,
+		QueueBatches:      s.QueueBatches,
+		MaxPendingEntries: s.MaxPendingEntries,
+		EventDedupRetain:  s.EventDedupRetain.Std(),
+		Logger:            log,
 	}
 }
 
@@ -64,6 +65,7 @@ func NewRunner(
 		"conv_cache_ceiling_mb", convMB,
 		"queue_batches_per_partition", t.QueueBatches,
 		"raw_queue_ceiling_mb", queueMB,
+		"max_pending_entries_per_partition", t.MaxPendingEntries,
 		"dedup_window", t.DedupWindow.Std(),
 		"producer_buffer_mb", kafkarun.ProducerMaxBufferedBytes>>20,
 	)

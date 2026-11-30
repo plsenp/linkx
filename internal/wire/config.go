@@ -161,6 +161,10 @@ type SequencerTuning struct {
 	PersistTimeout   appconfig.Duration `json:"persist_timeout"`
 	MaxConvs         int                `json:"max_convs"`
 	QueueBatches     int                `json:"queue_batches"`
+	// MaxPendingEntries 是每个 worker 的待持久化条目硬上限,默认 200 万。
+	// 快照持续失败时内存只增不减;达到上限后消费暂停,把背压传回 Kafka。
+	// 生产应按进程内存预算调小:上限 × 分区数 × ~100B 是内存上界。
+	MaxPendingEntries int `json:"max_pending_entries"`
 	// EventDedupRetain 是事件持久去重表的保留期,默认 7 天。
 	// 必须大于 outbox 的重试地平线(默认 24h),否则积压超过保留期的
 	// 事件重投会拿到第二个 seq。见 migrations/0011。
@@ -187,6 +191,9 @@ func (s *SequencerTuning) SetDefaults() {
 	}
 	if s.QueueBatches <= 0 {
 		s.QueueBatches = 256
+	}
+	if s.MaxPendingEntries <= 0 {
+		s.MaxPendingEntries = 2_000_000
 	}
 	if s.EventDedupRetain <= 0 {
 		s.EventDedupRetain = appconfig.Duration(7 * 24 * time.Hour)

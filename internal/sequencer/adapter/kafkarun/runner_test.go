@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	seq "github.com/plsenp/linkx/internal/sequencer"
 )
 
@@ -144,4 +146,47 @@ func TestOnAssignedIgnoredWhileClosing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	r.Close(ctx) // 清理 kgo client
+}
+
+// TestStopResumesPausedPartition 验证 SQ-01:被 dispatch 暂停的分区在
+// revoke/lost(stop)时必须恢复拉取。
+//
+// 不恢复的话 kgo 的 paused 集合会跨 rebalance 残留(assign/revoke 都不清),
+// 分区迁回后不再 fetch —— 无批次、无错误、无 fatal,只有 lag 上涨。
+func TestStopResumesPausedPartition(t *testing.T) {
+	cons, err := kgo.NewClient(kgo.SeedBrokers("127.0.0.1:1")) // 懒连接,不会真的拨号
+	if err != nil {
+		t.Fatalf("new kgo client: %v", err)
+	}
+	defer cons.Close()
+
+	const topic = "raw"
+	const p = int32(0)
+	cons.PauseFetchPartitions(map[string][]int32{topic: {p}})
+
+	done := make(chan struct{})
+	close(done) // worker 已退出:stop 里的 <-h.done 立即返回
+	h := &handle{w: nil, cancel: func() {}, done: done}
+
+	r := &Runner{
+		cfg:    Config{RawTopic: topic},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cons:   cons,
+		claims: make(map[int32]*claimEntry),
+		hs:     map[int32]*handle{p: h},
+		paused: map[int32]*handle{p: h},
+	}
+	r.stop([]int32{p}, false) // lost=false:不碰 h.w(SkipFinalSnapshot)
+
+	// PauseFetchPartitions(nil) 是「查询当前暂停集合」的约定用法。
+	if paused := cons.PauseFetchPartitions(nil); len(paused[topic]) != 0 {
+		t.Fatalf("paused partitions after stop = %v, want none (must resume)", paused[topic])
+	}
+	r.mu.Lock()
+	_, stillHandled := r.hs[p]
+	_, stillPaused := r.paused[p]
+	r.mu.Unlock()
+	if stillHandled || stillPaused {
+		t.Fatalf("handle/paused state not cleaned: hs=%v paused=%v", stillHandled, stillPaused)
+	}
 }

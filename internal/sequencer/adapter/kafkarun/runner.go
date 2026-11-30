@@ -89,6 +89,11 @@ type Runner struct {
 	mu     sync.Mutex
 	claims map[int32]*claimEntry
 	hs     map[int32]*handle
+	// paused 记录「哪个分区被哪个 handle 暂停了」。放在 Runner 层而不是
+	// handle 上,是为了让 stop() 能可靠地恢复:handle 被摘掉之后,它的
+	// paused 字段就没人看得见了,而 kgo 的 paused 集合会跨 rebalance 残留
+	// (分区迁回后不再 fetch,静默停摆)。
+	paused map[int32]*handle
 
 	// closing 表示已经进入关停。rebalance 回调可能在 Close 执行期间被
 	// franz-go 调用,而 Close 先取一次 handle 快照再逐个停 —— 快照之后
@@ -137,9 +142,6 @@ type handle struct {
 	w      *seq.Worker
 	cancel context.CancelFunc
 	done   chan struct{}
-
-	mu     sync.Mutex
-	paused bool
 }
 
 func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (*Runner, error) {
@@ -153,6 +155,7 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		cfg: cfg, log: log, store: store, rep: rep,
 		claims: make(map[int32]*claimEntry),
 		hs:     make(map[int32]*handle),
+		paused: make(map[int32]*handle),
 	}
 
 	// 幂等 producer(franz-go 默认开启)+ acks=all,同分区内保序。
@@ -348,6 +351,9 @@ func (r *Runner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[str
 			return
 		}
 		r.hs[p] = h
+		// 新 worker 从 paused=false 开始;防御性清掉可能残留的暂停记录
+		// (正常路径上 stop() 已经恢复过)。
+		delete(r.paused, p)
 		r.mu.Unlock()
 		go func(p int32) {
 			defer func() {
@@ -383,6 +389,7 @@ func (r *Runner) stop(ps []int32, lost bool) {
 		r.mu.Lock()
 		h := r.hs[p]
 		delete(r.hs, p)
+		delete(r.paused, p)
 		r.mu.Unlock()
 		if h != nil {
 			if lost {
@@ -391,6 +398,11 @@ func (r *Runner) stop(ps []int32, lost bool) {
 			h.cancel()
 			<-h.done
 		}
+		// 无条件恢复被暂停的分区:stop 之后 dispatch 不会再暂停它
+		// (r.hs[p] 已删),而 kgo 的 paused 集合挂在 consumer 上、
+		// assign/revoke 都不清除 —— 不恢复的话分区迁回后不再 fetch,
+		// 无批次、无错误、无 fatal,只有 lag 上涨。
+		r.cons.ResumeFetchPartitions(map[string][]int32{r.cfg.RawTopic: {p}})
 		// 无论是否有 worker 都丢弃 claim:下一次归属必须重新 Claim(epoch++)。
 		// 否则"adjust 已执行、但 onAssigned 之前就被撤销"这类情况会残留过期的 claim。
 		r.mu.Lock()
@@ -463,12 +475,16 @@ func (r *Runner) dispatch(h *handle, p int32, batch []seq.RawRecord) {
 		return
 	}
 	if len(in) > cap(in)*3/4 {
-		h.mu.Lock()
-		if !h.paused {
-			h.paused = true
+		// pause 决策与 stop() 的摘除/恢复用同一把锁串行化:
+		//   - stop 先摘:这里看到 r.hs[p] != h,不再暂停(否则 stop 恢复后
+		//     又被这里暂停,分区永久停摆);
+		//   - 这里先暂停:stop 会看到 r.paused[p] 并恢复。
+		r.mu.Lock()
+		if r.hs[p] == h && r.paused[p] == nil {
+			r.paused[p] = h
 			r.cons.PauseFetchPartitions(map[string][]int32{r.cfg.RawTopic: {p}})
 		}
-		h.mu.Unlock()
+		r.mu.Unlock()
 	}
 }
 
@@ -484,20 +500,14 @@ func (r *Runner) resumeLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		r.mu.Lock()
-		snapshot := make(map[int32]*handle, len(r.hs))
 		for p, h := range r.hs {
-			snapshot[p] = h
-		}
-		r.mu.Unlock()
-		for p, h := range snapshot {
 			in := h.w.In()
-			h.mu.Lock()
-			if h.paused && len(in) < cap(in)/4 {
-				h.paused = false
+			if r.paused[p] == h && len(in) < cap(in)/4 {
+				delete(r.paused, p)
 				r.cons.ResumeFetchPartitions(map[string][]int32{r.cfg.RawTopic: {p}})
 			}
-			h.mu.Unlock()
 		}
+		r.mu.Unlock()
 	}
 }
 
@@ -551,6 +561,7 @@ func (r *Runner) Close(ctx context.Context) {
 			hs[p] = h
 		}
 		r.hs = make(map[int32]*handle)
+		r.paused = make(map[int32]*handle)
 		r.mu.Unlock()
 
 		// 先全部取消,再统一等:最终快照是并行的,总耗时 ≈ 最慢的那个,

@@ -38,4 +38,8 @@ func RegisterSequencerMetrics(mx *obs.Metrics, stats func() seq.Stats) {
 		func(s seq.Stats) int64 { return int64(s.DedupEntries) })
 	gauge("sequencer_inflight", "已 emit 未确认的 kafka-seq 记录数。",
 		func(s seq.Stats) int64 { return int64(s.Inflight) })
+	gauge("sequencer_pending_entries", "待持久化条目数(去重新增 + 事件新增 + 脏会话)。",
+		func(s seq.Stats) int64 { return int64(s.PendingEntries) })
+	counter("sequencer_backpressure_total", "待持久化状态达到硬上限、暂停消费的累计次数。",
+		func(s seq.Stats) int64 { return s.Backpressure })
 }

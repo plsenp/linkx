@@ -45,9 +45,16 @@ const loadUnsentOutbox = `-- name: LoadUnsentOutbox :many
 SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
 WHERE sent_ts = 0
+  AND dead_ts = 0
+  AND next_attempt_ts <= $1
 ORDER BY id
-LIMIT $1
+LIMIT $2
 `
+
+type LoadUnsentOutboxParams struct {
+	NowMs int64
+	Batch int32
+}
 
 type LoadUnsentOutboxRow struct {
 	ID        int64
@@ -61,8 +68,11 @@ type LoadUnsentOutboxRow struct {
 
 // relay 的扫描。按 id 升序:同一会话的两次变更可能落在同一毫秒,
 // id 是唯一能保证写入顺序的值。
-func (q *Queries) LoadUnsentOutbox(ctx context.Context, batch int32) ([]LoadUnsentOutboxRow, error) {
-	rows, err := q.db.Query(ctx, loadUnsentOutbox, batch)
+//
+// 只取「未投递、未死信、已到重试时间」的行:退避中的坏记录不会挡住
+// 后面的会话(这是 CV-01 的核心修复)。
+func (q *Queries) LoadUnsentOutbox(ctx context.Context, arg LoadUnsentOutboxParams) ([]LoadUnsentOutboxRow, error) {
+	rows, err := q.db.Query(ctx, loadUnsentOutbox, arg.NowMs, arg.Batch)
 	if err != nil {
 		return nil, err
 	}
@@ -92,12 +102,16 @@ func (q *Queries) LoadUnsentOutbox(ctx context.Context, batch int32) ([]LoadUnse
 const loadUnsentOutboxByConv = `-- name: LoadUnsentOutboxByConv :many
 SELECT id, conv_id, kind, payload, created_ts, attempts, seq
 FROM conv_outbox
-WHERE sent_ts = 0 AND conv_id = $1
+WHERE sent_ts = 0
+  AND dead_ts = 0
+  AND next_attempt_ts <= $1
+  AND conv_id = $2
 ORDER BY id
-LIMIT $2
+LIMIT $3
 `
 
 type LoadUnsentOutboxByConvParams struct {
+	NowMs  int64
 	ConvID string
 	Batch  int32
 }
@@ -118,7 +132,7 @@ type LoadUnsentOutboxByConvRow struct {
 // 这次只推新的,新事件就会先于旧事件进入时间线。按 id 升序推整批,
 // 同会话的顺序由 outbox id 保证。
 func (q *Queries) LoadUnsentOutboxByConv(ctx context.Context, arg LoadUnsentOutboxByConvParams) ([]LoadUnsentOutboxByConvRow, error) {
-	rows, err := q.db.Query(ctx, loadUnsentOutboxByConv, arg.ConvID, arg.Batch)
+	rows, err := q.db.Query(ctx, loadUnsentOutboxByConv, arg.NowMs, arg.ConvID, arg.Batch)
 	if err != nil {
 		return nil, err
 	}
@@ -145,20 +159,53 @@ func (q *Queries) LoadUnsentOutboxByConv(ctx context.Context, arg LoadUnsentOutb
 	return items, nil
 }
 
-const markOutboxFailed = `-- name: MarkOutboxFailed :exec
+const markOutboxDead = `-- name: MarkOutboxDead :execrows
 UPDATE conv_outbox
-SET attempts = attempts + 1, last_error = $1
-WHERE id = $2
+SET attempts = attempts + 1,
+    last_error = $1,
+    dead_ts = $2
+WHERE id = $3 AND sent_ts = 0 AND dead_ts = 0
 `
 
-type MarkOutboxFailedParams struct {
+type MarkOutboxDeadParams struct {
 	LastError string
+	DeadTs    int64
 	ID        int64
 }
 
-func (q *Queries) MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) error {
-	_, err := q.db.Exec(ctx, markOutboxFailed, arg.LastError, arg.ID)
-	return err
+// 超过重试上限:进死信,不再重试。行留在表里供排查,由 prune 按保留期清理。
+func (q *Queries) MarkOutboxDead(ctx context.Context, arg MarkOutboxDeadParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxDead, arg.LastError, arg.DeadTs, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markOutboxFailed = `-- name: MarkOutboxFailed :execrows
+UPDATE conv_outbox
+SET attempts = attempts + 1,
+    last_error = $1,
+    next_attempt_ts = $2
+WHERE id = $3 AND sent_ts = 0 AND dead_ts = 0
+`
+
+type MarkOutboxFailedParams struct {
+	LastError     string
+	NextAttemptTs int64
+	ID            int64
+}
+
+// 记录一次可重试失败并安排下次重试时间(指数退避)。
+//
+// WHERE 带 sent_ts = 0 AND dead_ts = 0:请求路径(同步投递)与 relay 可能
+// 并发处理同一条,失败方不能覆盖已投递/已死信行的状态。
+func (q *Queries) MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxFailed, arg.LastError, arg.NextAttemptTs, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const markOutboxSent = `-- name: MarkOutboxSent :execrows
@@ -187,13 +234,20 @@ func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) 
 
 const pruneOutbox = `-- name: PruneOutbox :execrows
 DELETE FROM conv_outbox
-WHERE sent_ts > 0 AND sent_ts < $1
+WHERE (sent_ts > 0 AND sent_ts < $1)
+   OR (dead_ts > 0 AND dead_ts < $2)
 `
 
-// 删已投递且超过保留期的记录。保留期至少要覆盖「最慢的补投」,
-// 否则一条长期失败的记录刚成功就被删掉了。
-func (q *Queries) PruneOutbox(ctx context.Context, beforeTs int64) (int64, error) {
-	result, err := q.db.Exec(ctx, pruneOutbox, beforeTs)
+type PruneOutboxParams struct {
+	BeforeTs     int64
+	DeadBeforeTs int64
+}
+
+// 删已投递且超过保留期的记录,以及超过死信保留期的死信行。
+// 已投递保留期至少要覆盖「最慢的补投」,否则一条长期失败的记录刚成功
+// 就被删掉了;死信保留期给排查留窗口,但不让表无限增长。
+func (q *Queries) PruneOutbox(ctx context.Context, arg PruneOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneOutbox, arg.BeforeTs, arg.DeadBeforeTs)
 	if err != nil {
 		return 0, err
 	}

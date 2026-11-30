@@ -90,6 +90,7 @@ func run(path string) error {
 	// 计数由 app.Group 负责 —— 不再手写「等 2 个」这种会和实际子系统数漂移的常量。
 	g := app.NewGroup(4)
 	wire.RegisterIngressMetrics(rt.Metrics(), entry.IngressStats)
+	wire.RegisterConvMetrics(rt.Metrics(), entry.RelayStats)
 	g.Go("grpc", entry.ServeGRPC)
 	g.Go("relay", func() error { return entry.RelayRun(rootCtx) })
 	if entry.HasAdmin() {

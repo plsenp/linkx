@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -30,8 +31,9 @@ type OutboxStore interface {
 	LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow, error)
 	LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error)
 	MarkOutboxSent(ctx context.Context, id int64, sentMS int64, seq int64) (bool, error)
-	MarkOutboxFailed(ctx context.Context, id int64, reason string) error
-	PruneOutbox(ctx context.Context, beforeMS int64) (int64, error)
+	MarkOutboxFailed(ctx context.Context, id int64, reason string, nextAttemptMS int64) (bool, error)
+	MarkOutboxDead(ctx context.Context, id int64, reason string, deadMS int64) (bool, error)
+	PruneOutbox(ctx context.Context, beforeMS, deadBeforeMS int64) (int64, error)
 }
 
 // RelayConfig 是 outbox relay 的依赖。
@@ -45,6 +47,17 @@ type RelayConfig struct {
 	// Retain 是已投递记录的保留期,默认 24h。至少要覆盖「最慢的一次补投」,
 	// 否则一条长期失败的记录刚成功就被 prune 掉了。
 	Retain time.Duration
+	// MaxAttempts 是单条记录的重试上限,默认 10。达到上限后进死信:
+	// 不再重试、不再挡住后面的记录,只保留一行供排查。
+	MaxAttempts int32
+	// BaseBackoff / MaxBackoff 是重试退避,默认 1s / 1min。
+	// 退避不只是「别打爆下游」:next_attempt_ts 让扫描跳过这条记录,
+	// 于是坏记录只占自己那一行,后面的会话继续投递。
+	BaseBackoff time.Duration
+	MaxBackoff  time.Duration
+	// DeadRetain 是死信行的保留期,默认 7 天。太短会失去排查窗口,
+	// 太长会让表随失败记录无限增长。
+	DeadRetain time.Duration
 	// DeliverTimeout 是单条记录投递的上限,默认 3s。
 	//
 	// 它是 relay 的「不死锁」保证:Run 用的是进程级 ctx(没有 deadline),
@@ -71,7 +84,13 @@ type Relay struct {
 	batch          int32
 	retain         time.Duration
 	deliverTimeout time.Duration
+	maxAttempts    int32
+	baseBackoff    time.Duration
+	maxBackoff     time.Duration
+	deadRetain     time.Duration
 	log            *slog.Logger
+
+	dead atomic.Int64
 }
 
 func NewRelay(cfg RelayConfig) *Relay {
@@ -90,6 +109,18 @@ func NewRelay(cfg RelayConfig) *Relay {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = 10
+	}
+	if cfg.BaseBackoff <= 0 {
+		cfg.BaseBackoff = time.Second
+	}
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = time.Minute
+	}
+	if cfg.DeadRetain <= 0 {
+		cfg.DeadRetain = 7 * 24 * time.Hour
+	}
 	return &Relay{
 		st:             cfg.Store,
 		d:              cfg.Deliver,
@@ -97,6 +128,10 @@ func NewRelay(cfg RelayConfig) *Relay {
 		batch:          cfg.Batch,
 		retain:         cfg.Retain,
 		deliverTimeout: cfg.DeliverTimeout,
+		maxAttempts:    cfg.MaxAttempts,
+		baseBackoff:    cfg.BaseBackoff,
+		maxBackoff:     cfg.MaxBackoff,
+		deadRetain:     cfg.DeadRetain,
 		log:            cfg.Logger,
 	}
 }
@@ -168,9 +203,7 @@ func (r *Relay) DeliverPending(ctx context.Context, convID string) int {
 		}
 		n++
 		if r.deliverOne(ctx, row) == deliverStop {
-			// 传输层故障:后面的记录大概率同因,留给下一轮。
-			// 不能在这一轮继续硬试 —— 每条都要等满 DeliverTimeout,
-			// 一个 200 条的批次会变成十分钟。
+			// 只有关停会走到这里:ctx 已取消,继续投递没有意义。
 			return n
 		}
 	}
@@ -199,8 +232,7 @@ func (r *Relay) drain(ctx context.Context, shutdown bool) int {
 			}
 			n++
 			if r.deliverOne(ctx, row) == deliverStop {
-				// 一条都投不动时不必把整批都试一遍(每条都要等满超时)。
-				// 下一轮从同一条开始,顺序不变。
+				// 只有关停会走到这里:ctx 已取消,不再继续。
 				return n
 			}
 		}
@@ -213,16 +245,15 @@ func (r *Relay) drain(ctx context.Context, shutdown bool) int {
 
 // deliverOutcome 决定本轮扫描是否继续。
 //
-// 两类失败必须分开处置:
-//   - 永久失败(payload 解不开):重试也不会好,标记后继续下一条,
-//     否则一条坏记录会把整个 outbox 堵死;
-//   - 传输失败(produce/等 seq 超时):后面的记录大概率同因,本轮直接停,
-//     否则每条都要等满 DeliverTimeout,积压时一轮能跑十分钟。
+// 失败不再按「永久/传输」分开处置:两类都记退避(next_attempt_ts)后继续
+// 下一条 —— 退避让下一轮扫描跳过这条记录,坏记录与慢下游都不会再挡住
+// 后面的会话。deliverStop 只保留给「调用方 ctx 已取消」(关停):
+// 此时继续投递没有意义。
 type deliverOutcome int
 
 const (
 	deliverContinue deliverOutcome = iota // 本条处理完,继续下一条
-	deliverStop                           // 传输层故障,本轮到此为止
+	deliverStop                           // 调用方 ctx 已取消(关停),本轮到此为止
 )
 
 func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) deliverOutcome {
@@ -232,7 +263,7 @@ func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) deliverOutcome {
 		// 重试不会变好,所以打 Error 让 attempts 一路涨上去,便于发现。
 		r.log.Error("outbox payload undecodable",
 			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts, "err", err)
-		r.fail(ctx, row.ID, err.Error())
+		r.fail(ctx, row, err.Error())
 		return deliverContinue
 	}
 
@@ -257,14 +288,18 @@ func (r *Relay) deliverOne(ctx context.Context, row OutboxRow) deliverOutcome {
 	})
 	cancel()
 	if err != nil {
-		// 调用方的 ctx 已取消(关停)不算故障,不刷日志。
-		if ctx.Err() == nil {
-			r.log.Warn("outbox delivery failed, will retry",
-				"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts,
-				"timeout", r.deliverTimeout, "err", err)
+		if ctx.Err() != nil {
+			// 关停:不记退避也不继续,留给下次启动。
+			return deliverStop
 		}
-		r.fail(ctx, row.ID, err.Error())
-		return deliverStop
+		r.log.Warn("outbox delivery failed, will retry",
+			"id", row.ID, "conv", row.ConvID, "attempts", row.Attempts,
+			"timeout", r.deliverTimeout, "err", err)
+		// 记退避并**继续**下一条:退避让扫描跳过这条记录,坏记录不会再
+		// 挡住后面的会话(这是 CV-01 的核心修复)。原来返回 deliverStop
+		// 会让一条坏记录把整个 outbox 停摆。
+		r.fail(ctx, row, err.Error())
+		return deliverContinue
 	}
 
 	// 标记成功用独立 ctx:Send 已经成功,不能因为 dctx 刚好到期就漏标。
@@ -285,18 +320,64 @@ func (r *Relay) markSent(ctx context.Context, id, seq int64) error {
 	return err
 }
 
-func (r *Relay) fail(ctx context.Context, id int64, reason string) {
-	// 用独立 ctx:投递失败往往就是 ctx 到期,拿它去写库会立刻再失败一次。
+// RelayStats 是 relay 的累计计数快照。
+type RelayStats struct {
+	// Dead 是累计进入死信的记录数。它 >0 说明有事件永久丢失,必须告警。
+	Dead int64
+}
+
+// Stats 返回累计计数,供监控采集。
+func (r *Relay) Stats() RelayStats { return RelayStats{Dead: r.dead.Load()} }
+
+// fail 记录一次失败:未超上限按指数退避安排下一次重试,超限转死信。
+//
+// 用独立 ctx:投递失败往往就是 ctx 到期,拿它去写库会立刻再失败一次。
+func (r *Relay) fail(ctx context.Context, row OutboxRow, reason string) {
 	wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := r.st.MarkOutboxFailed(wctx, id, reason); err != nil {
-		r.log.Error("outbox mark-failed failed", "id", id, "err", err)
+
+	attempts := row.Attempts + 1
+	if r.maxAttempts > 0 && attempts >= r.maxAttempts {
+		ok, err := r.st.MarkOutboxDead(wctx, row.ID, reason, time.Now().UnixMilli())
+		if err != nil {
+			r.log.Error("outbox mark-dead failed", "id", row.ID, "err", err)
+			return
+		}
+		if ok {
+			r.dead.Add(1)
+			// 死信必须有 Error 级信号:一条事件永久丢失,不能只靠翻表发现。
+			r.log.Error("outbox record moved to dead letter",
+				"id", row.ID, "conv", row.ConvID, "attempts", attempts, "err", reason)
+		}
+		return
+	}
+
+	next := time.Now().Add(r.backoff(attempts)).UnixMilli()
+	if _, err := r.st.MarkOutboxFailed(wctx, row.ID, reason, next); err != nil {
+		r.log.Error("outbox mark-failed failed", "id", row.ID, "err", err)
 	}
 }
 
+// backoff 返回第 attempts 次失败后的退避时长:base * 2^(attempts-1),封顶 max。
+func (r *Relay) backoff(attempts int32) time.Duration {
+	if attempts <= 1 {
+		return r.baseBackoff
+	}
+	d := r.baseBackoff
+	for i := int32(1); i < attempts; i++ {
+		d *= 2
+		if d >= r.maxBackoff {
+			return r.maxBackoff
+		}
+	}
+	return d
+}
+
 func (r *Relay) prune(ctx context.Context) {
-	before := time.Now().Add(-r.retain).UnixMilli()
-	n, err := r.st.PruneOutbox(ctx, before)
+	now := time.Now()
+	before := now.Add(-r.retain).UnixMilli()
+	deadBefore := now.Add(-r.deadRetain).UnixMilli()
+	n, err := r.st.PruneOutbox(ctx, before, deadBefore)
 	if err != nil {
 		r.log.Error("outbox prune failed", "err", err)
 		return

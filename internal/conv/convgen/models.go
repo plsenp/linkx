@@ -43,6 +43,10 @@ type ConvOutbox struct {
 	LastError string
 	// 投递成功后拿到的会话内 seq;0=尚未成功定序。用于重投时跳过重复 produce
 	Seq int64
+	// 下一次允许重试的时间戳(指数退避);0=立即可试
+	NextAttemptTs int64
+	// 放弃重试的时间戳;0=未死信。死信行保留供排查,由 prune 按保留期清理
+	DeadTs int64
 }
 
 type UserBan struct {

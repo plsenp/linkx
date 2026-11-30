@@ -25,6 +25,8 @@ type fakeOutbox struct {
 	sent    map[int64]int64
 	sentSeq map[int64]int64
 	failed  map[int64]string
+	nextAt  map[int64]int64
+	dead    map[int64]int64
 
 	loadErr error
 }
@@ -35,6 +37,8 @@ func newFakeOutbox(rows ...conv.OutboxRow) *fakeOutbox {
 		sent:    make(map[int64]int64),
 		sentSeq: make(map[int64]int64),
 		failed:  make(map[int64]string),
+		nextAt:  make(map[int64]int64),
+		dead:    make(map[int64]int64),
 	}
 }
 
@@ -44,9 +48,16 @@ func (f *fakeOutbox) LoadUnsentOutbox(_ context.Context, batch int32) ([]conv.Ou
 	if f.loadErr != nil {
 		return nil, f.loadErr
 	}
+	now := time.Now().UnixMilli()
 	var out []conv.OutboxRow
 	for _, r := range f.rows {
 		if _, ok := f.sent[r.ID]; ok {
+			continue
+		}
+		if _, ok := f.dead[r.ID]; ok {
+			continue
+		}
+		if at := f.nextAt[r.ID]; at > now {
 			continue
 		}
 		out = append(out, r)
@@ -71,6 +82,12 @@ func (f *fakeOutbox) LoadUnsentOutboxByConv(_ context.Context, convID string, ba
 		if _, ok := f.sent[r.ID]; ok {
 			continue
 		}
+		if _, ok := f.dead[r.ID]; ok {
+			continue
+		}
+		if at := f.nextAt[r.ID]; at > time.Now().UnixMilli() {
+			continue
+		}
 		out = append(out, r)
 	}
 	// 与真实 SQL 的 ORDER BY id 对齐:升序是接口契约的一部分,
@@ -93,14 +110,47 @@ func (f *fakeOutbox) MarkOutboxSent(_ context.Context, id int64, sentMS int64, s
 	return true, nil
 }
 
-func (f *fakeOutbox) MarkOutboxFailed(_ context.Context, id int64, reason string) error {
+func (f *fakeOutbox) MarkOutboxFailed(_ context.Context, id int64, reason string, nextAttemptMS int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.sent[id]; ok {
+		return false, nil
+	}
+	if _, ok := f.dead[id]; ok {
+		return false, nil
+	}
 	f.failed[id] = reason
-	return nil
+	f.nextAt[id] = nextAttemptMS
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows[i].Attempts++
+			break
+		}
+	}
+	return true, nil
 }
 
-func (f *fakeOutbox) PruneOutbox(context.Context, int64) (int64, error) { return 0, nil }
+func (f *fakeOutbox) MarkOutboxDead(_ context.Context, id int64, reason string, deadMS int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.sent[id]; ok {
+		return false, nil
+	}
+	if _, ok := f.dead[id]; ok {
+		return false, nil
+	}
+	f.failed[id] = reason
+	f.dead[id] = deadMS
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows[i].Attempts++
+			break
+		}
+	}
+	return true, nil
+}
+
+func (f *fakeOutbox) PruneOutbox(context.Context, int64, int64) (int64, error) { return 0, nil }
 
 // fakeDeliverer 记录每次投递,并可按调用次数注入失败。
 type fakeDeliverer struct {
@@ -159,7 +209,10 @@ func newRelay(ob conv.OutboxStore, d conv.Deliverer) *conv.Relay {
 		Deliver: d,
 		// 单测只调 DrainOnce,间隔不会被用到;给一个非零值避免零值分支。
 		Interval: 1,
-		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// 退避调到 1ms:测试要验证「退避到期后重试」,不能真等 1s。
+		BaseBackoff: time.Millisecond,
+		MaxBackoff:  time.Millisecond,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 }
 
@@ -227,7 +280,8 @@ func TestRelayRetriesAfterFailure(t *testing.T) {
 		t.Fatal("failure was not recorded")
 	}
 
-	// 第二次成功。
+	// 退避到期后第二次成功。
+	time.Sleep(3 * time.Millisecond)
 	if n := r.DrainOnce(context.Background()); n != 1 {
 		t.Fatalf("retry drained %d, want 1", n)
 	}
@@ -344,7 +398,8 @@ func TestDeliverPendingLeavesFailureForRelay(t *testing.T) {
 	if _, ok := ob.sent[21]; ok {
 		t.Fatal("failed sync delivery was marked sent")
 	}
-	// 定时扫描接手。
+	// 定时扫描接手(等退避到期)。
+	time.Sleep(3 * time.Millisecond)
 	if n := r.DrainOnce(context.Background()); n != 1 {
 		t.Fatalf("relay drained %d, want 1", n)
 	}
@@ -356,9 +411,9 @@ func TestDeliverPendingLeavesFailureForRelay(t *testing.T) {
 	}
 }
 
-// 单条投递卡住(seq 回复丢失)时,relay 必须按 DeliverTimeout 放弃本轮,
-// 不能永久停在第一条上 —— 那会让所有会话的事件都不再投递。
-func TestRelayStopsPassOnStuckDeliver(t *testing.T) {
+// 单条投递卡住(seq 回复丢失)时,relay 必须按 DeliverTimeout 放弃这一条、
+// 记退避、继续处理后面的记录。原实现会停掉整轮:一条坏记录 = 全部会话停摆。
+func TestRelayContinuesPastStuckDeliver(t *testing.T) {
 	mk := func(id int64) conv.OutboxRow {
 		evt := &convv1.ConvEvent{
 			Type:   convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED,
@@ -380,8 +435,8 @@ func TestRelayStopsPassOnStuckDeliver(t *testing.T) {
 	n := r.DrainOnce(context.Background())
 	elapsed := time.Since(start)
 
-	if n != 1 {
-		t.Fatalf("drained %d, want 1 (stop after first stuck delivery)", n)
+	if n != 2 {
+		t.Fatalf("drained %d, want 2 (stuck record must not block the rest)", n)
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("DrainOnce took %s, deliver timeout did not apply", elapsed)
@@ -392,9 +447,9 @@ func TestRelayStopsPassOnStuckDeliver(t *testing.T) {
 	if _, ok := ob.failed[31]; !ok {
 		t.Fatal("stuck delivery was not recorded as failure")
 	}
-	// 第一条卡住后不该继续试第二条:否则一轮的时间 = 记录数 × 超时。
-	if d.count() != 1 {
-		t.Fatalf("delivery attempted %d times, want 1", d.count())
+	// 两条都尝试过:第一条卡住不影响第二条。
+	if d.count() != 2 {
+		t.Fatalf("delivery attempted %d times, want 2", d.count())
 	}
 }
 
@@ -477,4 +532,128 @@ func TestRelayPersistsAssignedSeq(t *testing.T) {
 	if !ok || got != 1 {
 		t.Fatalf("persisted seq = %d (ok=%v), want 1", got, ok)
 	}
+}
+
+// alwaysFailDeliverer 对所有投递都失败,用于死信/退避测试。
+type alwaysFailDeliverer struct{ calls int }
+
+func (f *alwaysFailDeliverer) Send(context.Context, deliver.Outbound) (deliver.Result, error) {
+	f.calls++
+	return deliver.Result{}, errors.New("permanent failure")
+}
+
+// TestRelayBackoffSchedulesRetry 验证失败后安排了退避时间(不是立即重试):
+// next_attempt_ts 让扫描跳过这条记录,坏记录才不会挡住后面的会话。
+func TestRelayBackoffSchedulesRetry(t *testing.T) {
+	evt := &convv1.ConvEvent{Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED, ConvId: "g:b", ActorUid: 1, TargetUid: 2}
+	ob := newFakeOutbox(conv.OutboxRow{ID: 61, ConvID: "g:b", Payload: eventPayload(t, evt)})
+	d := &alwaysFailDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		BaseBackoff: 50 * time.Millisecond, MaxBackoff: time.Second,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	before := time.Now().UnixMilli()
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("drained %d, want 1", n)
+	}
+	ob.mu.Lock()
+	next := ob.nextAt[61]
+	ob.mu.Unlock()
+	if next < before+40 { // 50ms 退避,留 10ms 余量;单位是毫秒
+		t.Fatalf("next_attempt_ts = %d, want at least %d (backoff not applied)", next, before+40)
+	}
+}
+
+// TestRelayDeadLetterAfterMaxAttempts 验证超过重试上限后进死信、不再重试,
+// 且死信有计数信号(Stats)与日志(Error)。
+func TestRelayDeadLetterAfterMaxAttempts(t *testing.T) {
+	evt := &convv1.ConvEvent{Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED, ConvId: "g:dead", ActorUid: 1, TargetUid: 2}
+	ob := newFakeOutbox(conv.OutboxRow{ID: 62, ConvID: "g:dead", Payload: eventPayload(t, evt)})
+	d := &alwaysFailDeliverer{}
+	r := conv.NewRelay(conv.RelayConfig{
+		Store: ob, Deliver: d, Interval: 1,
+		MaxAttempts: 2, BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// 第一次失败:attempts=1,进退避。
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("first drain = %d, want 1", n)
+	}
+	ob.mu.Lock()
+	_, deadAfterFirst := ob.dead[62]
+	ob.mu.Unlock()
+	if deadAfterFirst {
+		t.Fatal("record must not be dead-lettered after the first failure")
+	}
+
+	// 第二次失败:attempts=2 >= MaxAttempts,进死信。
+	time.Sleep(3 * time.Millisecond)
+	if n := r.DrainOnce(context.Background()); n != 1 {
+		t.Fatalf("second drain = %d, want 1", n)
+	}
+	ob.mu.Lock()
+	_, dead := ob.dead[62]
+	ob.mu.Unlock()
+	if !dead {
+		t.Fatal("record must be dead-lettered after reaching MaxAttempts")
+	}
+	if got := r.Stats().Dead; got != 1 {
+		t.Fatalf("Stats().Dead = %d, want 1", got)
+	}
+
+	// 死信行不再被取出来,也不再尝试投递。
+	time.Sleep(3 * time.Millisecond)
+	if n := r.DrainOnce(context.Background()); n != 0 {
+		t.Fatalf("drain after dead-letter = %d, want 0", n)
+	}
+	if d.calls != 2 {
+		t.Fatalf("delivery attempted %d times, want 2", d.calls)
+	}
+}
+
+// TestRelayPoisonRecordDoesNotBlockOthers 验证一条永久失败的记录不会挡住
+// 其他会话:第一轮它失败并进退避,同一轮后面的记录照常投递。
+func TestRelayPoisonRecordDoesNotBlockOthers(t *testing.T) {
+	bad := &convv1.ConvEvent{Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED, ConvId: "g:bad", ActorUid: 1, TargetUid: 2}
+	good := &convv1.ConvEvent{Type: convv1.ConvEventType_CONV_EVENT_TYPE_MEMBER_JOINED, ConvId: "g:good", ActorUid: 1, TargetUid: 3}
+	ob := newFakeOutbox(
+		conv.OutboxRow{ID: 63, ConvID: "g:bad", Payload: eventPayload(t, bad)},
+		conv.OutboxRow{ID: 64, ConvID: "g:good", Payload: eventPayload(t, good)},
+	)
+	d := &failByConvDeliverer{failConv: "g:bad"}
+	r := newRelay(ob, d)
+
+	if n := r.DrainOnce(context.Background()); n != 2 {
+		t.Fatalf("drained %d, want 2 (poison record must not stop the batch)", n)
+	}
+	ob.mu.Lock()
+	_, goodSent := ob.sent[64]
+	_, badSent := ob.sent[63]
+	ob.mu.Unlock()
+	if !goodSent {
+		t.Fatal("record after the poison one must be delivered")
+	}
+	if badSent {
+		t.Fatal("poison record must not be marked sent")
+	}
+}
+
+// failByConvDeliverer 对指定会话的投递失败,其余成功。
+type failByConvDeliverer struct {
+	failConv string
+	mu       sync.Mutex
+	calls    []deliver.Outbound
+}
+
+func (f *failByConvDeliverer) Send(_ context.Context, m deliver.Outbound) (deliver.Result, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, m)
+	f.mu.Unlock()
+	if m.Conv == f.failConv {
+		return deliver.Result{}, errors.New("permanent failure for this conv")
+	}
+	return deliver.Result{Seq: 1}, nil
 }

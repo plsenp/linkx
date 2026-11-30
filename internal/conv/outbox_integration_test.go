@@ -237,7 +237,8 @@ func TestOutboxPrune(t *testing.T) {
 	}
 
 	// 用一个未来的时间点 prune:已投递的被删,未投递的留着。
-	n, err := h.st.PruneOutbox(ctx, time.Now().Add(time.Hour).UnixMilli())
+	// 死信保留期用同一个未来时间点,当前没有死信行,不影响结果。
+	n, err := h.st.PruneOutbox(ctx, time.Now().Add(time.Hour).UnixMilli(), time.Now().Add(time.Hour).UnixMilli())
 	if err != nil {
 		t.Fatalf("prune: %v", err)
 	}

@@ -359,6 +359,14 @@ func (e *Entry) ShutdownColdHTTP(ctx context.Context) error {
 // RelayRun 跑 outbox relay。
 func (e *Entry) RelayRun(ctx context.Context) error { return e.relay.Run(ctx) }
 
+// RelayStats 暴露 outbox relay 的累计计数(死信数),供指标注册。
+func (e *Entry) RelayStats() conv.RelayStats {
+	if e.relay == nil {
+		return conv.RelayStats{}
+	}
+	return e.relay.Stats()
+}
+
 // IngressStats 暴露写入口的 NATS 连接状态与等 seq 超时计数,供指标注册。
 // core 与 ingress 两个入口进程共用同一份实现,避免两处各写一遍。
 func (e *Entry) IngressStats() (seqTimeouts int64, natsUp bool) {

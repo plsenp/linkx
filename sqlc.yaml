@@ -29,6 +29,7 @@ sql:
       - "migrations/0003_conv.sql"
       - "migrations/0004_outbox.sql"
       - "migrations/0012_outbox_seq.sql"
+      - "migrations/0014_outbox_retry.sql"
     queries:
       - "internal/conv/queries"
     gen:

@@ -11,6 +11,7 @@ package wire
 // 采样侧只读各子系统的 Stats()(原子计数快照),不碰热路径。
 
 import (
+	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/pusher"
 	"github.com/plsenp/linkx/internal/store"
@@ -24,6 +25,16 @@ func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {
 		func() float64 { return float64(stats().Duplicates) })
 	mx.CounterFunc("store_invalid_total", "畸形记录数(上游 bug 的信号)。",
 		func() float64 { return float64(stats().Invalid) })
+}
+
+// RegisterConvMetrics 注册 outbox relay 的指标。
+//
+// outbox_dead_total > 0 表示有事件超过重试上限被放弃:状态变更已经提交、
+// 事件却永久丢失,必须告警并人工补投。它不能只靠日志发现。
+func RegisterConvMetrics(mx *obs.Metrics, stats func() conv.RelayStats) {
+	mx.CounterFunc("outbox_dead_total",
+		"超过重试上限进入死信的事件数(>0 表示有事件永久丢失,必须告警)。",
+		func() float64 { return float64(stats().Dead) })
 }
 
 // RegisterIngressMetrics 注册写入口的业务指标。

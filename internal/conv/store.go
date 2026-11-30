@@ -471,7 +471,10 @@ type OutboxRow struct {
 
 // LoadUnsentOutbox 取一批待投递的事件,按 id 升序。
 func (s *Store) LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow, error) {
-	rows, err := s.q.LoadUnsentOutbox(ctx, batch)
+	rows, err := s.q.LoadUnsentOutbox(ctx, convgen.LoadUnsentOutboxParams{
+		NowMs: time.Now().UnixMilli(),
+		Batch: batch,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("conv: load outbox: %w", err)
 	}
@@ -494,6 +497,7 @@ func (s *Store) LoadUnsentOutbox(ctx context.Context, batch int32) ([]OutboxRow,
 // 同步投递用,见 Relay.DeliverPending。
 func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch int32) ([]OutboxRow, error) {
 	rows, err := s.q.LoadUnsentOutboxByConv(ctx, convgen.LoadUnsentOutboxByConvParams{
+		NowMs:  time.Now().UnixMilli(),
 		ConvID: convID,
 		Batch:  batch,
 	})
@@ -526,24 +530,52 @@ func (s *Store) MarkOutboxSent(ctx context.Context, id int64, sentMS int64, seq 
 	return n > 0, nil
 }
 
-// MarkOutboxFailed 记录一次投递失败,不动 sent_ts,下次继续重试。
-func (s *Store) MarkOutboxFailed(ctx context.Context, id int64, reason string) error {
+// MarkOutboxFailed 记录一次可重试失败,不动 sent_ts,并安排下次重试时间。
+//
+// 返回 false 表示这条记录已被别的路径标记(投递成功或已死信),本次失败
+// 不该覆盖它的状态。nextAttemptMS 是绝对时间戳(毫秒),由 relay 按指数
+// 退避算出。
+func (s *Store) MarkOutboxFailed(ctx context.Context, id int64, reason string, nextAttemptMS int64) (bool, error) {
 	// 截断:数据库列是 text,但错误信息可能带上整个堆栈或 payload。
 	if len(reason) > 512 {
 		reason = reason[:512]
 	}
-	if err := s.q.MarkOutboxFailed(ctx, convgen.MarkOutboxFailedParams{
-		LastError: reason,
-		ID:        id,
-	}); err != nil {
-		return fmt.Errorf("conv: mark outbox failed %d: %w", id, err)
+	n, err := s.q.MarkOutboxFailed(ctx, convgen.MarkOutboxFailedParams{
+		LastError:     reason,
+		NextAttemptTs: nextAttemptMS,
+		ID:            id,
+	})
+	if err != nil {
+		return false, fmt.Errorf("conv: mark outbox failed %d: %w", id, err)
 	}
-	return nil
+	return n > 0, nil
 }
 
-// PruneOutbox 删除已投递且早于 beforeMS 的记录。
-func (s *Store) PruneOutbox(ctx context.Context, beforeMS int64) (int64, error) {
-	n, err := s.q.PruneOutbox(ctx, beforeMS)
+// MarkOutboxDead 把一条超过重试上限的记录转成死信,不再重试。
+//
+// 返回 false 表示它已被标记(投递成功/已死信),本次不做处理。
+func (s *Store) MarkOutboxDead(ctx context.Context, id int64, reason string, deadMS int64) (bool, error) {
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	n, err := s.q.MarkOutboxDead(ctx, convgen.MarkOutboxDeadParams{
+		LastError: reason,
+		DeadTs:    deadMS,
+		ID:        id,
+	})
+	if err != nil {
+		return false, fmt.Errorf("conv: mark outbox dead %d: %w", id, err)
+	}
+	return n > 0, nil
+}
+
+// PruneOutbox 删除已投递且早于 beforeMS 的记录,以及早于 deadBeforeMS 的
+// 死信行。死信不删会随失败记录无限增长;保留期是给排查留的窗口。
+func (s *Store) PruneOutbox(ctx context.Context, beforeMS, deadBeforeMS int64) (int64, error) {
+	n, err := s.q.PruneOutbox(ctx, convgen.PruneOutboxParams{
+		BeforeTs:     beforeMS,
+		DeadBeforeTs: deadBeforeMS,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("conv: prune outbox: %w", err)
 	}

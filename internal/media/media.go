@@ -35,6 +35,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -70,7 +71,9 @@ func (f AuthenticatorFunc) Authenticate(ctx context.Context, token string) (int6
 // 它,结构类型自动适配。
 type BlobStore interface {
 	Put(ctx context.Context, key string, r io.Reader, size int64) error
-	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	// GetRange 读对象的一段并返回总大小;length<=0 表示读到末尾。
+	// 一次调用替代「Stat + Get(内部再 Stat)」的两次往返。
+	GetRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, int64, error)
 	Stat(ctx context.Context, key string) (int64, error)
 }
 
@@ -78,6 +81,9 @@ type BlobStore interface {
 // —— 前者是数据状态,后者要重试。与 archive.ErrNotFound 同语义但不同一
 // 个值:两个包的存储本来就该互不绑定。
 var ErrNotFound = errors.New("media: object not found")
+
+// ErrRangeNotSatisfiable 表示请求的字节区间超出对象大小(HTTP 416)。
+var ErrRangeNotSatisfiable = errors.New("media: range not satisfiable")
 
 // Config 是 handler 的依赖。
 type Config struct {
@@ -311,25 +317,54 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request) {
 
 	size, err := h.blob.Stat(ctx, key)
 	if err != nil {
-		h.log.Info("download stat failed", "uid", uid, "key", key, "err", err)
-		http.Error(w, "not found", http.StatusNotFound)
+		if errors.Is(err, ErrNotFound) {
+			h.log.Info("download not found", "uid", uid, "key", key)
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		// 存储故障不能伪装成「文件不存在」:客户端会以为文件被删了。
+		h.log.Error("download stat failed", "uid", uid, "key", key, "err", err)
+		http.Error(w, "storage unavailable", http.StatusBadGateway)
 		return
 	}
 
-	rc, err := h.blob.Get(ctx, key)
+	// Range 透传:视频拖动/断点续传需要 206,否则每次都全量下载。
+	start, length, partial, rerr := parseRange(r.Header.Get("Range"), size)
+	if rerr != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	rc, total, err := h.blob.GetRange(ctx, key, start, length)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrRangeNotSatisfiable) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 		h.log.Error("download get failed", "uid", uid, "key", key, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	defer func() { _ = rc.Close() }()
+	if total != size {
+		size = total // Stat 与 GetRange 之间对象被替换:以实际大小为准
+	}
 
 	det := sniffByKey(key)
 	w.Header().Set("Content-Type", det.mime)
 	// inline 而不是 attachment:图片/音视频的预期行为是客户端直接渲染。
 	w.Header().Set("Content-Disposition", `inline; filename="`+baseName(key)+`"`)
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Accept-Ranges", "bytes")
+	if partial {
+		w.Header().Set("Content-Range",
+			fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(http.StatusOK)
+	}
 	if _, err := io.Copy(w, rc); err != nil {
 		// 响应已开始,改不了状态码。客户端断开是常态(图片滑出屏幕);
 		// 对象存储读失败才会在这里反复出现。

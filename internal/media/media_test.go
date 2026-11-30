@@ -22,9 +22,10 @@ import (
 type memBlob struct {
 	mu     sync.Mutex
 	objs   map[string][]byte
-	putErr error
-	getErr error
-	slow   time.Duration
+	putErr  error
+	getErr  error
+	statErr error
+	slow    time.Duration
 }
 
 func newMemBlob() *memBlob { return &memBlob{objs: make(map[string][]byte)} }
@@ -53,6 +54,28 @@ func (m *memBlob) Put(ctx context.Context, key string, r io.Reader, size int64) 
 	return nil
 }
 
+// GetRange 与真实 S3 实现同语义:一次返回区间与总大小。
+func (m *memBlob) GetRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, int64, error) {
+	if m.getErr != nil {
+		return nil, 0, m.getErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objs[key]
+	if !ok {
+		return nil, 0, ErrNotFound
+	}
+	size := int64(len(b))
+	if start < 0 || start >= size {
+		return nil, size, ErrRangeNotSatisfiable
+	}
+	end := size
+	if length > 0 && start+length < end {
+		end = start + length
+	}
+	return io.NopCloser(bytes.NewReader(b[start:end])), size, nil
+}
+
 func (m *memBlob) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if m.getErr != nil {
 		return nil, m.getErr
@@ -67,6 +90,9 @@ func (m *memBlob) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (m *memBlob) Stat(ctx context.Context, key string) (int64, error) {
+	if m.statErr != nil {
+		return 0, m.statErr
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b, ok := m.objs[key]
@@ -337,5 +363,82 @@ func TestSniffTable(t *testing.T) {
 		if got := sniff(c.head).ext; got != c.ext {
 			t.Errorf("%s: ext = %q, want %q", c.name, got, c.ext)
 		}
+	}
+}
+
+// TestGetRange 验证 MD-01 的 Range 透传:206 + Content-Range + 字节区间内容。
+// 原实现忽略 Range,视频拖动/断点续传每次都退化成全量下载。
+func TestGetRange(t *testing.T) {
+	blob := newMemBlob()
+	h, _ := New(Config{Auth: okAuth(1), Blob: blob})
+	body := pngBytes(2048)
+	resp := put(t, h.Handler(), "image", "tk", body)
+	var res uploadResult
+	_ = jsonDecode(resp.Body, &res)
+
+	req := httptest.NewRequest("GET", res.URL, nil)
+	req.Header.Set("Authorization", "Bearer tk")
+	req.Header.Set("Range", "bytes=100-199")
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 100-199/2048" {
+		t.Fatalf("content-range = %q", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "100" {
+		t.Fatalf("content-length = %q, want 100", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("accept-ranges = %q", got)
+	}
+	if got := rec.Body.Bytes(); !bytes.Equal(got, body[100:200]) {
+		t.Fatalf("range body mismatch: got %d bytes", len(got))
+	}
+}
+
+// TestGetRangeNotSatisfiable 验证越界 Range 回 416 且带 Content-Range: bytes */size。
+func TestGetRangeNotSatisfiable(t *testing.T) {
+	blob := newMemBlob()
+	h, _ := New(Config{Auth: okAuth(1), Blob: blob})
+	body := pngBytes(128)
+	resp := put(t, h.Handler(), "image", "tk", body)
+	var res uploadResult
+	_ = jsonDecode(resp.Body, &res)
+
+	req := httptest.NewRequest("GET", res.URL, nil)
+	req.Header.Set("Authorization", "Bearer tk")
+	req.Header.Set("Range", "bytes=999-1000")
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("status = %d, want 416", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes */128" {
+		t.Fatalf("content-range = %q", got)
+	}
+}
+
+// TestGetStorageFailureIs5xx 验证存储故障不再伪装成 404:
+// 客户端看到 404 会以为文件被删了,而真正该做的是重试/告警。
+func TestGetStorageFailureIs5xx(t *testing.T) {
+	blob := newMemBlob()
+	h, _ := New(Config{Auth: okAuth(1), Blob: blob})
+	body := pngBytes(64)
+	resp := put(t, h.Handler(), "image", "tk", body)
+	var res uploadResult
+	_ = jsonDecode(resp.Body, &res)
+
+	blob.statErr = errors.New("s3 is down")
+	req := httptest.NewRequest("GET", res.URL, nil)
+	req.Header.Set("Authorization", "Bearer tk")
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
 	}
 }

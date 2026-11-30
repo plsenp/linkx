@@ -16,6 +16,9 @@ import (
 // —— 前者是数据状态,后者要重试。
 var ErrNotFound = errors.New("archive: object not found")
 
+// ErrRangeNotSatisfiable 表示请求的字节区间超出对象大小(HTTP 416 的语义)。
+var ErrRangeNotSatisfiable = errors.New("archive: range not satisfiable")
+
 // BlobStore 是对象存储的窄接口。
 //
 // 只列归档真正用到的四个动作,不追求覆盖 S3 API:接口越小,换实现时越难
@@ -124,6 +127,36 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) error
 // minio-go 的 GetObject 是惰性的:它不会在调用时报「对象不存在」,要等第一次
 // Read 才把错误吐出来。直接返回那个 *Object,调用方看到的是一个「成功的
 // Get」,错误延后到解压时才暴露 —— 那时已经分不清是对象缺失还是格式坏了。
+// GetRange 读对象的一段,同时返回对象总大小。
+//
+// media 的下载用它替代「显式 Stat + Get(内部再 Stat)」的两次往返:
+// 这里一次 Stat + 一次 GET,并且只拉请求的字节区间(Range 透传),
+// 视频拖动/断点续传不再退化成「每次全量下载」。
+func (s *S3) GetRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, int64, error) {
+	size, err := s.Stat(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	if start < 0 || start >= size {
+		return nil, size, ErrRangeNotSatisfiable
+	}
+	opts := minio.GetObjectOptions{}
+	if start > 0 || length > 0 {
+		end := size - 1
+		if length > 0 && start+length-1 < end {
+			end = start + length - 1
+		}
+		if err := opts.SetRange(start, end); err != nil {
+			return nil, size, fmt.Errorf("archive: set range %s: %w", key, err)
+		}
+	}
+	obj, err := s.client.GetObject(ctx, s.bucket, s.key(key), opts)
+	if err != nil {
+		return nil, size, fmt.Errorf("archive: get %s: %w", key, err)
+	}
+	return obj, size, nil
+}
+
 func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if _, err := s.Stat(ctx, key); err != nil {
 		return nil, err

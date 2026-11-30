@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -165,7 +166,7 @@ func run(path string) error {
 		Auth: media.AuthenticatorFunc(func(ctx context.Context, token string) (int64, error) {
 			return auth.Authenticate(ctx, token, "")
 		}),
-		Blob:              blob,
+		Blob:              blobAdapter{blob},
 		MaxBytes:          cfg.MaxBytes,
 		Timeout:           cfg.Timeout.Std(),
 		MaxInflightPerUID: cfg.MaxInflightPerUID,
@@ -205,4 +206,38 @@ func run(path string) error {
 	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer scancel()
 	return srv.Shutdown(sctx)
+}
+
+// blobAdapter 把 archive.S3 的错误语义翻成 media 的。
+//
+// media 刻意不 import archive(归档与媒体是两个生命周期不同的子系统),
+// 但下载路径必须能区分「对象不存在」(404)与「存储故障」(502):
+// 直接透传 archive 的错误会让 media 的 errors.Is(err, media.ErrNotFound)
+// 永远为 false,存储故障被当成 404 返回给客户端。
+type blobAdapter struct{ *archive.S3 }
+
+func (b blobAdapter) Stat(ctx context.Context, key string) (int64, error) {
+	n, err := b.S3.Stat(ctx, key)
+	if errors.Is(err, archive.ErrNotFound) {
+		return 0, media.ErrNotFound
+	}
+	return n, err
+}
+
+func (b blobAdapter) GetRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, int64, error) {
+	rc, size, err := b.S3.GetRange(ctx, key, start, length)
+	if err != nil {
+		if errors.Is(err, archive.ErrNotFound) {
+			return nil, 0, media.ErrNotFound
+		}
+		if errors.Is(err, archive.ErrRangeNotSatisfiable) {
+			return nil, size, media.ErrRangeNotSatisfiable
+		}
+		return nil, size, err
+	}
+	return rc, size, nil
+}
+
+func (b blobAdapter) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	return b.S3.Put(ctx, key, r, size)
 }

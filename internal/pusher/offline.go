@@ -15,6 +15,7 @@ package pusher
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
@@ -44,6 +45,10 @@ type NATSOfflinePublisher struct {
 	nc      *nats.Conn
 	subject string
 	log     *slog.Logger
+
+	// 失败计数只用于采样日志:NATS 断开时每个离线收件人都会失败一次,
+	// 万人群一条消息就是上万条 Warn —— 逐条打日志会把真正有用的信号淹掉。
+	failed atomic.Int64
 }
 
 // NewNATSOfflinePublisher 构造发布器。subject 为空时用 OfflineSubject。
@@ -64,7 +69,11 @@ func (p *NATSOfflinePublisher) Publish(ev *offlinev1.OfflineEvent) {
 		return
 	}
 	if err := p.nc.Publish(p.subject, b); err != nil {
-		p.log.Warn("publish offline event failed", "conv", ev.GetConv(), "uid", ev.GetUid(), "err", err)
+		// 采样:1/1024 或前 1000 次打日志,总数仍可从计数看出。
+		if n := p.failed.Add(1); n <= 1000 || n%1024 == 0 {
+			p.log.Warn("publish offline event failed",
+				"conv", ev.GetConv(), "uid", ev.GetUid(), "total_failed", n, "err", err)
+		}
 	}
 }
 

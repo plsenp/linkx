@@ -155,6 +155,11 @@ func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []seqmsg.Message)
 func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message) bool {
 	budget := c.fan.cfg.RetryBudget
 	var elapsed, backoff time.Duration
+	// done 是本批已成功推送的前缀长度。重试只作用于 msgs[done:] ——
+	// 原实现整批重试会把前半批已成功的 conv 再推一遍(重试预算 2m 内约
+	// 20 次),用户看到重复推送,而「Deliver 返回 error 意味着一 条都没推」
+	// 只在单条路径成立。
+	done := 0
 
 	// push 预算是「整批推送阶段(含重试)」的总时限:单个网关黑洞时
 	// pushAll 对每条消息同步等 PushTimeout,一批几百条就能让实例数分钟
@@ -168,10 +173,14 @@ func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message)
 	defer pushCancel()
 
 	for {
-		err := c.processMessages(pushCtx, msgs)
+		n, err := c.processMessages(pushCtx, msgs[done:])
+		done += n
 		if err == nil {
 			if pushCtx.Err() != nil {
-				// 预算在推送过程中耗尽:本批的推送被部分/全部放弃。
+				// 预算在推送过程中耗尽:本批可能部分/全部推送被放弃。
+				// 计整批而不是「未处理数」:processMessages 对推送失败只计数
+				// 不返回 error,pushAll 内部已经推了多少条这里看不到
+				// (done 只反映「算收件人」的成功数)。
 				c.fan.c.BudgetExhausted.Add(int64(len(msgs)))
 				c.log.Warn("push budget exhausted mid-batch, committing with partial delivery",
 					"msgs", len(msgs), "budget", c.fan.cfg.PushBudget)
@@ -183,22 +192,22 @@ func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message)
 		}
 		if pushCtx.Err() != nil {
 			// 路由阶段就耗尽了 push 预算:放弃并提交,不再按 RetryBudget 重试。
-			c.fan.c.BudgetExhausted.Add(int64(len(msgs)))
+			c.fan.c.BudgetExhausted.Add(int64(len(msgs) - done))
 			c.log.Error("push budget exhausted, giving up on a batch",
-				"msgs", len(msgs), "budget", c.fan.cfg.PushBudget, "err", err)
+				"msgs", len(msgs), "delivered", done, "budget", c.fan.cfg.PushBudget, "err", err)
 			return true
 		}
 		backoff = nextBackoff(backoff)
 		if elapsed+backoff > budget {
 			c.log.Error("giving up on a batch after retry budget",
-				"msgs", len(msgs), "budget", budget, "err", err)
-			// 只计合法消息:畸形记录是「跳过」,不是「放弃」。
-			c.fan.c.Dead.Add(int64(len(msgs)))
+				"msgs", len(msgs), "delivered", done, "budget", budget, "err", err)
+			// 只计未完成的部分:已成功的子批不该算「放弃」。
+			c.fan.c.Dead.Add(int64(len(msgs) - done))
 			return true
 		}
 		elapsed += backoff
-		c.log.Warn("deliver failed, retrying same batch",
-			"msgs", len(msgs), "in", backoff, "elapsed", elapsed, "err", err)
+		c.log.Warn("deliver failed, retrying remaining sub-batch",
+			"msgs", len(msgs), "delivered", done, "in", backoff, "elapsed", elapsed, "err", err)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
@@ -219,45 +228,55 @@ func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message)
 // 出错后不再处理后续记录:Deliver 的错误只来自查库或查在线的系统级故障,
 // 后面那些记录会遇到同一个故障,逐个试只是把故障期间的时间耗在重试上。
 // 整批留给 deliverWithBudget 重试。
-func (c *Consumer) processMessages(ctx context.Context, msgs []seqmsg.Message) error {
-	var first error
-
+func (c *Consumer) processMessages(ctx context.Context, msgs []seqmsg.Message) (processed int, first error) {
 	var (
-		curConv string
-		curMsgs []seqmsg.Message
+		curConv  string
+		curMsgs  []seqmsg.Message
+		curStart int // curMsgs[0] 在 msgs 里的下标
 	)
 	flush := func() {
 		if len(curMsgs) > 0 && first == nil {
 			if err := c.fan.DeliverBatch(ctx, curMsgs); err != nil {
 				first = fmt.Errorf("conv=%s seq=%d..%d (%d 条): %w",
 					curConv, curMsgs[0].Seq, curMsgs[len(curMsgs)-1].Seq, len(curMsgs), err)
+			} else {
+				processed = curStart + len(curMsgs)
 			}
 		}
 		// 复用底层数组:DeliverBatch 是同步的,返回时已经不再引用它。
 		curMsgs = curMsgs[:0]
 	}
 
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if first != nil {
-			break
+			return processed, first
 		}
 		if m.Kind == deliver.KindConvEvent {
 			flush()
+			if first != nil {
+				return processed, first
+			}
 			if err := c.fan.Deliver(ctx, m); err != nil {
 				first = fmt.Errorf("conv=%s seq=%d: %w", m.Conv, m.Seq, err)
+				return processed, first
 			}
+			processed = i + 1
 			// 事件之后的消息要用新的成员集合,不能让它们接上前一批。
 			curConv = ""
 			continue
 		}
 		if m.Conv != curConv {
 			flush()
+			if first != nil {
+				return processed, first
+			}
 			curConv = m.Conv
+			curStart = i
 		}
 		curMsgs = append(curMsgs, m)
 	}
 	flush()
-	return first
+	return processed, first
 }
 
 func (c *Consumer) commit(ctx context.Context, recs []*kgo.Record) {

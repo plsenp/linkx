@@ -76,7 +76,7 @@ func TestProcessBatchesSameConv(t *testing.T) {
 	if len(recs) != 3 {
 		t.Fatalf("返回 %d 条记录, want 3(整批都要返回用于提交)", len(recs))
 	}
-	if err := c.processMessages(context.Background(), msgs); err != nil {
+	if _, err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if n := mem.callCount(); n != 1 {
@@ -105,7 +105,7 @@ func TestProcessSplitsOnConvEvent(t *testing.T) {
 		record("g:1", 3, deliver.KindConvEvent),
 		record("g:1", 4, ""),
 	))
-	if err := c.processMessages(context.Background(), msgs); err != nil {
+	if _, err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 
@@ -135,7 +135,7 @@ func TestProcessSplitsOnConvChange(t *testing.T) {
 		record("g:2", 1, ""),
 		record("g:1", 2, ""),
 	))
-	if err := c.processMessages(context.Background(), msgs); err != nil {
+	if _, err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if n := mem.callCount(); n != 3 {

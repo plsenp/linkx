@@ -3,6 +3,7 @@ package pusher
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,5 +171,63 @@ func TestPushBudgetCancelsSlowGateway(t *testing.T) {
 	}
 	if got := f.c.BudgetExhausted.Load(); got != int64(len(msgs)) {
 		t.Fatalf("BudgetExhausted = %d, want %d", got, len(msgs))
+	}
+}
+
+// perConvMembers 按会话注入失败:模拟「前半批成功、后半批路由失败」。
+type perConvMembers struct {
+	mu    sync.Mutex
+	calls map[string]int
+	fail  map[string]int
+}
+
+func newPerConvMembers() *perConvMembers {
+	return &perConvMembers{calls: map[string]int{}, fail: map[string]int{}}
+}
+
+func (f *perConvMembers) ActiveMembers(_ context.Context, conv string) ([]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[conv]++
+	if f.fail[conv] > 0 {
+		f.fail[conv]--
+		return nil, errors.New("pg is down")
+	}
+	return nil, nil // 空群:不查在线、不推送,但「算收件人」这一步算成功
+}
+
+func (f *perConvMembers) callCount(conv string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[conv]
+}
+
+// TestDeliverWithBudgetRetriesOnlyRemaining 验证 PU-02:一个 fetch 含多个
+// conv 时,后半批路由失败只重试剩余子批,前半批已成功的 conv 不能被再推
+// 一遍(重试预算 2m 内约 20 次重复推送)。
+func TestDeliverWithBudgetRetriesOnlyRemaining(t *testing.T) {
+	members := newPerConvMembers()
+	members.fail["g:2"] = 1 // 第二次尝试成功
+	c := newTestConsumer(members, 5*time.Second)
+	msgs := []seqmsg.Message{
+		{Conv: "g:1", Seq: 1, Sender: 1001},
+		{Conv: "g:2", Seq: 1, Sender: 1002}, // 第一次失败
+		{Conv: "g:3", Seq: 1, Sender: 1003},
+	}
+
+	if !c.deliverWithBudget(context.Background(), msgs) {
+		t.Fatal("expected the batch to finish")
+	}
+	if got := members.callCount("g:1"); got != 1 {
+		t.Fatalf("g:1 收件人查询 %d 次, want 1(已成功的子批不能被重试)", got)
+	}
+	if got := members.callCount("g:2"); got != 2 {
+		t.Fatalf("g:2 收件人查询 %d 次, want 2(失败一次 + 重试一次)", got)
+	}
+	if got := members.callCount("g:3"); got != 1 {
+		t.Fatalf("g:3 收件人查询 %d 次, want 1", got)
+	}
+	if got := c.fan.c.Dead.Load(); got != 0 {
+		t.Fatalf("Dead = %d, want 0(重试后成功)", got)
 	}
 }

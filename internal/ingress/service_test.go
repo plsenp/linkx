@@ -113,15 +113,17 @@ func TestValidatorRejectsBeforeDelivering(t *testing.T) {
 	}
 }
 
-func TestValidatorFailureIsRetryable(t *testing.T) {
-	// 校验组件自身故障(比如查会话库超时):这条还没写 raw,重试安全。
+func TestValidatorFailureIsNotWritten(t *testing.T) {
+	// 校验组件自身故障(比如查会话库超时):这条还没写 raw,确定未写。
+	// 用 FailedPrecondition 而不是 Unavailable:前者让网关回可重试错误帧
+	// 并**保持连接**(PG 抖一下不该把所有在途连接打断),后者会让网关断连。
 	d := &fakeDeliverer{}
 	v := &fakeValidator{err: context.DeadlineExceeded}
 	s := newService(d, v)
 
 	_, err := s.Send(context.Background(), req())
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("err = %v, want Unavailable", err)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("err = %v, want FailedPrecondition", err)
 	}
 	if len(d.calls) != 0 {
 		t.Fatal("must not deliver when validation failed")
@@ -159,12 +161,14 @@ func TestDeliverFailureIsRetryable(t *testing.T) {
 	}
 }
 
-func TestInvalidIsInternal(t *testing.T) {
-	// sequencer 判定畸形说明网关漏了校验,是系统 bug,不是客户端问题。
+func TestInvalidIsNotWritten(t *testing.T) {
+	// sequencer 判定畸形说明网关漏了校验,是系统 bug;但**确定未写**,
+	// 所以用 InvalidArgument 让网关回错误帧并保持连接,而不是 Internal
+	// 把整条连接打断。
 	d := &fakeDeliverer{res: deliver.Result{Invalid: true}}
 	_, err := newService(d, nil).Send(context.Background(), req())
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("err = %v, want Internal", err)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err = %v, want InvalidArgument", err)
 	}
 }
 

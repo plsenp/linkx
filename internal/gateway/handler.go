@@ -458,14 +458,24 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 	})
 	if err != nil {
 		h.failed.Add(1)
+		// 错误语义二分,决定「保持连接」还是「断连」:
+		//
+		//   - 确定未写(raw 里没有这条):FailedPrecondition / InvalidArgument。
+		//     回 RETRY 错误帧,连接保持 —— 校验组件抖一下、一条畸形记录都不该
+		//     把整条连接打断,否则 PG 抖动会放大成所有在途连接的重连风暴。
+		//   - 可能已写(produce 成功但等 seq 超时等):回 TIMEOUT 并断连。
+		//     继续处理后续帧会让客户端看到的确认顺序与实际 seq 顺序错位;
+		//     客户端重连后重发同一条,靠 cmid 去重拿回原 seq。
+		switch status.Code(err) {
+		case codes.FailedPrecondition, codes.InvalidArgument:
+			h.replyError(c, f.Seq, CodeRetry, "record not written, retry is safe")
+			return nil
+		}
 		code := CodeTimeout
 		if errors.Is(err, context.Canceled) {
 			code = CodeInternal // 进程在关闭,不要诱导客户端立刻重试
 		}
 		h.replyError(c, f.Seq, code, "sequence not assigned")
-		// 必须返回 error 让核心排空关闭:这条记录可能已经进了 raw,
-		// 继续处理后续帧会让客户端看到的确认顺序与实际 seq 顺序错位。
-		// 客户端重连后重发同一条,会命中去重拿回原 seq。
 		return fmt.Errorf("send conv=%s cmid=%s: %w", req.Conv, req.Cmid, err)
 	}
 	if res.Invalid {

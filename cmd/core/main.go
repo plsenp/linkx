@@ -148,6 +148,7 @@ func run(path string) error {
 		g.Go("store", func() error { return cons.Run(rootCtx) })
 
 		wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
+		wire.RegisterIngressMetrics(rt.Metrics(), entry.IngressStats)
 	} else {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}

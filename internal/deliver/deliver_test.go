@@ -1,6 +1,9 @@
 package deliver
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // TestKindConvEventWireValue 固化 KindConvEvent 的字面值。
 //
@@ -26,5 +29,36 @@ func TestReceiptSubjectWireValue(t *testing.T) {
 	if ReceiptSubject != "linkx.read.receipt" {
 		t.Fatalf("ReceiptSubject = %q, want \"linkx.read.receipt\": this value is on the wire "+
 			"(NATS subject shared by publisher and subscriber)", ReceiptSubject)
+	}
+}
+
+// TestNotWrittenClassification 固化「确定未写」的分类语义。
+//
+// 它是网关「保持连接 vs 断连」判断的输入,分类错会让校验组件的一次抖动
+// 放大成重连风暴(把未写当已写),或让客户端在可能已写时立即重试
+// (靠去重兜底,但多一次无效投递)。
+func TestNotWrittenClassification(t *testing.T) {
+	if NotWritten(nil) != nil {
+		t.Fatal("NotWritten(nil) must be nil")
+	}
+	if IsNotWritten(nil) {
+		t.Fatal("nil is not a not-written error")
+	}
+
+	base := errors.New("nats disconnected")
+	err := NotWritten(base)
+	if !IsNotWritten(err) {
+		t.Fatal("wrapped error must be classified as not-written")
+	}
+	if !errors.Is(err, base) {
+		t.Fatal("not-written wrapper must keep the cause unwrap-able")
+	}
+	if err.Error() != base.Error() {
+		t.Fatalf("Error() = %q, want %q", err.Error(), base.Error())
+	}
+
+	// 普通错误默认按「可能已写」处理:不知道就别当安全。
+	if IsNotWritten(base) {
+		t.Fatal("a plain error must not be classified as not-written")
 	}
 }

@@ -203,6 +203,10 @@ const (
 	// 与 BAD_REQUEST 分开:那个是「你发的东西不对」,这个是「你要的东西没了」,
 	// 客户端该重建任务而不是重发同一个请求。
 	ErrorCode_ERROR_CODE_NOT_FOUND ErrorCode = 9
+	// 服务端暂时不可用,但**确定没有写入**:校验组件故障、NATS 断连等。
+	// 与 TIMEOUT 分开:TIMEOUT 是「可能已写」,网关会断连让客户端重连重发;
+	// RETRY 是「确定未写」,连接保持,客户端退避后原样重发是安全的。
+	ErrorCode_ERROR_CODE_RETRY ErrorCode = 10
 	// 100 以上是业务拒绝段,由消息服务判定后经网关透传。
 	// 与传输层错误分开:这一类重试没有意义(除非用户状态变了)。
 	ErrorCode_ERROR_CODE_NOT_IN_GROUP   ErrorCode = 100 // 发送者不在会话里
@@ -244,6 +248,7 @@ var (
 		7:   "ERROR_CODE_UNSUPPORTED_PROTO",
 		8:   "ERROR_CODE_FORBIDDEN",
 		9:   "ERROR_CODE_NOT_FOUND",
+		10:  "ERROR_CODE_RETRY",
 		100: "ERROR_CODE_NOT_IN_GROUP",
 		101: "ERROR_CODE_MUTED",
 		102: "ERROR_CODE_BLOCKED",
@@ -265,6 +270,7 @@ var (
 		"ERROR_CODE_UNSUPPORTED_PROTO": 7,
 		"ERROR_CODE_FORBIDDEN":         8,
 		"ERROR_CODE_NOT_FOUND":         9,
+		"ERROR_CODE_RETRY":             10,
 		"ERROR_CODE_NOT_IN_GROUP":      100,
 		"ERROR_CODE_MUTED":             101,
 		"ERROR_CODE_BLOCKED":           102,
@@ -2479,7 +2485,7 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x10CMD_CONV_MEMBERS\x10\x1a\x12\x1b\n" +
 	"\x17CMD_CONV_MEMBERS_RESULT\x10\x1b\x12\x10\n" +
 	"\fCMD_PROFILES\x10\x1c\x12\x17\n" +
-	"\x13CMD_PROFILES_RESULT\x10\x1d*\x9a\x04\n" +
+	"\x13CMD_PROFILES_RESULT\x10\x1d*\xb0\x04\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ERROR_CODE_UNAUTHED\x10\x01\x12\x1a\n" +
@@ -2490,7 +2496,9 @@ const file_linkx_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x11ERROR_CODE_KICKED\x10\x06\x12 \n" +
 	"\x1cERROR_CODE_UNSUPPORTED_PROTO\x10\a\x12\x18\n" +
 	"\x14ERROR_CODE_FORBIDDEN\x10\b\x12\x18\n" +
-	"\x14ERROR_CODE_NOT_FOUND\x10\t\x12\x1b\n" +
+	"\x14ERROR_CODE_NOT_FOUND\x10\t\x12\x14\n" +
+	"\x10ERROR_CODE_RETRY\x10\n" +
+	"\x12\x1b\n" +
 	"\x17ERROR_CODE_NOT_IN_GROUP\x10d\x12\x14\n" +
 	"\x10ERROR_CODE_MUTED\x10e\x12\x16\n" +
 	"\x12ERROR_CODE_BLOCKED\x10f\x12\x1d\n" +

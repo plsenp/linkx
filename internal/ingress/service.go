@@ -98,7 +98,11 @@ type ServiceConfig struct {
 	// CardUpdatePolicy 判定卡片状态更新能不能发生;nil 表示不校验(本地联调)。
 	CardUpdatePolicy CardUpdatePolicy
 	SendTimeout       time.Duration // 等 seq 的上限,默认 5s
-	Logger            *slog.Logger
+	// MaxBodyBytes 是单条消息正文的硬上限,默认 60KB。网关的长连接帧上限
+	// 是 64KB,而 gRPC 入口(SendAsService / UpdateCardState)默认能收 4MB ——
+	// 不在这里拦,就能写进一条「永远推不出去、翻页也拿不到」的消息。
+	MaxBodyBytes int
+	Logger       *slog.Logger
 }
 
 // Service 实现 IngressService:解码 → 校验 → 投递 → 返回 seq。
@@ -114,12 +118,17 @@ type Service struct {
 	arp     AdminRevokePolicy
 	cup     CardUpdatePolicy
 	timeout time.Duration
+	maxBody int
 	log     *slog.Logger
 }
 
 func NewService(cfg ServiceConfig) *Service {
 	if cfg.SendTimeout <= 0 {
 		cfg.SendTimeout = 5 * time.Second
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		// 64KB 帧上限减去 protobuf 信封(conv/sender/kind/seq 等)的余量。
+		cfg.MaxBodyBytes = 60 << 10
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -131,6 +140,7 @@ func NewService(cfg ServiceConfig) *Service {
 		arp:     cfg.AdminRevokePolicy,
 		cup:     cfg.CardUpdatePolicy,
 		timeout: cfg.SendTimeout,
+		maxBody: cfg.MaxBodyBytes,
 		log:     cfg.Logger,
 	}
 }
@@ -371,17 +381,34 @@ func (s *Service) AdminRevoke(ctx context.Context, req *ingressv1.AdminRevokeReq
 // 抽出来不是为了省几行:两条路径的失败语义必须一模一样(哪些算「可以重试」
 // 是协议的一部分),各写一遍迟早会漂。
 func (s *Service) deliver(ctx context.Context, m deliver.Outbound) (*ingressv1.SendAck, error) {
+	// 正文上限是所有写入口的共同约束(Send / SendAsService / UpdateCardState
+	// 都经过这里):超过网关帧预算的正文能写进 raw,但永远推不出去、翻页也
+	// 拿不到 —— 必须在写之前拒绝。gRPC 默认能收 4MB,不拦的话这条路径就是
+	// 一个「可入库但不可读」的黑洞。
+	if s.maxBody > 0 && len(m.Body) > s.maxBody {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"body too large: %d bytes, limit %d", len(m.Body), s.maxBody)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	res, err := s.d.Send(ctx, m)
 	if err != nil {
-		// 无法确定这条是否已被分配 seq。用 Unavailable 表达"可以重试":
-		// 调用方重发同一条会命中去重,不会产生第二个 seq。
+		// 错误语义二分,决定网关是「回可重试错误并保持连接」还是「断连」:
+		//   - 确定未写(NotWritten,如 NATS 断连的 fail-fast):FailedPrecondition,
+		//     客户端原样重发安全,连接不该断;
+		//   - 可能已写(produce 成功但等 seq 超时等):Unavailable,网关回
+		//     TIMEOUT 并断连,客户端重连后带同一个 cmid 重发,靠去重兜底。
+		if deliver.IsNotWritten(err) {
+			return nil, status.Errorf(codes.FailedPrecondition, "deliver (not written): %v", err)
+		}
 		return nil, status.Errorf(codes.Unavailable, "deliver: %v", err)
 	}
 	if res.Invalid {
-		// sequencer 判定缺字段,说明网关漏了校验。系统 bug,不是客户端问题。
-		return nil, status.Error(codes.Internal, "sequencer rejected record as malformed")
+		// sequencer 判定记录畸形,说明网关漏了校验。系统 bug,但**确定未写**:
+		// 用 InvalidArgument 而不是 Internal,让网关回错误帧并保持连接 ——
+		// 一条畸形记录不该把整条连接打断。
+		return nil, status.Error(codes.InvalidArgument, "sequencer rejected record as malformed")
 	}
 	return &ingressv1.SendAck{Seq: res.Seq, Dup: res.Dup}, nil
 }

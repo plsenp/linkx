@@ -59,6 +59,14 @@ type Ingress struct {
 
 	seqID  atomic.Uint64
 	closed atomic.Bool
+
+	// natsDown 标记 NATS 是否处于断连状态。断连时回复不可能到达,继续
+	// 走「produce 后等满 ReplyTimeout」只会把每条消息都拖满 5s,把一次
+	// NATS 抖动放大成写路径整体不可用。
+	natsDown *atomic.Bool
+	// seqTimeouts 累计等 seq 回复超时的次数,供监控区分「NATS 丢回复」
+	// 与「sequencer 慢」。
+	seqTimeouts atomic.Int64
 }
 
 func New(cfg Config) (*Ingress, error) {
@@ -101,24 +109,38 @@ func New(cfg Config) (*Ingress, error) {
 		return nil, fmt.Errorf("ingress: new producer: %w", err)
 	}
 
+	i := &Ingress{
+		prod:     prod,
+		prefix:   nats.NewInbox(),
+		replyTmo: cfg.ReplyTimeout,
+		log:      cfg.Logger,
+		waiters:  make(map[string]chan deliver.Result),
+		natsDown: &atomic.Bool{},
+	}
+	// 连接状态进原子标志:Send 在 produce 之前检查它,断连时快速失败。
+	// 不做「断连期间只写 raw 不等 seq」—— 调用方拿不到 seq 就没法确认,
+	// 快速失败让客户端退避重试比静默拖满超时更可控。
 	nc, err := nats.Connect(cfg.NATSURL,
 		nats.Name("linkx-gateway"),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(time.Second),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, derr error) {
+			i.natsDown.Store(true)
+			i.log.Warn("nats disconnected: seq replies will not arrive, failing fast", "err", derr)
+		}),
+		nats.ReconnectHandler(func(_ *nats.Conn) {
+			i.natsDown.Store(false)
+			i.log.Info("nats reconnected: seq replies resume")
+		}),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			i.natsDown.Store(true)
+		}),
 	)
 	if err != nil {
 		prod.Close()
 		return nil, fmt.Errorf("ingress: connect nats: %w", err)
 	}
-
-	i := &Ingress{
-		prod:     prod,
-		nc:       nc,
-		prefix:   nats.NewInbox(),
-		replyTmo: cfg.ReplyTimeout,
-		log:      cfg.Logger,
-		waiters:  make(map[string]chan deliver.Result),
-	}
+	i.nc = nc
 	// 通配订阅:所有回复都形如 <prefix>.<id>。
 	sub, err := nc.Subscribe(i.prefix+".*", i.onReply)
 	if err != nil {
@@ -135,6 +157,12 @@ func New(cfg Config) (*Ingress, error) {
 func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result, error) {
 	if i.closed.Load() {
 		return deliver.Result{}, errors.New("ingress: closed")
+	}
+	// NATS 断连时回复不可能到达。此时还没 produce,确定未写:标记成
+	// NotWritten 让上层回可重试错误、保持连接,而不是让每条消息等满
+	// ReplyTimeout 再把网关拖进断连重连风暴。
+	if i.natsDown.Load() {
+		return deliver.Result{}, deliver.NotWritten(ErrNATSDisconnected)
 	}
 	id := strconv.FormatUint(i.seqID.Add(1), 10)
 	subject := i.prefix + "." + id
@@ -181,9 +209,19 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 		if ctx.Err() != nil {
 			return deliver.Result{}, ctx.Err()
 		}
+		i.seqTimeouts.Add(1)
 		return deliver.Result{}, fmt.Errorf("%w (reply timeout %s): %v", ErrReplyTimeout, i.replyTmo, err)
 	}
 	return r, nil
+}
+
+// ErrNATSDisconnected 表示 NATS 当前不可用:回复通道断了,Send 在 produce
+// 之前快速失败。它被标记为「确定未写」(deliver.NotWritten),重发安全。
+var ErrNATSDisconnected = errors.New("ingress: nats disconnected")
+
+// Stats 返回等 seq 超时累计次数与 NATS 连接状态,供监控采集。
+func (i *Ingress) Stats() (seqTimeouts int64, natsUp bool) {
+	return i.seqTimeouts.Load(), !i.natsDown.Load()
 }
 
 // ErrReplyTimeout 表示 produce 成功了,但在 ReplyTimeout 内没有等到 seq 回复。

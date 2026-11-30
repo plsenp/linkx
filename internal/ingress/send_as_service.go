@@ -106,7 +106,10 @@ func (s *Service) deliverContent(ctx context.Context, env Envelope, body []byte)
 			if errors.As(err, &rej) {
 				return nil, rej
 			}
-			return nil, status.Errorf(codes.Unavailable, "validate: %v", err)
+			// 校验组件自身故障:校验发生在写 raw 之前,确定未写。
+			// 用 FailedPrecondition 让网关回可重试错误并保持连接 ——
+			// PG 抖一下不该把所有在途连接打断(那会放大成重连风暴)。
+			return nil, status.Errorf(codes.FailedPrecondition, "validate (not written): %v", err)
 		}
 	}
 

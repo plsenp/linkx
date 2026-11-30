@@ -26,6 +26,26 @@ func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {
 		func() float64 { return float64(stats().Invalid) })
 }
 
+// RegisterIngressMetrics 注册写入口的业务指标。
+//
+// seq_timeouts 是「produce 成功但等 seq 回复超时」的累计次数:它是 NATS
+// 丢回复 / sequencer 慢的合并信号。nats_connected 是当前连接状态 ——
+// NATS 断连时 Send 会 fail-fast,客户端看到的是可重试错误,监控要能看到根因。
+func RegisterIngressMetrics(mx *obs.Metrics, stats func() (seqTimeouts int64, natsUp bool)) {
+	mx.CounterFunc("ingress_seq_reply_timeouts_total",
+		"produce 成功但等 seq 回复超时的累计次数。",
+		func() float64 { n, _ := stats(); return float64(n) })
+	mx.GaugeFunc("ingress_nats_connected",
+		"NATS 是否处于连接状态(1=已连接,0=断连)。",
+		func() float64 {
+			_, up := stats()
+			if up {
+				return 1
+			}
+			return 0
+		})
+}
+
 // RegisterPusherMetrics 注册扇出侧的业务指标。
 func RegisterPusherMetrics(mx *obs.Metrics, stats func() pusher.Stats) {
 	mx.CounterFunc("pusher_messages_total", "处理的消息数。",

@@ -8,6 +8,8 @@
 // 谁也不依赖谁。
 package deliver
 
+import "errors"
+
 // Kind 的取值。空串表示用户消息。
 const (
 	// KindConvEvent 标记一条由 conv outbox 投递的事件消息。它的 body 是
@@ -119,4 +121,43 @@ type Result struct {
 type BusiError struct {
 	Code int32
 	Msg  string
+}
+
+// NotWrittenError 表示「确定没有写入 raw」:调用方重试同一条消息是安全的,
+// 不会产生第二个 seq。
+//
+// 与普通错误的分界是协议的一部分:网关据此决定「回可重试错误帧并保持连接」
+// 还是「按可能已写处理、断连让客户端重连重发」。区分错的代价是:
+//   - 把「确定未写」当「可能已写」:校验组件抖一下就把所有在途连接打断,
+//     重连/重新认证风暴放大故障;
+//   - 把「可能已写」当「确定未写」:客户端立即重试同一条,靠 cmid 去重兜底,
+//     不会产生重复消息,但会多一次无效投递。
+//
+// 所以默认(普通 error)按「可能已写」处理,只有明确知道没写的路径才用
+// NotWritten 标记。
+type NotWrittenError struct {
+	Err error
+}
+
+func (e *NotWrittenError) Error() string {
+	if e.Err == nil {
+		return "deliver: record was not written"
+	}
+	return e.Err.Error()
+}
+
+func (e *NotWrittenError) Unwrap() error { return e.Err }
+
+// NotWritten 把 err 标记为「确定未写」。err 为 nil 时返回 nil。
+func NotWritten(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &NotWrittenError{Err: err}
+}
+
+// IsNotWritten 判断 err 是否被标记为「确定未写」。
+func IsNotWritten(err error) bool {
+	var e *NotWrittenError
+	return errors.As(err, &e)
 }

@@ -74,6 +74,10 @@ const (
 	CodeBadRequest = gatewayv1.ErrorCode_ERROR_CODE_BAD_REQUEST
 	CodeTimeout    = gatewayv1.ErrorCode_ERROR_CODE_TIMEOUT
 	CodeInternal   = gatewayv1.ErrorCode_ERROR_CODE_INTERNAL
+	// CodeRetry 表示服务端暂时不可用,但**确定没有写入**:校验组件故障、
+	// NATS 断连等。与 TIMEOUT 分开:TIMEOUT 是「可能已写」,网关会断连;
+	// RETRY 是「确定未写」,连接保持,客户端退避后原样重发是安全的。
+	CodeRetry = gatewayv1.ErrorCode_ERROR_CODE_RETRY
 	CodeKicked     = gatewayv1.ErrorCode_ERROR_CODE_KICKED
 	// CodeUnsupportedProto 只出现在认证阶段:客户端声明的 proto 超出服务端上限。
 	// 客户端应按它提示"请升级 App",而不是重试。

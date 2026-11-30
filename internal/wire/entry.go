@@ -359,6 +359,15 @@ func (e *Entry) ShutdownColdHTTP(ctx context.Context) error {
 // RelayRun 跑 outbox relay。
 func (e *Entry) RelayRun(ctx context.Context) error { return e.relay.Run(ctx) }
 
+// IngressStats 暴露写入口的 NATS 连接状态与等 seq 超时计数,供指标注册。
+// core 与 ingress 两个入口进程共用同一份实现,避免两处各写一遍。
+func (e *Entry) IngressStats() (seqTimeouts int64, natsUp bool) {
+	if e.ing == nil {
+		return 0, false
+	}
+	return e.ing.Stats()
+}
+
 // Close 释放 Entry 持有的资源:冷读 HTTP、ingress 的 Kafka/NATS、自建的
 // 回执连接。幂等,并由 cmd 在关停末尾调用(也可以在装配失败时安全调用)。
 func (e *Entry) Close() error {

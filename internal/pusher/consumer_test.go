@@ -103,3 +103,72 @@ func (c *cancelOnSecondCall) ActiveMembers(ctx context.Context, conv string) ([]
 	}
 	return nil, errors.New("pg is down")
 }
+
+// TestDeliverWithBudgetStopsOnPushBudget 验证 push 预算:路由持续失败时,
+// 超过 push 预算就放弃并提交,不再按 retry 预算无限重试。
+func TestDeliverWithBudgetStopsOnPushBudget(t *testing.T) {
+	members := &flakyMembers{failures: -1}
+	c := newTestConsumer(members, 5*time.Second) // retry 预算很大,不能生效
+	c.fan.cfg.PushBudget = 50 * time.Millisecond
+	msgs := []seqmsg.Message{{Conv: "g:1", Seq: 1, Sender: 1001}}
+
+	start := time.Now()
+	if !c.deliverWithBudget(context.Background(), msgs) {
+		t.Fatal("push budget exhaustion must commit the batch, not shutdown")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("took %s, push budget did not apply", elapsed)
+	}
+	if got := c.fan.c.BudgetExhausted.Load(); got != int64(len(msgs)) {
+		t.Fatalf("BudgetExhausted = %d, want %d", got, len(msgs))
+	}
+	// 它不是「路由重试预算耗尽」,不能计入 Dead。
+	if got := c.fan.c.Dead.Load(); got != 0 {
+		t.Fatalf("Dead = %d, want 0 (budget exhaustion is not a dead batch)", got)
+	}
+}
+
+// slowClient 模拟黑洞网关:Push 一直等 ctx 取消。
+type slowClient struct{ delay time.Duration }
+
+func (s *slowClient) Push(ctx context.Context, _ string, _ seqmsg.Message, _ []int64) (Result, error) {
+	select {
+	case <-time.After(s.delay):
+		return Result{}, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+}
+
+// TestPushBudgetCancelsSlowGateway 验证 push 阶段的总预算真的传到了
+// 网关 RPC:一个黑洞网关不能把一批消息的推送拖成「每条 × PushTimeout」。
+func TestPushBudgetCancelsSlowGateway(t *testing.T) {
+	mem := &fakeMembers{byID: map[string][]int64{"g:1": {1, 2, 3}}}
+	pres := &fakePresence{byUID: map[int64][]string{1: {"gw1"}, 2: {"gw1"}, 3: {"gw1"}}}
+	cli := &slowClient{delay: time.Minute}
+	f, err := NewFanout(mem, pres, cli, Config{
+		PushTimeout:  30 * time.Second, // 单条上限很大,只能靠总预算止损
+		RouteTimeout: time.Second,
+		PushBudget:   100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new fanout: %v", err)
+	}
+	c := &Consumer{fan: f, log: testLogger()}
+	msgs := []seqmsg.Message{
+		{Conv: "g:1", Seq: 1, Sender: 1},
+		{Conv: "g:1", Seq: 2, Sender: 1},
+		{Conv: "g:1", Seq: 3, Sender: 1},
+	}
+
+	start := time.Now()
+	if !c.deliverWithBudget(context.Background(), msgs) {
+		t.Fatal("budget exhaustion must commit the batch, not shutdown")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("took %s, push budget did not reach the gateway RPC", elapsed)
+	}
+	if got := f.c.BudgetExhausted.Load(); got != int64(len(msgs)) {
+		t.Fatalf("BudgetExhausted = %d, want %d", got, len(msgs))
+	}
+}

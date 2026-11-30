@@ -97,9 +97,10 @@ func (c *Consumer) Stats() Stats {
 // 反过来做(先提交再写)同样会让失败的那批永久丢失,而 Kafka 的 offset 一旦
 // 提交就回不去了。
 //
-// store 没有放弃预算:它消费的是数据,分区堵住是正确选择。PG 持续故障超过
-// max.poll.interval(默认 5m)会被踢出消费组,offset 没提交,rebalance 后
-// 从检查点重读同一段,正确性不变。
+// store 没有放弃预算:它消费的是数据,分区堵住是正确选择。PG 持续故障时
+// 本实例停止 poll,但 franz-go 的组管理与心跳在独立 goroutine(没有
+// max.poll.interval 这个配置),不会被踢出消费组;进程重启后从检查点重读
+// 同一段,正确性不变。代价是停摆期间整个实例不推进,所以需要告警。
 func (c *Consumer) Run(ctx context.Context) error {
 	for {
 		fetches := c.cl.PollFetches(ctx)

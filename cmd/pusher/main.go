@@ -85,6 +85,8 @@ func run(path string) error {
 			PushTimeout:       cfg.PushTimeout.Std(),
 			RouteTimeout:      cfg.RouteTimeout.Std(),
 			RetryBudget:       cfg.RetryBudget.Std(),
+			PushBudget:        cfg.PushBudget.Std(),
+			MaxPollRecords:    cfg.MaxPollRecords,
 			Logger:            log,
 		},
 		DialOptions: append(cfg.Auth.DialOptions(), rt.DialOptions()...),
@@ -179,9 +181,15 @@ type config struct {
 	PushTimeout appconfig.Duration `json:"push_timeout"`
 	// RouteTimeout 是查成员 + 查在线的时间预算。
 	RouteTimeout appconfig.Duration `json:"route_timeout"`
-	// RetryBudget 是一批记录放弃前允许重试多久。必须小于 kafka 的
-	// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
-	RetryBudget     appconfig.Duration `json:"retry_budget"`
+	// RetryBudget 是一批记录在路由失败时放弃重试前的总时限。
+	// 与 max.poll.interval 无关(franz-go 没有这个配置,也不会因长时间
+	// 不 poll 把成员踢出组);它只用来避免一个坏批次无限拖住分区。
+	RetryBudget appconfig.Duration `json:"retry_budget"`
+	// PushBudget 是一批记录推送阶段(含重试)的总时限,默认 30s。
+	// 超时后放弃本批剩余推送并提交:消息仍在 conv_msg,客户端重连能拉到。
+	PushBudget appconfig.Duration `json:"push_budget"`
+	// MaxPollRecords 是单次 poll 最多取多少条,默认 500。
+	MaxPollRecords  int                `json:"max_poll_records"`
 	ShutdownTimeout appconfig.Duration `json:"shutdown_timeout"`
 	LogLevel        string             `json:"log_level"`
 
@@ -230,6 +238,12 @@ func (c *config) setDefaults() error {
 	}
 	if c.RetryBudget <= 0 {
 		c.RetryBudget = appconfig.Duration(2 * time.Minute)
+	}
+	if c.PushBudget <= 0 {
+		c.PushBudget = appconfig.Duration(30 * time.Second)
+	}
+	if c.MaxPollRecords <= 0 {
+		c.MaxPollRecords = 500
 	}
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = appconfig.Duration(15 * time.Second)

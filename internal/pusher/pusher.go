@@ -11,8 +11,11 @@
 //   - 单条推送失败不阻塞消费,只计数 —— 卡住分区会让整批消息滞留,
 //     代价比丢几条推送大得多;
 //   - 成员查询/在线查询失败(系统级故障)会重试,但有时间预算:超过预算就
-//     放弃这一批并提交 offset。理由同上,而且要避免超过 kafka 的
-//     max.poll.interval 被踢出消费组。
+//     放弃这一批并提交 offset。理由同上 —— 卡住分区会让整批消息滞留。
+//     注意 franz-go 没有 max.poll.interval:组管理与 poll 解耦,长时间不 poll
+//     不会被踢出消费组,真正的问题是处理/提交停滞(以及 rebalance 时未提交
+//     批被新 owner 重读)。所以预算是为了「别让一个坏批次拖住整个分区」,
+//     不是为了「别被踢」。
 //
 // # 顺序
 //
@@ -57,9 +60,21 @@ type Config struct {
 	// RouteTimeout 是「查成员 + 查在线」的时间预算,默认 5s。
 	// 与 PushTimeout 分开:这两个阶段失败的性质不同。
 	RouteTimeout time.Duration
-	// RetryBudget 是一批记录放弃前允许重试多久,默认 2m。
-	// 必须小于 kafka 的 max.poll.interval.ms(默认 5m),否则会被踢出消费组。
+	// RetryBudget 是一批记录在「路由失败」时放弃重试前的总时限,默认 2m。
+	// 它与 Kafka 的 max.poll.interval 无关(franz-go 没有这个配置,也不会因
+	// 长时间不 poll 把成员踢出组);它的作用是不让一个持续失败的路由把
+	// 分区无限拖住。
 	RetryBudget time.Duration
+	// PushBudget 是一批记录「推送阶段」的总时限(含重试),默认 30s。
+	//
+	// 单个网关黑洞时,pushAll 对每条消息同步等 PushTimeout(3s);一批几百条
+	// 就能让实例数分钟不 poll、不提交。超过这个预算就放弃本批剩余推送并
+	// 提交 offset —— 消息仍在 conv_msg,客户端重连按 seq 拉历史会补齐。
+	PushBudget time.Duration
+	// MaxPollRecords 是单次 poll 最多取多少条,默认 500。
+	// 限批是为了让「一批处理多久」有上界:不限批时一个积压分区一次能拉回
+	// 上万条,单批耗时会随积压线性放大。
+	MaxPollRecords int
 	// Offline 是离线触达事件的发布端。nil 表示不发(只保留计数):
 	// 没有接推送网关的部署不需要它,不影响消息投递。
 	Offline OfflinePublisher
@@ -81,6 +96,12 @@ func (c *Config) setDefaults() {
 	}
 	if c.RetryBudget <= 0 {
 		c.RetryBudget = 2 * time.Minute
+	}
+	if c.PushBudget <= 0 {
+		c.PushBudget = 30 * time.Second
+	}
+	if c.MaxPollRecords <= 0 {
+		c.MaxPollRecords = 500
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -135,7 +156,10 @@ type Counters struct {
 
 	PushErrors  atomic.Int64 // Push RPC 失败次数
 	RouteErrors atomic.Int64 // 成员查询 / 在线查询失败次数
-	Dead        atomic.Int64 // 超过重试预算被放弃的消息数
+	Dead        atomic.Int64 // 路由重试预算耗尽被放弃的消息数
+	// BudgetExhausted 是推送预算耗尽、放弃本批剩余推送的消息数。
+	// 与 Dead 分开:Dead 是「谁该收都没算出来」,这个是「推了但没推完」。
+	BudgetExhausted atomic.Int64
 
 	OfflineEvents atomic.Int64 // 发出的离线触达事件数
 }
@@ -153,6 +177,10 @@ type Stats struct {
 	PushErrors  int64
 	RouteErrors int64
 	Dead        int64
+	// BudgetExhausted 是「推送预算耗尽、放弃本批剩余推送」的累计消息数。
+	// 它与 Dead(路由重试预算耗尽)分开:前者是「推了但没推完」,后者是
+	// 「谁该收都没算出来」。
+	BudgetExhausted int64
 
 	// OfflineEvents 是发给推送网关的离线触达事件数(按收件人计)。
 	OfflineEvents int64
@@ -193,18 +221,19 @@ func NewFanout(members GroupMembers, presence Presence, client Client, cfg Confi
 // Stats 返回计数快照。
 func (f *Fanout) Stats() Stats {
 	return Stats{
-		Messages:      f.c.Messages.Load(),
-		Batches:       f.c.Batches.Load(),
-		Invalid:       f.c.Invalid.Load(),
-		Recipients:    f.c.Recipients.Load(),
-		NoRoute:       f.c.NoRoute.Load(),
-		Delivered:     f.c.Delivered.Load(),
-		Failed:        f.c.Failed.Load(),
-		Offline:       f.c.Offline.Load(),
-		PushErrors:    f.c.PushErrors.Load(),
-		RouteErrors:   f.c.RouteErrors.Load(),
-		Dead:          f.c.Dead.Load(),
-		OfflineEvents: f.c.OfflineEvents.Load(),
+		Messages:        f.c.Messages.Load(),
+		Batches:         f.c.Batches.Load(),
+		Invalid:         f.c.Invalid.Load(),
+		Recipients:      f.c.Recipients.Load(),
+		NoRoute:         f.c.NoRoute.Load(),
+		Delivered:       f.c.Delivered.Load(),
+		Failed:          f.c.Failed.Load(),
+		Offline:         f.c.Offline.Load(),
+		PushErrors:      f.c.PushErrors.Load(),
+		RouteErrors:     f.c.RouteErrors.Load(),
+		Dead:            f.c.Dead.Load(),
+		BudgetExhausted: f.c.BudgetExhausted.Load(),
+		OfflineEvents:   f.c.OfflineEvents.Load(),
 	}
 }
 

@@ -69,8 +69,11 @@ func RegisterPusherMetrics(mx *obs.Metrics, stats func() pusher.Stats) {
 		func() float64 { return float64(stats().Offline) })
 	mx.CounterFunc("pusher_no_route_total", "收件人没有可用网关的次数。",
 		func() float64 { return float64(stats().NoRoute) })
-	mx.CounterFunc("pusher_dead_total", "超过重试预算被放弃的批次数。",
+	mx.CounterFunc("pusher_dead_total", "路由重试预算耗尽被放弃的消息数。",
 		func() float64 { return float64(stats().Dead) })
+	mx.CounterFunc("pusher_push_budget_exhausted_total",
+		"推送预算耗尽、放弃本批剩余推送的消息数。",
+		func() float64 { return float64(stats().BudgetExhausted) })
 	mx.CounterFunc("pusher_offline_events_total", "发出的离线触达事件数(按收件人计)。",
 		func() float64 { return float64(stats().OfflineEvents) })
 }

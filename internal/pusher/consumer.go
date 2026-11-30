@@ -73,15 +73,25 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 // Run 阻塞到 ctx 取消。返回 nil 表示正常退出。
 //
 // 提交时机是「这一批处理完」。收件人解析失败(查库/查在线)会让整批不提交、
-// **在内存里退避重试同一批**;超过 RetryBudget 才放弃并提交,避免把分区卡死到
-// 超过 max.poll.interval 被踢出消费组 —— 那时候消息仍在 conv_msg 里,客户端
-// 重连还能拉到,而卡死的分区会拖住后面所有人。
+// **在内存里退避重试同一批**;超过 RetryBudget 才放弃并提交 —— 消息仍在
+// conv_msg 里,客户端重连还能拉到,而卡死的分区会拖住后面所有人。
+//
+// 注意 franz-go 没有 max.poll.interval:组管理与心跳在独立 goroutine,
+// 长时间不 poll 不会被踢出消费组。放弃预算是为了「别让一个坏批次拖住整个
+// 分区」,不是为了「别被踢」。
 //
 // 重试不能靠「不提交 + 重新 poll」:franz-go 的消费位置在 poll 返回时就已推进,
 // 旧批次在当前进程内不会再出现,而后续批次的提交会越过失败批的恢复点。
 func (c *Consumer) Run(ctx context.Context) error {
+	maxRecords := c.fan.cfg.MaxPollRecords
+	if maxRecords <= 0 {
+		// 零值兜底:NewFanout 会 setDefaults,但测试/内嵌装配可能直接构造。
+		maxRecords = 500
+	}
 	for {
-		fetches := c.cl.PollFetches(ctx)
+		// 限批:一个积压分区不限批时一次能拉回上万条,单批耗时会随积压
+		// 线性放大(每条推送最坏等满 PushTimeout)。
+		fetches := c.cl.PollRecords(ctx, maxRecords)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
@@ -133,13 +143,38 @@ func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []seqmsg.Message)
 func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message) bool {
 	budget := c.fan.cfg.RetryBudget
 	var elapsed, backoff time.Duration
+
+	// push 预算是「整批推送阶段(含重试)」的总时限:单个网关黑洞时
+	// pushAll 对每条消息同步等 PushTimeout,一批几百条就能让实例数分钟
+	// 不 poll、不提交。超预算后放弃本批剩余推送并提交 —— 消息仍在
+	// conv_msg,客户端重连按 seq 拉历史会补齐。
+	pushBudget := c.fan.cfg.PushBudget
+	if pushBudget <= 0 {
+		pushBudget = 30 * time.Second // 零值兜底,见 MaxPollRecords 的说明
+	}
+	pushCtx, pushCancel := context.WithTimeout(ctx, pushBudget)
+	defer pushCancel()
+
 	for {
-		err := c.processMessages(ctx, msgs)
+		err := c.processMessages(pushCtx, msgs)
 		if err == nil {
+			if pushCtx.Err() != nil {
+				// 预算在推送过程中耗尽:本批的推送被部分/全部放弃。
+				c.fan.c.BudgetExhausted.Add(int64(len(msgs)))
+				c.log.Warn("push budget exhausted mid-batch, committing with partial delivery",
+					"msgs", len(msgs), "budget", c.fan.cfg.PushBudget)
+			}
 			return true
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		if pushCtx.Err() != nil {
+			// 路由阶段就耗尽了 push 预算:放弃并提交,不再按 RetryBudget 重试。
+			c.fan.c.BudgetExhausted.Add(int64(len(msgs)))
+			c.log.Error("push budget exhausted, giving up on a batch",
+				"msgs", len(msgs), "budget", c.fan.cfg.PushBudget, "err", err)
+			return true
 		}
 		backoff = nextBackoff(backoff)
 		if elapsed+backoff > budget {

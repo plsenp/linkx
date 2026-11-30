@@ -374,9 +374,10 @@ Kafka 的 offset 一旦提交就回不去。代价是提交失败时重新消费
 **重试针对内存里的同一批,不是重新 poll。** franz-go 的消费位置在 poll
 返回时就已推进,「不提交 + 重新 poll」不会重拉旧批,而后续批次写成功后的
 提交(offset+1)会越过失败批的恢复点——那才是真的永久丢失。store 因此没有
-放弃预算:PG 持续故障会把分区堵住(超过 max.poll.interval 被踢出消费组,
-rebalance 后从检查点重读),数据不会缺。pusher 同理在内存里重试,只是它有
-`retry_budget`,超预算才放弃并提交。
+放弃预算:PG 持续故障会把分区堵住(本实例停止 poll,但组管理/心跳在独立
+goroutine,不会被踢出组;进程重启后从检查点重读),数据不会缺,代价是停摆
+期间实例不推进、需要告警。pusher 同理在内存里重试,只是它有 `retry_budget`,
+超预算才放弃并提交。
 
 **畸形记录跳过但提交。** 缺 seq、缺 sender 的记录无法落库(主键缺值),
 留着它会永远卡在这个分区。计数在 `Stats().Invalid`。
@@ -523,8 +524,11 @@ sequencer 走到这里,而成员状态在事务里早就改了。只按成员表
 | 某个网关推送失败 | 只计数,继续。其他网关已经收到了,重试整条等于重复推送 |
 
 放弃的这批消息仍在 `conv_msg` 里(store 是独立消费者),客户端重连能拉到。
-不放弃的话,一个卡住的分区会拖到超过 kafka 的 `max.poll.interval`(默认 5m)
-被踢出消费组,连累后面所有消息。所以 `retry_budget` 必须小于它。
+不放弃的话,一个卡住的分区会一直拖住后面所有消息——franz-go 没有
+`max.poll.interval`,不会被踢出消费组,所以没有「系统帮你恢复」的兜底,
+只能靠自己的预算止损。pusher 还有一道 `push_budget`(默认 30s):单个网关
+黑洞时 `pushAll` 对每条消息同步等 `push_timeout`,一批几百条就能让实例数分钟
+不 poll;超预算后放弃本批剩余推送并提交,计数在 `push_budget_exhausted`。
 
 `pusher` 用 `ConsumeResetOffset(AtEnd)` 而不是 store 的 `AtStart`:store 消费的
 是**数据**(历史必须补齐),pusher 消费的是**动作**(把历史重推一遍等于给每个

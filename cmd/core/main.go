@@ -149,7 +149,7 @@ func run(path string) error {
 
 		wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
 		wire.RegisterIngressMetrics(rt.Metrics(), entry.IngressStats)
-	wire.RegisterConvMetrics(rt.Metrics(), entry.RelayStats)
+		wire.RegisterConvMetrics(rt.Metrics(), entry.RelayStats)
 	} else {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}
@@ -183,6 +183,8 @@ func run(path string) error {
 				PushTimeout:       cfg.Pusher.PushTimeout.Std(),
 				RouteTimeout:      cfg.Pusher.RouteTimeout.Std(),
 				RetryBudget:       cfg.Pusher.RetryBudget.Std(),
+				PushBudget:        cfg.Pusher.PushBudget.Std(),
+				MaxPollRecords:    cfg.Pusher.MaxPollRecords,
 				Logger:            log,
 			},
 			DialOptions: append(cfg.Auth.DialOptions(), rt.DialOptions()...),
@@ -287,6 +289,11 @@ type config struct {
 		// RetryBudget 是一批记录放弃前允许重试多久。必须小于 kafka 的
 		// max.poll.interval.ms(默认 5m),否则退避期间会被踢出消费组。
 		RetryBudget appconfig.Duration `json:"retry_budget"`
+		// PushBudget 是一批记录推送阶段(含重试)的总时限,默认 30s。
+		// 超时后放弃本批剩余推送并提交:消息仍在 conv_msg,客户端重连能拉到。
+		PushBudget appconfig.Duration `json:"push_budget"`
+		// MaxPollRecords 是单次 poll 最多取多少条,默认 500。
+		MaxPollRecords int `json:"max_poll_records"`
 		// MemberCache 是群成员列表缓存。默认开;失效靠会话事件驱动,
 		// TTL 只是兜底(见 internal/conv/membercache.go 的包注释)。
 		MemberCache struct {
@@ -331,6 +338,12 @@ func (c *config) setDefaults() error {
 	}
 	if c.Pusher.RetryBudget <= 0 {
 		c.Pusher.RetryBudget = appconfig.Duration(2 * time.Minute)
+	}
+	if c.Pusher.PushBudget <= 0 {
+		c.Pusher.PushBudget = appconfig.Duration(30 * time.Second)
+	}
+	if c.Pusher.MaxPollRecords <= 0 {
+		c.Pusher.MaxPollRecords = 500
 	}
 
 	// 内嵌 sequencer 需要的额外字段(instance_id 等)。

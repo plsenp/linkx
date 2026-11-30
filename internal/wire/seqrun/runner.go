@@ -8,6 +8,7 @@
 package seqrun
 
 import (
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -45,6 +46,12 @@ func NewRunner(
 	rep seq.Replier,
 	log *slog.Logger,
 ) (*kafkarun.Runner, error) {
+	// 先校验容量再建 Runner:创建失败路径上的 Close 需要 ctx,而这里没有
+	// 可用的 ctx —— 把校验前置最简单。
+	convMB, queueMB := capacityCeilingMB(k, t)
+	if err := validateMemoryCeiling(convMB, queueMB, t.MaxMemoryMB); err != nil {
+		return nil, err
+	}
 	r, err := kafkarun.NewRunner(kafkarun.Config{
 		Brokers:        k.Brokers,
 		Group:          k.ConsumerGroup,
@@ -58,7 +65,6 @@ func NewRunner(
 	if err != nil {
 		return nil, err
 	}
-	convMB, queueMB := capacityCeilingMB(k, t)
 	log.Info("sequencer capacity",
 		"partitions", k.PartitionCount,
 		"max_convs_per_partition", t.MaxConvs,
@@ -70,6 +76,24 @@ func NewRunner(
 		"producer_buffer_mb", kafkarun.ProducerMaxBufferedBytes>>20,
 	)
 	return r, nil
+}
+
+// validateMemoryCeiling 校验 sequencer 的缓存/队列在最坏情况下的内存上界。
+//
+// 默认配置算出约 70GB:它不是实际分配(队列通常几乎空、dirty 会话远少于
+// MaxConvs),但配置被调大后只会表现为「压测时内存慢慢涨」。显式给
+// max_memory_mb 后,超限直接拒绝启动 —— 把问题留在部署阶段而不是线上。
+func validateMemoryCeiling(convMB, queueMB, limitMB int) error {
+	if limitMB <= 0 {
+		return nil
+	}
+	if total := convMB + queueMB; total > limitMB {
+		return fmt.Errorf(
+			"sequencer 内存上界 %dMB(conv 缓存 %dMB + 队列 %dMB)超过 max_memory_mb=%d:"+
+				"调小 max_convs / queue_batches,或确认配额后调大 max_memory_mb",
+			total, convMB, queueMB, limitMB)
+	}
+	return nil
 }
 
 // capacityCeilingMB 计算两个"最坏情况内存"上限(MB),只用于启动日志与容量

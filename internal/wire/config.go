@@ -165,6 +165,13 @@ type SequencerTuning struct {
 	// 快照持续失败时内存只增不减;达到上限后消费暂停,把背压传回 Kafka。
 	// 生产应按进程内存预算调小:上限 × 分区数 × ~100B 是内存上界。
 	MaxPendingEntries int `json:"max_pending_entries"`
+	// MaxMemoryMB 是 sequencer 缓存/队列上界的内存预算,默认 0 = 不校验。
+	//
+	// 队列与 conv 缓存的「最坏情况」上界 = 分区数 × (MaxConvs×96B +
+	// QueueBatches×4MiB),默认值约 70GB —— 它不是实际分配,但配置被调大后
+	// 只会表现为「压测时内存慢慢涨」。显式配置这个预算后,启动时上界超限
+	// 直接拒绝,把问题留在部署阶段。
+	MaxMemoryMB int `json:"max_memory_mb"`
 	// EventDedupRetain 是事件持久去重表的保留期,默认 7 天。
 	// 必须大于 outbox 的重试地平线(默认 24h),否则积压超过保留期的
 	// 事件重投会拿到第二个 seq。见 migrations/0011。

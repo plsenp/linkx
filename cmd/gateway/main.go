@@ -441,12 +441,28 @@ func (c *config) setDefaults() error {
 	// gateway_addr 要写进 Redis 让 pusher 拨号。漏了端口的值看起来完全正常
 	// (10.0.0.5 像地址),但拨号必然失败,而且失败信息只出现在 pusher 那边。
 	if c.GatewayAddr != "" {
-		if _, _, err := net.SplitHostPort(c.GatewayAddr); err != nil {
+		host, port, err := net.SplitHostPort(c.GatewayAddr)
+		if err != nil {
 			return fmt.Errorf("gateway_addr 必须带端口(如 10.0.0.5:9091): %w", err)
+		}
+		_ = host
+		// 端口必须与 grpc_listen 一致:pusher 拿 gateway_addr 拨的是
+		// GatewayPushService 的监听端口。不一致时启动完全正常,所有推送
+		// 却都拨不通 —— 这是最难排查的配置分叉之一。
+		if c.GRPCListen != "" {
+			_, grpcPort, err := net.SplitHostPort(c.GRPCListen)
+			if err == nil && port != grpcPort {
+				return fmt.Errorf(
+					"gateway_addr 端口(%s)与 grpc_listen 端口(%s)不一致:pusher 会拨到一个没人监听的端口",
+					port, grpcPort)
+			}
 		}
 	}
 	if c.SendTimeout <= 0 {
-		c.SendTimeout = appconfig.Duration(5 * time.Second)
+		// 逐跳超时预算:内层 ingress.Service 的 Send 预算是 5s(produce + 等
+		// seq 回复),网关这一层必须比它长,否则内层还没超时外层就先放弃了
+		// —— 客户端拿到 TIMEOUT 断连,而消息其实可能已经写入。
+		c.SendTimeout = appconfig.Duration(6 * time.Second)
 	}
 	if c.HistoryTimeout <= 0 {
 		c.HistoryTimeout = appconfig.Duration(5 * time.Second)

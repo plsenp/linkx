@@ -1,6 +1,7 @@
 package seqrun
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/plsenp/linkx/internal/wire"
@@ -40,5 +41,26 @@ func TestCapacityCeilingMB(t *testing.T) {
 	)
 	if convMB3 != 12 || queueMB3 != 1024 {
 		t.Fatalf("small: conv=%d queue=%d, want 12/1024", convMB3, queueMB3)
+	}
+}
+
+// TestValidateMemoryCeiling 守 PL-07 的启动校验:显式给出内存预算后,
+// 缓存/队列的最坏情况上界超限必须拒绝启动。
+//
+// 默认值算出来约 70GB,它不是实际分配;真正的价值是在部署阶段把
+// 「queue_batches 调太大」这种配置挡在启动之前。
+func TestValidateMemoryCeiling(t *testing.T) {
+	if err := validateMemoryCeiling(6144, 65536, 0); err != nil {
+		t.Fatalf("limit=0 表示不校验, got %v", err)
+	}
+	if err := validateMemoryCeiling(100, 200, 1024); err != nil {
+		t.Fatalf("总上界 300MB <= 1024MB 应通过, got %v", err)
+	}
+	err := validateMemoryCeiling(6144, 65536, 1024)
+	if err == nil {
+		t.Fatal("总上界 71680MB > 1024MB 必须拒绝启动")
+	}
+	if !strings.Contains(err.Error(), "max_memory_mb") {
+		t.Fatalf("err = %v, want 提到 max_memory_mb", err)
 	}
 }

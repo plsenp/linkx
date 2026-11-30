@@ -14,11 +14,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
-	"os/signal"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/plsenp/linkx/internal/app"
@@ -147,6 +145,14 @@ func run(path string, once bool, mode string) error {
 	if err := cfg.setDefaults(); err != nil {
 		return err
 	}
+	// mode 是枚举,非法值必须报错:原来非法 mode 三个循环都不启动,
+	// 进程静默退出 0 —— 最难排查的一类部署问题。
+	switch mode {
+	case "all", "archive", "export", "gc":
+	default:
+		return fmt.Errorf("非法 -mode=%q(可选 all | archive | export | gc)", mode)
+	}
+
 	// 每个循环各自受自己的开关约束。但显式点名一个没开的循环是配置错误,
 	// 不该静默地什么都不做 —— 那种「进程起来了、日志也正常、就是不干活」
 	// 的部署最难排查。
@@ -156,7 +162,11 @@ func run(path string, once bool, mode string) error {
 	if mode == "gc" && !cfg.gcOn() {
 		return errors.New("gc.enabled=false:GC 循环没有启动(只跑一轮用 -once -mode=gc)")
 	}
-	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// 统一进程骨架:信号只在这里接一次,rootCtx 从它派生。
+	// 常驻模式用 sigCtx 驱动 app.Group 的等待,once 模式也能被 Ctrl-C 打断。
+	sigCtx, stop := app.NotifySignals()
+	defer stop()
+	rootCtx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 
 	rt, log, err := app.InitObs(rootCtx, "linkx-archiver", cfg.Obs)
@@ -227,50 +237,44 @@ func run(path string, once bool, mode string) error {
 	}
 
 	// 三个循环各自在自己的 goroutine 里,互不等待:归档一轮可能跑几十分钟,
-	// 导出任务和 GC 都不该被它堵住。
-	var wg sync.WaitGroup
-	fail := make(chan error, 3)
+	// 导出任务和 GC 都不该被它堵住。计数与关停归一交给 app.Group ——
+	// 手写的 wg + fail 曾把 SIGTERM 的 ctx.Err() 当成故障塞进 fail,
+	// 正常关停变成 exit 1。
+	g := app.NewGroup(3)
 	if (mode == "all" || mode == "archive") && cfg.Archive.Enabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := archiveLoop(rootCtx, writer, time.Duration(cfg.Archive.Interval), log); err != nil {
-				fail <- err
-			}
-		}()
+		g.Go("archive", func() error {
+			return archiveLoop(rootCtx, writer, time.Duration(cfg.Archive.Interval), log)
+		})
 	} else if mode == "all" {
 		log.Warn("archive.enabled=false:归档循环没有启动,只跑导出与 GC")
 	}
 	if mode == "all" || mode == "export" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := exporter.Run(rootCtx, 2*time.Second); err != nil && !errors.Is(err, context.Canceled) {
-				fail <- err
-			}
-		}()
+		g.Go("export", func() error { return exporter.Run(rootCtx, 2*time.Second) })
 	}
-
 	if (mode == "all" || mode == "gc") && cfg.gcOn() {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := gcLoop(rootCtx, collector, time.Duration(cfg.GC.Interval), log); err != nil {
-				fail <- err
-			}
-		}()
+		g.Go("gc", func() error {
+			return gcLoop(rootCtx, collector, time.Duration(cfg.GC.Interval), log)
+		})
 	}
 
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case err := <-fail:
-		cancel()
-		<-done
-		return err
-	case <-done:
-		return nil
+	var runErr error
+	r, ok := g.WaitFirst(sigCtx, nil)
+	if !ok {
+		log.Info("signal received, draining")
+	} else if !app.IsShutdownErr(r.Err) {
+		runErr = fmt.Errorf("subsystem %s exited: %w", r.Name, r.Err)
 	}
+
+	// 关停:取消根 ctx 让三个循环退出。循环返回的 ctx.Err() 属于正常关停,
+	// 由 app.IsShutdownErr 归一 —— 这正是「SIGTERM 退出码 0」的实现。
+	cancel()
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer scancel()
+	if err := g.WaitRest(shutdownCtx); err != nil && runErr == nil {
+		runErr = err
+	}
+	log.Info("archiver stopped")
+	return runErr
 }
 
 func archiveLoop(ctx context.Context, w *archive.Writer, interval time.Duration, log *slog.Logger) error {

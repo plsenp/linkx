@@ -58,10 +58,15 @@ jobs:
           path: linkx
       # gwx 被 go.mod 的 replace 指向 ../gwx。公开仓库直接检出;
       # 私有仓库需要 `token: ${{ secrets.GWX_TOKEN }}`。
-      - name: 检出 gwx(workspace 兄弟依赖)
+      #
+      # ref 锁到具体 commit:不锁的话默认分支上任意一次 push 都会静默改变
+      # linkx 的构建结果,release 不可复现。升级 gwx 时同步改这里与 go.mod
+      # 的注释(理想做法是 gwx 打 tag 后这里用 tag;在 tag 落地前先锁 SHA)。
+      - name: 检出 gwx(workspace 兄弟依赖,锁定 commit)
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/gwx
+          ref: 59333b6faf704bb837eb2f084e61af218d0569b4
           path: gwx
 
       - uses: actions/setup-go@v5

@@ -76,6 +76,27 @@ if want go; then
 	step "go vet"
 	go vet ./...
 
+	step "迁移版本治理(空库全链 + 重复执行幂等)"
+	if [ -n "${PG_TEST_DSN:-}" ] && command -v psql >/dev/null 2>&1; then
+		pg_base="${PG_TEST_DSN%/*}"
+		admin_dsn="${pg_base}/postgres?sslmode=disable"
+		mig_dsn="${pg_base}/linkx_migrate?sslmode=disable"
+		psql "$admin_dsn" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS linkx_migrate"
+		psql "$admin_dsn" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE linkx_migrate"
+		./scripts/migrate.sh "$mig_dsn"
+		# 第二次必须全部跳过:不幂等的迁移(如 0007 的分区子表)会在这里暴露。
+		second=$(./scripts/migrate.sh "$mig_dsn")
+		if ! printf '%s' "$second" | grep -q "applied=0"; then
+			echo "迁移不幂等:第二次执行仍有 apply" >&2
+			printf '%s\n' "$second" >&2
+			exit 1
+		fi
+		psql "$admin_dsn" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE linkx_migrate"
+		echo "迁移:空库全链通过,重复执行幂等"
+	else
+		skip "迁移版本治理(缺 PG_TEST_DSN 或 psql)"
+	fi
+
 	step "go test(无 PG/Redis 时集成测试自动 skip)"
 	go test -race -timeout 10m ./...
 

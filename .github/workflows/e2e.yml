@@ -26,9 +26,11 @@ jobs:
         with:
           path: linkx
       # go.mod 的 replace 指向 ../gwx;私有仓库需 token: ${{ secrets.GWX_TOKEN }}
+      # ref 锁到具体 commit:与 ci.yml 保持一致,避免 e2e 与 CI 用不同版本的 gwx。
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/gwx
+          ref: 59333b6faf704bb837eb2f084e61af218d0569b4
           path: gwx
       - uses: actions/setup-go@v5
         with:

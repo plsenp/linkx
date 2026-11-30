@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -40,7 +41,13 @@ func main() {
 }
 
 type config struct {
-	Listen string `json:"listen"`
+	// Profile 是部署环境:"dev"(默认)或 "prod"。
+	Profile string `json:"profile"`
+	// BehindTLSProxy=true 表示本进程只监听回环/内网,由前面的 TLS 代理
+	// 终止 TLS。media 没有内置 TLS:生产必须显式声明这一前提,否则拒绝
+	// 启动 —— 「忘了配 TLS」和「刻意放在代理后」必须能区分开。
+	BehindTLSProxy bool   `json:"behind_tls_proxy"`
+	Listen         string `json:"listen"`
 
 	// AuthService 与网关的配置段同形、同一个认证服务。客户端对网关和
 	// 媒体服务出示同一个 token —— 认证边界只有一处。
@@ -72,6 +79,16 @@ type config struct {
 }
 
 func (c *config) setDefaults() error {
+	if c.Profile == "" {
+		c.Profile = "dev"
+	}
+	if c.Profile != "dev" && c.Profile != "prod" {
+		return fmt.Errorf("profile 只能是 dev 或 prod,当前 %q", c.Profile)
+	}
+	if c.Profile == "prod" && !c.BehindTLSProxy {
+		return errors.New("profile=prod 要求 behind_tls_proxy=true:" +
+			"media 没有内置 TLS,token 与媒体流必须由前置 TLS 代理终止")
+	}
 	if c.Listen == "" {
 		c.Listen = ":8200"
 	}

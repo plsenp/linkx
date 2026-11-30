@@ -107,10 +107,11 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 ## 跑起来
 
 ```bash
-# 1. 建表。**按文件名升序执行,一个都不能少** —— 0007 起是分区表/冷表/已读,
-# 漏掉它们不会在启动时报错,会在运行时表现为「插入失败」或「功能不可用」。
-# 迁移目前是手写 SQL,没有版本表(见 docs/seq.md 的「运维约束」)。
-for f in migrations/*.sql; do psql "$PG_DSN" -f "$f"; done
+# 1. 建表。用迁移 runner:**按文件名升序执行,已应用的版本记在
+# schema_migrations 里,重复执行自动跳过**。不要手写 for 循环 —— 0007
+# 的分区子表不可重跑(重跑报 relation already exists),而 0007 之后的
+# 文件漏掉不会在启动时报错,只在运行时表现为「插入失败」或「功能不可用」。
+./scripts/migrate.sh "$PG_DSN"
 ```
 
 ### 形态 A:两个进程
@@ -349,6 +350,11 @@ ConvService.AddMember
 - **网关不支持 mTLS,证书也不热更新**。长连接面向公网 App,客户端证书没有可
   分发的方式;服务间身份走 `internal/caller` 的令牌,不走证书。证书轮换靠
   滚动重启——见 `internal/gateway/README.md` 的「TLS」一节。
+  **生产强制**:`profile=prod` 时网关缺 TLS 配置直接拒绝启动;media 没有内置
+  TLS,prod 时必须显式 `behind_tls_proxy=true`(由前置 TLS 代理终止 TLS)。
+  服务间 mTLS 的分期方案:① 先补齐网关↔core/ingress 的 TLS 与证书轮换;
+  ② 再引入 mTLS(证书分发走部署编排,滚动重启轮换);③ 最后把 caller 令牌
+  退化为可选的身份补充。当前令牌仍是服务间唯一身份来源。
 
 
 

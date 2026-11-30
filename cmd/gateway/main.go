@@ -92,7 +92,11 @@ func run(path string) error {
 		return err
 	}
 	if tlsCfg == nil {
-		log.Warn("未启用 TLS:token 会明文过网,只允许用于开发联调")
+		if cfg.Profile == "prod" {
+			return errors.New("profile=prod 要求配置 tls.cert_file 与 tls.key_file:" +
+				"公网 token 与消息不能明文过网(开发联调用 profile=dev 或不填)")
+		}
+		log.Warn("未启用 TLS:token 会明文过网,只允许用于开发联调(生产用 profile=prod 强制)")
 	}
 
 	pres, err := setupPresence(rootCtx, &cfg, log)
@@ -190,7 +194,9 @@ func run(path string) error {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
+		// 子系统先退出:正常关停(ErrServerStopped/context.Canceled)不算故障,
+		// 否则 SIGTERM 会被当成崩溃变成 exit 1。
+		if err != nil && !app.IsShutdownErr(err) {
 			return fmt.Errorf("serve: %w", err)
 		}
 		return nil
@@ -218,7 +224,7 @@ func run(path string) error {
 		log.Warn("graceful shutdown incomplete, forcing close", "err", err)
 	}
 	cancel()
-	if err := <-errCh; err != nil {
+	if err := <-errCh; err != nil && !app.IsShutdownErr(err) {
 		return fmt.Errorf("serve: %w", err)
 	}
 	authed, sent, failed := srv.Stats()
@@ -302,7 +308,14 @@ func setupPresence(ctx context.Context, cfg *config, log *slog.Logger) (gateway.
 // ---- 配置 ----
 
 type config struct {
-	Listen string `json:"listen"`
+	// Profile 是部署环境:"dev"(默认)或 "prod"。
+	//
+	// 它只用于「安全默认值」的取舍,不改变任何业务逻辑:
+	//   - prod 下缺 TLS 配置拒绝启动(token/消息不能明文过网);
+	//   - dev 下缺 TLS 只告警,方便本机联调。
+	// 非法值直接报错,不静默当 dev —— 拼错的 profile 等于静默降级。
+	Profile string `json:"profile"`
+	Listen  string `json:"listen"`
 	// GRPCListen 是 GatewayPushService 的监听地址。它和 Listen 是两个端口:
 	// 长连接端口对外、要扛并发连接,推送端口只服务集群内的 pusher。
 	GRPCListen string `json:"grpc_listen"`
@@ -395,6 +408,12 @@ type config struct {
 }
 
 func (c *config) setDefaults() error {
+	if c.Profile == "" {
+		c.Profile = "dev"
+	}
+	if c.Profile != "dev" && c.Profile != "prod" {
+		return fmt.Errorf("profile 只能是 dev 或 prod,当前 %q", c.Profile)
+	}
 	if err := c.Auth.ValidateInbound(); err != nil {
 		return err
 	}

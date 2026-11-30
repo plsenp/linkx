@@ -56,6 +56,10 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
 )
 
+// gwx 是 workspace 内的兄弟仓库。本地开发用 replace 指向 ../gwx;
+// 发布/CI 用「CI 锁 commit SHA」保证可复现(见 .github/workflows/ci.yml)。
+// 升级 gwx 时:改这里的注释 + ci.yml/e2e.yml 的 ref,并在 release 说明里
+// 记录 gwx 版本;gwx 打 tag 后可改为 require 真实版本并去掉 replace。
 replace github.com/plsenp/gwx => ../gwx
 
 // proto 拆成独立模块后,主模块用本地 replace 引用;发布时改为真实版本号。

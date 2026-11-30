@@ -46,6 +46,31 @@ func (s *Store) LoadMemberView(ctx context.Context, convID string, uid int64) (M
 	return v, nil
 }
 
+// LoadMemberViewWithBan 是群消息校验的合并查询:一次往返同时得到
+// 「会话/成员状态 + 是否封禁」。
+//
+// 调用方(ingress.Rules)必须让封禁判定优先于成员判定 —— 语义与
+// 先调 Banned 再调 LoadMemberView 的两步版本完全一致。
+func (s *Store) LoadMemberViewWithBan(ctx context.Context, convID string, uid, nowMS int64) (MemberView, bool, error) {
+	row, err := s.q.LoadMemberViewWithBan(ctx, convgen.LoadMemberViewWithBanParams{
+		ConvID: convID,
+		Uid:    uid,
+		NowMs:  nowMS,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return MemberView{}, false, ErrConvNotFound
+	}
+	if err != nil {
+		return MemberView{}, false, fmt.Errorf("conv: load member view with ban %s/%d: %w", convID, uid, err)
+	}
+	return MemberView{
+		ConvState:   row.ConvState,
+		MemberState: row.MemberState,
+		MutedUntil:  row.MutedUntil,
+		Role:        row.Role,
+	}, row.Banned, nil
+}
+
 // Banned 判断用户在 nowMS 这个时刻是否处于封禁中。
 // 已过期的记录留着不删作为历史,查询条件带时间,所以不需要清理任务。
 func (s *Store) Banned(ctx context.Context, uid int64, nowMS int64) (bool, error) {

@@ -35,6 +35,7 @@ const (
 	HdrSeq         = kafkawire.HdrSeq
 	HdrTs          = kafkawire.HdrTs
 	HdrRawOffset   = kafkawire.HdrRawOffset
+	HdrDevice      = kafkawire.HdrDevice
 )
 
 // RawRecord 是 raw topic 里一条已解析的记录。Key=conv_id。
@@ -46,6 +47,7 @@ type RawRecord struct {
 	ClientMsgID string
 	Reply       string
 	Kind        string // 消息种类,空=用户消息。sequencer 不解释,只透传
+	Device      string // 发送端设备标识,只透传(不参与定序)
 	Body        []byte
 }
 
@@ -59,6 +61,7 @@ type OutRecord struct {
 	Sender      string
 	ClientMsgID string
 	Kind        string
+	Device      string
 	Body        []byte
 }
 

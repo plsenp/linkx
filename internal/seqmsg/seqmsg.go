@@ -32,6 +32,10 @@ type Message struct {
 	Body      []byte
 	Ts        int64
 	RawOffset int64
+	// Device 是发送端设备标识(如 "ios"/"web"),空=未知。
+	// 它只用于风控/多端策略这类下游判断,不落库(conv_msg 没有 device 列):
+	// 落库会让每条消息多一个几乎不查的列,而需要时从 Kafka header 里拿。
+	Device string
 }
 
 // Parse 从 kafka-seq 的记录里取出消息。
@@ -67,6 +71,8 @@ func Parse(r *kgo.Record) (Message, error) {
 			haveSender = true
 		case kafkawire.HdrKind:
 			m.Kind = string(h.Value)
+		case kafkawire.HdrDevice:
+			m.Device = string(h.Value)
 		case kafkawire.HdrRawOffset:
 			if len(h.Value) == 8 {
 				m.RawOffset = int64(binary.BigEndian.Uint64(h.Value))

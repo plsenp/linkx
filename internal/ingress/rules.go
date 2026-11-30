@@ -24,6 +24,9 @@ type Status interface {
 
 	// Banned 判断用户在该毫秒时刻是否处于封禁中。
 	Banned(ctx context.Context, uid int64, nowMS int64) (bool, error)
+	// LoadMemberViewWithBan 是群聊路径的合并查询:一次往返拿到成员视图
+	// 与封禁状态(语义与 Banned + LoadMemberView 两步一致)。
+	LoadMemberViewWithBan(ctx context.Context, convID string, uid, nowMS int64) (conv.MemberView, bool, error)
 }
 
 // RulesConfig 是 Rules 的依赖。
@@ -66,20 +69,18 @@ func (r *Rules) Validate(ctx context.Context, env Envelope, _ *msgv1.Content) er
 	convID := env.Conv
 	now := r.now().UnixMilli()
 
-	// 1. 全局封禁。与具体会话无关。
-	banned, err := r.st.Banned(ctx, uid, now)
-	if err != nil {
-		return fmt.Errorf("check ban: %w", err)
-	}
-	if banned {
-		return reject(ingressv1.BusiCode_BUSI_CODE_BLOCKED, "user is banned")
-	}
-
-	// 2. 单聊。类型由 conv_id 格式推导,不查库。
+	// 1. 单聊:类型由 conv_id 格式推导,不查库,只需要全局封禁判断。
 	//
 	// 单聊不落表:任何两个用户之间都可以发消息,会话是隐式的。所以这里
 	// 唯一的规则是「你必须是双方之一」。伪造别人的 conv_id 只会让自己被拒。
 	if a, b, ok := conv.ParsePair(convID); ok {
+		banned, err := r.st.Banned(ctx, uid, now)
+		if err != nil {
+			return fmt.Errorf("check ban: %w", err)
+		}
+		if banned {
+			return reject(ingressv1.BusiCode_BUSI_CODE_BLOCKED, "user is banned")
+		}
 		if uid != a && uid != b {
 			return reject(ingressv1.BusiCode_BUSI_CODE_NOT_IN_GROUP,
 				"not a participant of this conversation")
@@ -87,8 +88,16 @@ func (r *Rules) Validate(ctx context.Context, env Envelope, _ *msgv1.Content) er
 		return nil
 	}
 
-	// 3. 群聊。必须查权威状态。
-	v, err := r.st.LoadMemberView(ctx, convID, uid)
+	// 2. 群聊:一次往返同时拿到封禁与成员视图(合并查询,见
+	// LoadMemberViewWithBan)。封禁判定必须先于成员判定 —— 与原来的
+	// 两步版本语义一致。
+	v, banned, err := r.st.LoadMemberViewWithBan(ctx, convID, uid, now)
+	if err != nil && !errors.Is(err, conv.ErrConvNotFound) {
+		return fmt.Errorf("load member view: %w", err)
+	}
+	if banned {
+		return reject(ingressv1.BusiCode_BUSI_CODE_BLOCKED, "user is banned")
+	}
 	if errors.Is(err, conv.ErrConvNotFound) {
 		return reject(ingressv1.BusiCode_BUSI_CODE_CONV_NOT_FOUND, "conversation not found")
 	}

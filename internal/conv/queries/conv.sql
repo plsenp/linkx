@@ -24,6 +24,29 @@ LEFT JOIN conv_member m
        ON m.conv_id = c.conv_id AND m.uid = sqlc.arg(uid)
 WHERE c.conv_id = sqlc.arg(conv_id);
 
+-- name: LoadMemberViewWithBan :one
+-- 群消息校验热路径的合并查询:一次往返同时拿到「会话/成员状态 + 是否封禁」。
+--
+-- 原实现先 IsBanned 再 LoadMemberView 两次串行点查;群消息是最高频的写
+-- 路径,1 万 QPS 就是 2 万点查/s。合并后减半,且封禁语义与 IsBanned 完全
+-- 一致(until_ts=0 永久,> now 临时未到期)。
+--
+-- 单聊路径不走这条:单聊不落 conv 表,只需要封禁判断。
+SELECT
+    c.state                              AS conv_state,
+    COALESCE(m.state, 0)::smallint        AS member_state,
+    COALESCE(m.muted_until, 0)::bigint    AS muted_until,
+    COALESCE(m.role, 0)::smallint         AS role,
+    EXISTS (
+        SELECT 1 FROM user_ban b
+         WHERE b.uid = sqlc.arg(uid)
+           AND (b.until_ts = 0 OR b.until_ts > sqlc.arg(now_ms)::bigint)
+    )                                     AS banned
+FROM conv c
+LEFT JOIN conv_member m
+       ON m.conv_id = c.conv_id AND m.uid = sqlc.arg(uid)
+WHERE c.conv_id = sqlc.arg(conv_id);
+
 -- name: IsBanned :one
 -- 封禁判断放在 SQL 里:until_ts = 0 永久,> now 临时未到期。
 -- 已过期的行留着不删,作为历史,所以这里必须带时间条件。

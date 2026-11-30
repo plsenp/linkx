@@ -17,8 +17,9 @@ type fakeStatus struct {
 	banned  bool
 	banErr  error
 
-	viewCalls int
-	banCalls  int
+	viewCalls  int
+	banCalls   int
+	mergedCalls int
 }
 
 func (f *fakeStatus) LoadMemberView(context.Context, string, int64) (conv.MemberView, error) {
@@ -29,6 +30,19 @@ func (f *fakeStatus) LoadMemberView(context.Context, string, int64) (conv.Member
 func (f *fakeStatus) Banned(context.Context, int64, int64) (bool, error) {
 	f.banCalls++
 	return f.banned, f.banErr
+}
+
+// LoadMemberViewWithBan 是群聊路径的合并查询。banErr 优先于 viewErr:
+// 封禁判定是合并 SQL 的一部分,查询失败就是整条失败。
+func (f *fakeStatus) LoadMemberViewWithBan(context.Context, string, int64, int64) (conv.MemberView, bool, error) {
+	f.mergedCalls++
+	if f.banErr != nil {
+		return conv.MemberView{}, false, f.banErr
+	}
+	if f.viewErr != nil {
+		return conv.MemberView{}, false, f.viewErr
+	}
+	return f.view, f.banned, nil
 }
 
 func fixedNow(t time.Time) func() time.Time { return func() time.Time { return t } }
@@ -176,16 +190,18 @@ func TestRulesPair(t *testing.T) {
 func TestRulesBan(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_000)
 
-	t.Run("banned user is rejected before any conv lookup", func(t *testing.T) {
+	t.Run("ban wins over member checks", func(t *testing.T) {
+		// 合并查询后封禁与成员状态一次拿到,但判定顺序不能变:封禁必须
+		// 优先于「不在群」—— 否则被封禁的人会看到一条误导性的拒绝码。
 		st := &fakeStatus{banned: true, view: conv.MemberView{
-			ConvState: conv.ConvNormal, MemberState: conv.MemberActive,
+			ConvState: conv.ConvNormal, MemberState: 0, // 0 = 没有成员记录(哨兵)
 		}}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
 		wantReject(t, r.Validate(context.Background(), valReq(1001, "g:42"), nil),
 			ingressv1.BusiCode_BUSI_CODE_BLOCKED)
-		if st.viewCalls != 0 {
-			t.Fatalf("conv was queried for a banned user (%d calls); ban is global and should short-circuit", st.viewCalls)
+		if st.mergedCalls != 1 {
+			t.Fatalf("merged query calls = %d, want 1(群消息校验只许一次往返)", st.mergedCalls)
 		}
 	})
 
@@ -206,10 +222,11 @@ func TestRulesStatusFailureIsRetryable(t *testing.T) {
 	boom := errors.New("pg: connection reset")
 
 	t.Run("ban check failure", func(t *testing.T) {
+		// 单聊路径仍是独立的封禁查询;群聊路径由合并查询覆盖(下一个子测试)。
 		st := &fakeStatus{banErr: boom}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 
-		err := r.Validate(context.Background(), valReq(1001, "g:42"), nil)
+		err := r.Validate(context.Background(), valReq(1001, "p:1001:2002"), nil)
 		if err == nil {
 			t.Fatal("want error")
 		}
@@ -222,7 +239,7 @@ func TestRulesStatusFailureIsRetryable(t *testing.T) {
 		}
 	})
 
-	t.Run("member view failure", func(t *testing.T) {
+	t.Run("merged group query failure", func(t *testing.T) {
 		st := &fakeStatus{viewErr: boom}
 		r := NewRules(RulesConfig{Status: st, Now: fixedNow(now)})
 

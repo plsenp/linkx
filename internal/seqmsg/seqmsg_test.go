@@ -29,13 +29,14 @@ func TestParse(t *testing.T) {
 			kgo.RecordHeader{Key: sequencer.HdrSeq, Value: be8(7)},
 			kgo.RecordHeader{Key: sequencer.HdrSender, Value: []byte("1001")},
 			kgo.RecordHeader{Key: sequencer.HdrKind, Value: []byte("conv_event")},
+			kgo.RecordHeader{Key: sequencer.HdrDevice, Value: []byte("ios")},
 			kgo.RecordHeader{Key: sequencer.HdrRawOffset, Value: be8(42)},
 		))
 		if err != nil {
 			t.Fatalf("unexpected: %v", err)
 		}
 		if m.Conv != "g:1" || m.Seq != 7 || m.Sender != 1001 ||
-			m.Kind != "conv_event" || m.RawOffset != 42 {
+			m.Kind != "conv_event" || m.Device != "ios" || m.RawOffset != 42 {
 			t.Fatalf("decoded = %+v", m)
 		}
 		if m.Ts != 1_700_000_000_000 {

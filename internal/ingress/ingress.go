@@ -187,6 +187,10 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 	if m.Kind != "" {
 		headers = append(headers, kgo.RecordHeader{Key: kafkawire.HdrKind, Value: []byte(m.Kind)})
 	}
+	// device 原样带给下游(风控/多端策略);空值不写。
+	if m.Device != "" {
+		headers = append(headers, kgo.RecordHeader{Key: kafkawire.HdrDevice, Value: []byte(m.Device)})
+	}
 
 	rec := &kgo.Record{
 		Key:     []byte(m.Conv),

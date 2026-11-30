@@ -608,6 +608,8 @@ func convert(recs []*kgo.Record) []seq.RawRecord {
 				o.Reply = string(h.Value)
 			case seq.HdrKind:
 				o.Kind = string(h.Value)
+			case seq.HdrDevice:
+				o.Device = string(h.Value)
 			}
 		}
 	}
@@ -644,6 +646,11 @@ func (s *sink) Emit(o seq.OutRecord, done func(error)) {
 	// 空值不写,与 raw 侧的约定一致。
 	if o.Kind != "" {
 		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: seq.HdrKind, Value: []byte(o.Kind)})
+	}
+	// device 同样原样透传:风控/多端策略的下游(分析、审核)从 kafka-seq
+	// 也能拿到设备,不必回头查 raw。
+	if o.Device != "" {
+		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: seq.HdrDevice, Value: []byte(o.Device)})
 	}
 	s.cl.Produce(context.Background(), rec, func(_ *kgo.Record, err error) { done(err) })
 }

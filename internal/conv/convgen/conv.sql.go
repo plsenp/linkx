@@ -317,6 +317,57 @@ func (q *Queries) LoadMemberView(ctx context.Context, arg LoadMemberViewParams) 
 	return i, err
 }
 
+const loadMemberViewWithBan = `-- name: LoadMemberViewWithBan :one
+SELECT
+    c.state                              AS conv_state,
+    COALESCE(m.state, 0)::smallint        AS member_state,
+    COALESCE(m.muted_until, 0)::bigint    AS muted_until,
+    COALESCE(m.role, 0)::smallint         AS role,
+    EXISTS (
+        SELECT 1 FROM user_ban b
+         WHERE b.uid = $1
+           AND (b.until_ts = 0 OR b.until_ts > $2::bigint)
+    )                                     AS banned
+FROM conv c
+LEFT JOIN conv_member m
+       ON m.conv_id = c.conv_id AND m.uid = $1
+WHERE c.conv_id = $3
+`
+
+type LoadMemberViewWithBanParams struct {
+	Uid    int64
+	NowMs  int64
+	ConvID string
+}
+
+type LoadMemberViewWithBanRow struct {
+	ConvState   int16
+	MemberState int16
+	MutedUntil  int64
+	Role        int16
+	Banned      bool
+}
+
+// 群消息校验热路径的合并查询:一次往返同时拿到「会话/成员状态 + 是否封禁」。
+//
+// 原实现先 IsBanned 再 LoadMemberView 两次串行点查;群消息是最高频的写
+// 路径,1 万 QPS 就是 2 万点查/s。合并后减半,且封禁语义与 IsBanned 完全
+// 一致(until_ts=0 永久,> now 临时未到期)。
+//
+// 单聊路径不走这条:单聊不落 conv 表,只需要封禁判断。
+func (q *Queries) LoadMemberViewWithBan(ctx context.Context, arg LoadMemberViewWithBanParams) (LoadMemberViewWithBanRow, error) {
+	row := q.db.QueryRow(ctx, loadMemberViewWithBan, arg.Uid, arg.NowMs, arg.ConvID)
+	var i LoadMemberViewWithBanRow
+	err := row.Scan(
+		&i.ConvState,
+		&i.MemberState,
+		&i.MutedUntil,
+		&i.Role,
+		&i.Banned,
+	)
+	return i, err
+}
+
 const removeMember = `-- name: RemoveMember :execrows
 UPDATE conv_member
 SET state = $1

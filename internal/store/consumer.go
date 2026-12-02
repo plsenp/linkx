@@ -136,7 +136,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 			if tp := msgs[0].TraceParent; tp != "" {
 				ctx = obs.ExtractKafka(ctx, obs.KafkaHeaderCarrier{"traceparent": tp})
 			}
+			insertStart := time.Now()
 			n, skipped, err := insertWithRetry(ctx, c.st.Insert, msgs, c.log)
+			if c.observer != nil {
+				c.observer.Observe("insert", time.Since(insertStart))
+			}
 			if err != nil {
 				// 进程关停:没写完的批不提交,下次启动从检查点重读。
 				return nil

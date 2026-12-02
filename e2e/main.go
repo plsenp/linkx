@@ -71,7 +71,17 @@ func main() {
 	offline := flag.Bool("offline", false, "S3 离线触达:收件人离线时事件出现在 NATS(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
 	bench := flag.Int("bench", 0, "压测基线:发送 N 条单聊消息并统计吞吐/延迟(需要 e2e 环境已起)")
+	benchConns := flag.Int("bench-conns", 0, "并发压测:会话对数量(每对两条连接);0 表示走单连接模式")
+	benchPer := flag.Int("bench-per-conn", 100, "并发压测:每条发送连接的消息数")
+	benchInflight := flag.Int("bench-inflight", 16,
+		"并发压测:每条连接的在途未确认消息上限(0=不限,纯流水线)")
 	flag.Parse()
+	if *benchConns > 0 {
+		if !runBenchConcurrent(*benchConns, *benchPer, *benchInflight) {
+			os.Exit(1)
+		}
+		return
+	}
 	if *bench > 0 {
 		if !runBench(*bench) {
 			os.Exit(1)

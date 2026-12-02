@@ -152,7 +152,7 @@ func (f *fakeOutbox) MarkOutboxDead(_ context.Context, id int64, reason string, 
 
 func (f *fakeOutbox) PruneOutbox(context.Context, int64, int64) (int64, error) { return 0, nil }
 
-func (f *fakeOutbox) PendingOutboxCount(context.Context) (int64, error) { return 0, nil }
+func (f *fakeOutbox) PendingOutboxCount(context.Context) (int64, int64, error) { return 0, 0, nil }
 
 // fakeDeliverer 记录每次投递,并可按调用次数注入失败。
 type fakeDeliverer struct {

@@ -76,6 +76,9 @@ func run(path string) error {
 
 	// 业务计数:用已有 Stats() 回调暴露,不在落库热路径加埋点。
 	wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
+	stopLag := wire.StartKafkaLagReporter(rootCtx, cfg.KafkaBrokers,
+		[]string{cfg.ConsumerGroup}, rt.Metrics(), 15*time.Second, log)
+	defer stopLag()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- cons.Run(rootCtx) }()

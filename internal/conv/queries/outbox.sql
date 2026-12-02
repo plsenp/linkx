@@ -71,7 +71,8 @@ WHERE id = sqlc.arg(id) AND sent_ts = 0 AND dead_ts = 0;
 -- 未投递积压量,供 outbox_pending 指标。全表 count 是 O(表大小),
 -- 但 outbox 只保留短期未投递行(死信与已投递行由 prune 清理),
 -- 规模远小于消息表;relay 每轮查一次,频率由扫描间隔控制。
-SELECT count(*)::bigint AS pending
+SELECT count(*)::bigint                    AS pending,
+       COALESCE(sum(attempts), 0)::bigint  AS attempts
 FROM conv_outbox
 WHERE sent_ts = 0 AND dead_ts = 0;
 

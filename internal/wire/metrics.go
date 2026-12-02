@@ -39,6 +39,8 @@ func RegisterConvMetrics(mx *obs.Metrics, stats func() conv.RelayStats) {
 		func() float64 { return float64(stats().Pending) })
 	mx.CounterFunc("outbox_failed_total", "outbox 投递失败次数(含会重试的失败)。",
 		func() float64 { return float64(stats().Failed) })
+	mx.GaugeFunc("outbox_attempts", "积压 outbox 记录的累计尝试次数(重试压力)。",
+		func() float64 { return float64(stats().Attempts) })
 	mx.CounterFunc("outbox_dead_total",
 		"超过重试上限进入死信的事件数(>0 表示有事件永久丢失,必须告警)。",
 		func() float64 { return float64(stats().Dead) })

@@ -34,8 +34,9 @@ type OutboxStore interface {
 	MarkOutboxFailed(ctx context.Context, id int64, reason string, nextAttemptMS int64) (bool, error)
 	MarkOutboxDead(ctx context.Context, id int64, reason string, deadMS int64) (bool, error)
 	PruneOutbox(ctx context.Context, beforeMS, deadBeforeMS int64) (int64, error)
-	// PendingOutboxCount 返回未投递+未死信的积压量,供 outbox_pending 指标。
-	PendingOutboxCount(ctx context.Context) (int64, error)
+	// PendingOutboxCount 返回未投递+未死信的积压量与尝试次数总和,
+	// 供 outbox_pending / outbox_attempts 指标。
+	PendingOutboxCount(ctx context.Context) (pending, attempts int64, err error)
 }
 
 // RelayConfig 是 outbox relay 的依赖。
@@ -92,9 +93,10 @@ type Relay struct {
 	deadRetain     time.Duration
 	log            *slog.Logger
 
-	dead    atomic.Int64
-	failed  atomic.Int64
-	pending atomic.Int64
+	dead     atomic.Int64
+	failed   atomic.Int64
+	pending  atomic.Int64
+	attempts atomic.Int64
 }
 
 func NewRelay(cfg RelayConfig) *Relay {
@@ -218,8 +220,9 @@ func (r *Relay) DeliverPending(ctx context.Context, convID string) int {
 // 关停路径上不值得为了清空积压而无限循环。
 func (r *Relay) drain(ctx context.Context, shutdown bool) int {
 	// 每轮刷新一次积压 gauge。失败不影响投递,只是这一轮指标不更新。
-	if n, err := r.st.PendingOutboxCount(ctx); err == nil {
+	if n, attempts, err := r.st.PendingOutboxCount(ctx); err == nil {
 		r.pending.Store(n)
+		r.attempts.Store(attempts)
 	} else if ctx.Err() == nil {
 		r.log.Warn("outbox pending count failed", "err", err)
 	}
@@ -350,11 +353,18 @@ type RelayStats struct {
 	Failed int64
 	// Pending 是最近一次扫描看到的未投递记录数(近似值,含退避中的)。
 	Pending int64
+	// Attempts 是积压记录累计尝试次数(重试压力的度量)。
+	Attempts int64
 }
 
 // Stats 返回累计计数,供监控采集。
 func (r *Relay) Stats() RelayStats {
-	return RelayStats{Dead: r.dead.Load(), Failed: r.failed.Load(), Pending: r.pending.Load()}
+	return RelayStats{
+		Dead:     r.dead.Load(),
+		Failed:   r.failed.Load(),
+		Pending:  r.pending.Load(),
+		Attempts: r.attempts.Load(),
+	}
 }
 
 // fail 记录一次失败:未超上限按指数退避安排下一次重试,超限转死信。

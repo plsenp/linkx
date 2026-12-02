@@ -81,8 +81,17 @@ provider(span 是 no-op)。日志始终可用,`obs.logs.level/format` 可调。
 | core / pusher | `linkx_pusher_messages_total`、`_delivered_total`、`_failed_total`、`_offline_total`、`_no_route_total`、`_dead_total`、`_offline_events_total`(离线触达事件数,按收件人计) |
 | gateway | `linkx_gateway_authed_total`、`_sent_total`、`_failed_total` |
 
-**还没埋的**(见 §7):Kafka 消费 lag、outbox 积压、NATS 丢回复。它们的
-现状可以从既有 `Stats()` 日志与 `seq_ckpt`/`conv_outbox` 查询补,后续按需接。
+| core / ingress | `linkx_outbox_pending`、`linkx_outbox_attempts`、`linkx_outbox_failed_total`、`linkx_outbox_dead_total`(outbox relay) |
+| 所有消费进程 | `linkx_kafka_consumer_lag`(分区级,标签 group/topic/partition)、`linkx_kafka_consumer_lag_group`(汇总,告警用) |
+
+**消费 lag** 由 `wire.StartKafkaLagReporter` 后台每 15s 刷新(kadm 查组提交
+位点与分区末端 offset),core 上报 store/pusher/sequencer 三组,独立进程各上报
+自己的组。**outbox 积压**来自 relay 每轮扫描前的 `count(*)`:pending 是量,
+attempts 是重试压力(积压不大但 attempts 持续涨 = 同一批记录反复失败,和
+「单纯消费滞后」是两种问题)。
+
+**还没埋的**(见 §7):NATS 丢回复、端到端推送延迟分布。前者可以从
+`ingress_seq_reply_timeouts_total` 与日志补,后者需要客户端回执采样。
 
 > sequencer 指标来自 `kafkarun.Runner.Stats()`:它是**当前归属分区**的瞬时
 > 视图(分区迁移后新 owner 从自己的检查点继续),不是进程生命周期累计。
@@ -194,6 +203,34 @@ gRPC 拦截器在**失败**时自动打一条 `grpc failed` 日志,带
 | 日志没有 trace_id | 该行是否用 `obs.From(ctx)` / `InfoContext`;没有 ctx 的启动日志本来就没有 |
 
 ---
+
+### 2.5 告警规则(起步版)
+
+```yaml
+groups:
+  - name: linkx
+    rules:
+      - alert: KafkaConsumerLagHigh
+        expr: linkx_kafka_consumer_lag_group > 50000
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.group }} 消费滞后 {{ $value }} 条" }
+      - alert: OutboxBacklog
+        expr: linkx_outbox_pending > 10000
+        for: 10m
+        labels: { severity: warning }
+      - alert: OutboxDeadLetter
+        expr: increase(linkx_outbox_dead_total[5m]) > 0
+        labels: { severity: critical }
+        annotations: { summary: "outbox 有事件进入死信,数据可能缺失" }
+      - alert: StorePermanentErrors
+        expr: increase(linkx_store_insert_permanent_errors_total[5m]) > 0
+        labels: { severity: critical }
+      - alert: GatewayPushFailures
+        expr: rate(linkx_gateway_push_slow_failed_total[5m]) > 10
+        for: 5m
+        labels: { severity: warning }
+```
 
 ## 7. 已知边界(后续)
 

@@ -547,13 +547,17 @@ func (s *Store) LoadUnsentOutboxByConv(ctx context.Context, convID string, batch
 	return out, nil
 }
 
-// PendingOutboxCount 返回未投递+未死信的积压量,供 outbox_pending 指标。
-func (s *Store) PendingOutboxCount(ctx context.Context) (int64, error) {
-	n, err := s.q.CountUnsentOutbox(ctx)
+// PendingOutboxCount 返回未投递+未死信的积压量与尝试次数总和,
+// 供 outbox_pending / outbox_attempts 指标。
+//
+// attempts 总和是「重试压力」:积压量不大但 attempts 一直涨,说明同一批
+// 记录在反复失败(下游不健康),与「单纯消费滞后」是两种问题。
+func (s *Store) PendingOutboxCount(ctx context.Context) (pending, attempts int64, err error) {
+	row, err := s.q.CountUnsentOutbox(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("conv: count pending outbox: %w", err)
+		return 0, 0, fmt.Errorf("conv: count pending outbox: %w", err)
 	}
-	return n, nil
+	return row.Pending, row.Attempts, nil
 }
 
 // MarkOutboxSent 标记投递成功,并记下拿到 seq。返回 false 表示它已经被别的实例标记过。

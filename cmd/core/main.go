@@ -150,6 +150,11 @@ func run(path string) error {
 		wire.RegisterStoreMetrics(rt.Metrics(), cons.Stats)
 		wire.RegisterIngressMetrics(rt.Metrics(), entry.IngressStats)
 		wire.RegisterConvMetrics(rt.Metrics(), entry.RelayStats)
+		// 三组 lag:core 内嵌 store/pusher,sequencer 是独立组。
+		stopLag := wire.StartKafkaLagReporter(rootCtx, cfg.Kafka.Brokers,
+			[]string{cfg.storeGroup(), cfg.pusherGroup(), cfg.Kafka.ConsumerGroup},
+			rt.Metrics(), 15*time.Second, log)
+		defer stopLag()
 	} else {
 		log.Warn("store 已关闭:kafka-seq 不会有消费者,消息历史不会落库")
 	}

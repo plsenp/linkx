@@ -98,6 +98,9 @@ func run(path string) error {
 		return err
 	}
 	defer pr.Close()
+	stopLag := wire.StartKafkaLagReporter(rootCtx, cfg.KafkaBrokers,
+		[]string{cfg.ConsumerGroup}, rt.Metrics(), 15*time.Second, log)
+	defer stopLag()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- pr.Consumer.Run(rootCtx) }()

@@ -10,19 +10,25 @@ import (
 )
 
 const countUnsentOutbox = `-- name: CountUnsentOutbox :one
-SELECT count(*)::bigint AS pending
+SELECT count(*)::bigint                    AS pending,
+       COALESCE(sum(attempts), 0)::bigint  AS attempts
 FROM conv_outbox
 WHERE sent_ts = 0 AND dead_ts = 0
 `
 
+type CountUnsentOutboxRow struct {
+	Pending  int64
+	Attempts int64
+}
+
 // 未投递积压量,供 outbox_pending 指标。全表 count 是 O(表大小),
 // 但 outbox 只保留短期未投递行(死信与已投递行由 prune 清理),
 // 规模远小于消息表;relay 每轮查一次,频率由扫描间隔控制。
-func (q *Queries) CountUnsentOutbox(ctx context.Context) (int64, error) {
+func (q *Queries) CountUnsentOutbox(ctx context.Context) (CountUnsentOutboxRow, error) {
 	row := q.db.QueryRow(ctx, countUnsentOutbox)
-	var pending int64
-	err := row.Scan(&pending)
-	return pending, err
+	var i CountUnsentOutboxRow
+	err := row.Scan(&i.Pending, &i.Attempts)
+	return i, err
 }
 
 const insertOutbox = `-- name: InsertOutbox :one

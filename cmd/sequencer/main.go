@@ -85,6 +85,9 @@ func run(path string) error {
 
 	// sequencer 业务指标。与 cmd/core 内嵌版本共用一份注册代码。
 	seqrun.RegisterSequencerMetrics(rt.Metrics(), runner.Stats)
+	stopLag := wire.StartKafkaLagReporter(rootCtx, cfg.Kafka.Brokers,
+		[]string{cfg.Kafka.ConsumerGroup}, rt.Metrics(), 15*time.Second, log)
+	defer stopLag()
 
 	// worker 放弃分区后 Run 不会因此返回(其余分区还在跑),必须靠这个钩子
 	// 把进程带下去。default 分支丢弃后续错误:进程已经在退了,原因记第一条。

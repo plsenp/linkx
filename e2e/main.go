@@ -70,7 +70,14 @@ func main() {
 	s1 := flag.Bool("s1", false, "S1 客户端能力:群资料/成员列表/用户资料(先 reset.sh)")
 	offline := flag.Bool("offline", false, "S3 离线触达:收件人离线时事件出现在 NATS(先 reset.sh)")
 	pgDSN := flag.String("pg", "", "PG 连接串,-archive 用")
+	bench := flag.Int("bench", 0, "压测基线:发送 N 条单聊消息并统计吞吐/延迟(需要 e2e 环境已起)")
 	flag.Parse()
+	if *bench > 0 {
+		if !runBench(*bench) {
+			os.Exit(1)
+		}
+		return
+	}
 	if *hold > 0 {
 		holdConn(*hold)
 		return

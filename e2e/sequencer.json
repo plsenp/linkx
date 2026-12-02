@@ -14,7 +14,7 @@
   "sequencer": {
     "dedup_window": "5m",
     "snapshot_interval": "4s",
-    "shutdown_timeout": "10s",
+    "shutdown_timeout": "20s",
     "persist_timeout": "15s",
     "max_convs": 1048576,
     "queue_batches": 256

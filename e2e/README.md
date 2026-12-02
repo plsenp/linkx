@@ -57,6 +57,11 @@ go build -o bin/archiver  ../cmd/archiver
 
 # 5. 跑(两种形态都是这 52 条)
 ./bin/e2e
+
+# 6.(可选)端到端压测基线:单连接串行发送 N 条单聊消息,
+#    输出吞吐与 send ack / push 的延迟分位数。口径与基线数字见
+#    docs/bench.md —— 注意它测的是单用户视角,不是系统吞吐上限。
+./bin/e2e -bench 1000
 ```
 
 `reset.sh` 不带 `--keep` 时会先 `killall` core / gateway / ingress / sequencer /

@@ -45,6 +45,8 @@ type Config struct {
 	// 调用方应当重发同一个 cmid,命中去重拿回原 seq。
 	ReplyTimeout time.Duration
 	Logger       *slog.Logger
+	// Observer 观测 Send 内部阶段(produce / reply);nil = 关闭。
+	Observer StageObserver
 	// NATSName 是这条 NATS 连接的名字。NATS 侧按它归因到进程。
 	// 空值用 "linkx-ingress"(原实现写死 "linkx-gateway",ingress 进程在
 	// NATS 侧被误认成网关)。
@@ -57,6 +59,7 @@ type Ingress struct {
 	sub      *nats.Subscription
 	prefix   string
 	replyTmo time.Duration
+	observer StageObserver // nil = 不观测
 	log      *slog.Logger
 
 	mu      sync.Mutex
@@ -118,6 +121,7 @@ func New(cfg Config) (*Ingress, error) {
 		prod:     prod,
 		prefix:   nats.NewInbox(),
 		replyTmo: cfg.ReplyTimeout,
+		observer: cfg.Observer,
 		log:      cfg.Logger,
 		waiters:  make(map[string]chan deliver.Result),
 		natsDown: &atomic.Bool{},
@@ -211,8 +215,12 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 		Value:   m.Body,
 		Headers: headers,
 	}
+	produceStart := time.Now()
 	if err := i.prod.ProduceSync(ctx, rec).FirstErr(); err != nil {
 		return deliver.Result{}, fmt.Errorf("ingress: produce: %w", err)
+	}
+	if i.observer != nil {
+		i.observer.Observe("produce", time.Since(produceStart))
 	}
 
 	// produce 与等回复分开计时:produce 有 broker 的 RecordDeliveryTimeout,
@@ -220,7 +228,11 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 	// NATS 丢了回复,此时不能无限等下去(否则一个丢回复就永久阻塞调用方)。
 	rctx, cancel := context.WithTimeout(ctx, i.replyTmo)
 	defer cancel()
+	replyStart := time.Now()
 	r, err := i.awaitReply(rctx, ch)
+	if i.observer != nil {
+		i.observer.Observe("reply", time.Since(replyStart))
+	}
 	if err != nil {
 		// 区分「调用方取消」与「等回复超时」:前者是关停/调用方放弃,
 		// 后者是要让调用方知道「消息可能已进 raw,重发要带同一个 cmid」。
@@ -236,6 +248,11 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 // ErrNATSDisconnected 表示 NATS 当前不可用:回复通道断了,Send 在 produce
 // 之前快速失败。它被标记为「确定未写」(deliver.NotWritten),重发安全。
 var ErrNATSDisconnected = errors.New("ingress: nats disconnected")
+
+// StageObserver 观测 Send 内部阶段耗时。接口放本包,不让埋点引入指标依赖。
+type StageObserver interface {
+	Observe(stage string, d time.Duration)
+}
 
 // Stats 返回等 seq 超时累计次数与 NATS 连接状态,供监控采集。
 func (i *Ingress) Stats() (seqTimeouts int64, natsUp bool) {

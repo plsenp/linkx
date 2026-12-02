@@ -22,13 +22,21 @@ type ConsumerConfig struct {
 	// 互相抢分区:store 拿到一半、sequencer 拿到另一半,两边都缺数据。
 	Group  string
 	Logger *slog.Logger
+	// Observer 观测落库阶段耗时;nil = 关闭。
+	Observer StageObserver
+}
+
+// StageObserver 观测落库阶段耗时。接口放本包,不让埋点引入指标依赖。
+type StageObserver interface {
+	Observe(stage string, d time.Duration)
 }
 
 // Consumer 把 kafka-seq 的记录落进 conv_msg。
 type Consumer struct {
-	cl  *kgo.Client
-	st  *Store
-	log *slog.Logger
+	cl       *kgo.Client
+	st       *Store
+	observer StageObserver
+	log      *slog.Logger
 
 	stored     atomic.Int64
 	duplicates atomic.Int64
@@ -64,7 +72,7 @@ func NewConsumer(cfg ConsumerConfig, st *Store) (*Consumer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: new consumer: %w", err)
 	}
-	return &Consumer{cl: cl, st: st, log: cfg.Logger}, nil
+	return &Consumer{cl: cl, st: st, observer: cfg.Observer, log: cfg.Logger}, nil
 }
 
 // Stats 是消费计数。

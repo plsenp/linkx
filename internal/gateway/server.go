@@ -59,6 +59,8 @@ type Config struct {
 	MaxAuthed       int
 	MaxAuthedPerUID int
 	MaxAuthedPerIP  int
+	// Observer 观测上行帧处理的阶段耗时(send/revoke/total);nil = 关闭。
+	Observer StageObserver
 	// TLS 非 nil 时**整条监听链路强制 TLS**:监听器被 tls.NewListener 包装,
 	// 解密后的字节流才交给 mux 做帧/WS 分流。所以配了它之后客户端只能用
 	// tls:// 或 wss://,明文连接在握手阶段就失败 —— 这正是生产要的:
@@ -78,7 +80,7 @@ type Config struct {
 	// 分钟级的 keepalive 对「用户手机进电梯」这种场景还是太长。
 	// gwx 的 reaper 只覆盖认证前窗口,已认证连接靠 std.WithIdleTimeout。
 	IdleTimeout time.Duration
-	Logger              *slog.Logger
+	Logger      *slog.Logger
 }
 
 // defaultMaxPayload 是单帧 payload 的默认上限,也是 codec 与下行推送服务
@@ -181,6 +183,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		MaxAuthed:       cfg.MaxAuthed,
 		MaxAuthedPerUID: cfg.MaxAuthedPerUID,
 		MaxAuthedPerIP:  cfg.MaxAuthedPerIP,
+		Observer:        cfg.Observer,
 		Logger:          cfg.Logger,
 	})
 

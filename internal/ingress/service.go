@@ -97,7 +97,9 @@ type ServiceConfig struct {
 	AdminRevokePolicy AdminRevokePolicy
 	// CardUpdatePolicy 判定卡片状态更新能不能发生;nil 表示不校验(本地联调)。
 	CardUpdatePolicy CardUpdatePolicy
-	SendTimeout       time.Duration // 等 seq 的上限,默认 5s
+	SendTimeout      time.Duration // 等 seq 的上限,默认 5s
+	// Observer 观测 deliver 阶段(send / total);nil = 关闭。
+	Observer StageObserver
 	// MaxBodyBytes 是单条消息正文的硬上限,默认 60KB。网关的长连接帧上限
 	// 是 64KB,而 gRPC 入口(SendAsService / UpdateCardState)默认能收 4MB ——
 	// 不在这里拦,就能写进一条「永远推不出去、翻页也拿不到」的消息。
@@ -112,14 +114,15 @@ type ServiceConfig struct {
 type Service struct {
 	ingressv1.UnimplementedIngressServiceServer
 
-	d       Deliverer
-	v       Validator
-	rp      RevokePolicy
-	arp     AdminRevokePolicy
-	cup     CardUpdatePolicy
-	timeout time.Duration
-	maxBody int
-	log     *slog.Logger
+	d        Deliverer
+	v        Validator
+	rp       RevokePolicy
+	arp      AdminRevokePolicy
+	cup      CardUpdatePolicy
+	timeout  time.Duration
+	maxBody  int
+	observer StageObserver // nil = 不观测
+	log      *slog.Logger
 }
 
 func NewService(cfg ServiceConfig) *Service {
@@ -390,9 +393,17 @@ func (s *Service) deliver(ctx context.Context, m deliver.Outbound) (*ingressv1.S
 			"body too large: %d bytes, limit %d", len(m.Body), s.maxBody)
 	}
 
+	start := time.Now()
+	if s.observer != nil {
+		defer func() { s.observer.Observe("total", time.Since(start)) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	sendStart := time.Now()
 	res, err := s.d.Send(ctx, m)
+	if s.observer != nil {
+		s.observer.Observe("send", time.Since(sendStart))
+	}
 	if err != nil {
 		// 错误语义二分,决定网关是「回可重试错误并保持连接」还是「断连」:
 		//   - 确定未写(NotWritten,如 NATS 断连的 fail-fast):FailedPrecondition,

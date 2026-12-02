@@ -63,6 +63,7 @@ func run(path string) error {
 
 	// 装配与 cmd/core 内嵌版本共用 wire 的一份实现。
 	cons, err := wire.NewStoreConsumer(wire.StoreConsumerConfig{
+		Metrics: rt.Metrics(),
 		Brokers: cfg.KafkaBrokers,
 		Topic:   cfg.SeqTopic,
 		Group:   cfg.ConsumerGroup,

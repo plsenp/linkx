@@ -21,7 +21,7 @@ import (
 //
 // DeliveryTimeout 故意不在这里:它由 kafkarun 的 producer 决定,worker 侧会
 // 从这里推导去重窗口下界(见 kafkarun.NewRunner)。
-func workerConfig(s wire.SequencerTuning, log *slog.Logger) seq.Config {
+func workerConfig(s wire.SequencerTuning, log *slog.Logger, stages seq.StageObserver) seq.Config {
 	return seq.Config{
 		DedupWindow:       s.DedupWindow.Std(),
 		SnapshotInterval:  s.SnapshotInterval.Std(),
@@ -32,6 +32,7 @@ func workerConfig(s wire.SequencerTuning, log *slog.Logger) seq.Config {
 		QueueMaxBytes:     s.QueueMaxBytes,
 		MaxPendingEntries: s.MaxPendingEntries,
 		EventDedupRetain:  s.EventDedupRetain.Std(),
+		Observer:          stages,
 		Logger:            log,
 	}
 }
@@ -42,6 +43,7 @@ func workerConfig(s wire.SequencerTuning, log *slog.Logger) seq.Config {
 func NewRunner(
 	k wire.Kafka,
 	t wire.SequencerTuning,
+	stages seq.StageObserver,
 	sessionTimeout time.Duration,
 	st seq.Store,
 	rep seq.Replier,
@@ -64,7 +66,7 @@ func NewRunner(
 		SeqTopic:       k.SeqTopic,
 		Partitions:     k.PartitionCount,
 		SessionTimeout: sessionTimeout,
-		Worker:         workerConfig(t, log),
+		Worker:         workerConfig(t, log, stages),
 	}, st, rep, log)
 	if err != nil {
 		return nil, err

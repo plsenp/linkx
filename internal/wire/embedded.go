@@ -36,6 +36,8 @@ type StoreConsumerConfig struct {
 	Group  string
 	Store  *store.Store
 	Logger *slog.Logger
+	// Metrics 非 nil 时注册 store_stage_seconds(落库耗时)。
+	Metrics *obs.Metrics
 }
 
 // NewStoreConsumer 装配落库消费者。cmd/core(内嵌)与 cmd/store(独立)共用。
@@ -43,11 +45,17 @@ func NewStoreConsumer(cfg StoreConsumerConfig) (*store.Consumer, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("wire: store consumer 需要 store.Store")
 	}
+	var stages store.StageObserver
+	if cfg.Metrics != nil {
+		stages = StageMetrics(cfg.Metrics, "store_stage_seconds",
+			"store 落库阶段耗时(insert)。")
+	}
 	return store.NewConsumer(store.ConsumerConfig{
-		Brokers: cfg.Brokers,
-		Topic:   cfg.Topic,
-		Group:   cfg.Group,
-		Logger:  cfg.Logger,
+		Brokers:  cfg.Brokers,
+		Topic:    cfg.Topic,
+		Group:    cfg.Group,
+		Observer: stages,
+		Logger:   cfg.Logger,
 	}, cfg.Store)
 }
 

@@ -101,6 +101,12 @@ type Exports interface {
 }
 
 // HandlerConfig 是 Handler 的依赖。
+// StageObserver 观测上行帧处理的阶段耗时。接口放本包,不让埋点引入指标依赖。
+// 阶段:send/revoke(下游 RPC)、total(单帧处理)。
+type StageObserver interface {
+	Observe(stage string, d time.Duration)
+}
+
 type HandlerConfig struct {
 	Auth   Authenticator
 	Sender Sender
@@ -143,7 +149,9 @@ type HandlerConfig struct {
 	// MaxAuthedPerIP 是每个来源 IP 的已认证连接上限,0 = 不限。
 	// 注意 L4 代理是否保留源 IP 会改变这个值的实际含义。
 	MaxAuthedPerIP int
-	Logger          *slog.Logger
+	// Observer 观测上行 Send/Revoke 的阶段耗时;nil = 关闭。
+	Observer StageObserver
+	Logger   *slog.Logger
 }
 
 // Handler 实现 gwx.Handler 的上行链路。
@@ -186,6 +194,7 @@ type Handler struct {
 	// 驱逐如果只发生在日志里,容量问题会表现为「用户说消息没收到」。
 	idleClosed     atomic.Int64
 	slowPushFailed atomic.Int64
+	observer       StageObserver
 }
 
 // NewHandler 构造 Handler。ctx 应当在整个进程生命周期内有效:它被取消时,
@@ -225,6 +234,7 @@ func NewHandler(ctx context.Context, cfg HandlerConfig) *Handler {
 		histTmo:         cfg.HistoryTimeout,
 		convTmo:         cfg.ConvTimeout,
 		maxFrame:        cfg.MaxPayload,
+		observer:        cfg.Observer,
 		log:             cfg.Logger,
 		maxAuthed:       cfg.MaxAuthed,
 		maxAuthedPerUID: cfg.MaxAuthedPerUID,
@@ -460,8 +470,13 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 		return nil
 	}
 
+	start := time.Now()
+	if h.observer != nil {
+		defer func() { h.observer.Observe("total", time.Since(start)) }()
+	}
 	ctx, cancel := context.WithTimeout(h.ctx, h.timeout)
 	defer cancel()
+	sendStart := time.Now()
 	res, err := h.sender.Send(ctx, Outbound{
 		Conv:   req.Conv,
 		Sender: strconv.FormatInt(c.UID(), 10),
@@ -469,6 +484,9 @@ func (h *Handler) handleSend(c gwx.Conn, f *gwx.Frame) error {
 		Cmid:   req.Cmid,
 		Body:   req.Body,
 	})
+	if h.observer != nil {
+		h.observer.Observe("send", time.Since(sendStart))
+	}
 	if err != nil {
 		h.failed.Add(1)
 		// 错误语义二分,决定「保持连接」还是「断连」:
@@ -534,8 +552,13 @@ func (h *Handler) handleRevoke(c gwx.Conn, f *gwx.Frame) error {
 		return nil
 	}
 
+	start := time.Now()
+	if h.observer != nil {
+		defer func() { h.observer.Observe("total", time.Since(start)) }()
+	}
 	ctx, cancel := context.WithTimeout(h.ctx, h.timeout)
 	defer cancel()
+	revokeStart := time.Now()
 	res, err := h.revoker.Revoke(ctx, Revoke{
 		Conv:   req.Conv,
 		Sender: strconv.FormatInt(c.UID(), 10),
@@ -544,6 +567,9 @@ func (h *Handler) handleRevoke(c gwx.Conn, f *gwx.Frame) error {
 		// 客户端只提供目标。归属、窗口、正文全在下游判定与构造。
 		TargetSeq: req.TargetSeq,
 	})
+	if h.observer != nil {
+		h.observer.Observe("revoke", time.Since(revokeStart))
+	}
 	if err != nil {
 		h.failed.Add(1)
 		// 含「目标还没落库」:退避后原样重发是安全的,所以用 TIMEOUT

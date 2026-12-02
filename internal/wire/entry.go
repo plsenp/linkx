@@ -103,11 +103,21 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 
 	// ---- ingress:写 raw + 等 seq。Kafka 与 NATS 连接在这里建立, ----
 	// ---- IngressService、ConvService 的 relay 共用这一个实例。    ----
+	// 入口服务的阶段观测:produce(写 raw) / reply(等 seq) / send /
+	// total。同一个指标,stage 标签区分两层的视角。
+	var ingressStages StageObserver
+	if cfg.Obs != nil {
+		if mx := cfg.Obs.Metrics(); mx != nil {
+			ingressStages = StageMetrics(mx, "ingress_stage_seconds",
+				"入口服务各阶段耗时(produce/reply/send/total)。")
+		}
+	}
 	e.ing, err = ingress.New(ingress.Config{
-		Brokers: cfg.Kafka.Brokers,
-		Topic:   cfg.Kafka.RawTopic,
-		NATSURL: cfg.NATSURL,
-		Logger:  log,
+		Brokers:  cfg.Kafka.Brokers,
+		Topic:    cfg.Kafka.RawTopic,
+		NATSURL:  cfg.NATSURL,
+		Observer: ingressStages,
+		Logger:   log,
 	})
 	if err != nil {
 		return nil, err
@@ -169,6 +179,7 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		AdminRevokePolicy: adminRevoke,
 		CardUpdatePolicy:  cardUpdatePolicy,
 		SendTimeout:       cfg.SendTimeout,
+		Observer:          ingressStages,
 		Logger:            log,
 	}))
 

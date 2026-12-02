@@ -92,7 +92,10 @@ func run(path string) error {
 	defer func() { _ = entry.Close() }()
 
 	// ---- sequencer:每个 raw 分区一个 worker ----
-	runner, err := seqrun.NewRunner(cfg.Kafka, cfg.Sequencer, cfg.SessionTimeout.Std(),
+	runner, err := seqrun.NewRunner(cfg.Kafka, cfg.Sequencer,
+		wire.StageMetrics(rt.Metrics(), "sequencer_stage_seconds",
+			"定序引擎各阶段耗时(prefetch/process/snapshot/total)。"),
+		cfg.SessionTimeout.Std(),
 		pgstore.New(pool), natsreply.New(nc), log)
 	if err != nil {
 		return err
@@ -132,6 +135,7 @@ func run(path string) error {
 	if storeOn {
 		// 装配与 cmd/store(形态 B)共用 wire 的一份实现。
 		cons, err := wire.NewStoreConsumer(wire.StoreConsumerConfig{
+			Metrics: rt.Metrics(),
 			Brokers: cfg.Kafka.Brokers,
 			Topic:   cfg.Kafka.SeqTopic,
 			Group:   cfg.storeGroup(),

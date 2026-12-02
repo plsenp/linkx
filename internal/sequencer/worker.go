@@ -14,6 +14,13 @@ import (
 // kgo.RecordDeliveryTimeout 配对使用。见 Config.DedupWindow 的下界约束。
 const DefaultDeliveryTimeout = 30 * time.Second
 
+// StageObserver 观测定序处理的阶段耗时。接口放本包,不让埋点引入指标依赖。
+// 阶段:prefetch(只读查询)、process(emit 到 kafka-seq)、snapshot(快照落库)、
+// total(整批处理)。
+type StageObserver interface {
+	Observe(stage string, d time.Duration)
+}
+
 type Config struct {
 	Partition        int32
 	DedupWindow      time.Duration // 默认 5m;下界见 setDefaults
@@ -34,6 +41,8 @@ type Config struct {
 	// 吃光内存。达到上限后 Worker 停止消费、等待快照成功,把背压经 dispatch
 	// 队列传回 Kafka —— 内存有界,进程不会 OOM。
 	MaxPendingEntries int
+	// Observer 观测批处理阶段(prefetch/process/total)与快照耗时;nil = 关闭。
+	Observer StageObserver
 	// EventDedupRetain 是非用户记录持久去重表的保留期,默认 7 天。
 	//
 	// 它必须大于 outbox 的重试地平线(conv_outbox 的 Retain 默认 24h):
@@ -177,6 +186,7 @@ type Worker struct {
 	pendingEntries atomic.Int64
 	backpressure   atomic.Int64
 	queueBytes     atomic.Int64
+	observer       StageObserver
 
 	// ---- 受 mu 保护 ----
 	mu        sync.Mutex
@@ -197,6 +207,7 @@ func NewWorker(cfg Config, claim Claim, st Store, sink Sink, rep Replier) *Worke
 	cfg.setDefaults()
 	w := &Worker{
 		cfg:          cfg,
+		observer:     cfg.Observer,
 		log:          cfg.Logger.With("partition", cfg.Partition, "epoch", claim.Epoch),
 		st:           st,
 		sink:         sink,
@@ -440,12 +451,21 @@ func (w *Worker) loadDedup(ctx context.Context) error {
 }
 
 func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
+	start := time.Now()
+	if w.observer != nil {
+		defer func() { w.observer.Observe("total", time.Since(start)) }()
+	}
 	if err := w.failure(); err != nil {
 		return err
 	}
+	prefetchStart := time.Now()
 	if err := w.prefetch(ctx, batch); err != nil {
 		return err
 	}
+	if w.observer != nil {
+		w.observer.Observe("prefetch", time.Since(prefetchStart))
+	}
+	processStart := time.Now()
 	for i := range batch {
 		// produce 失败后必须停止 emit 本批剩余记录。否则这些 (conv, seq) 会被写进
 		// kafka-seq,而 Worker 随即退出、检查点回退,重放时再写一遍 —— 净效果是
@@ -471,6 +491,9 @@ func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 		if err := w.process(r); err != nil {
 			return err
 		}
+	}
+	if w.observer != nil {
+		w.observer.Observe("process", time.Since(processStart))
 	}
 	w.mu.Lock()
 	w.dedup.evict(w.nextTs - w.windowMs)
@@ -715,7 +738,11 @@ func (w *Worker) trySnapshot(ctx context.Context) error {
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.PersistTimeout)
 	go func() {
 		defer cancel()
+		snapStart := time.Now()
 		err := w.st.Snapshot(pctx, snap)
+		if w.observer != nil {
+			w.observer.Observe("snapshot", time.Since(snapStart))
+		}
 		w.persistDone <- persistResult{p: p, err: err} // 容量 1 且同时只有一个在途
 	}()
 	return nil

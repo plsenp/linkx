@@ -63,6 +63,23 @@ type Config struct {
 	// 打满约 10MB —— 与「一台网关承载十万连接」量级对齐。
 	CacheSize int
 
+	// NegativeTTL 是「确定性拒绝」的负缓存时长,默认 5s。
+	//
+	// 只缓存 isRejection 判定的答案(Unauthenticated/PermissionDenied/
+	// InvalidArgument):这类 token 不会被上游「改判」为有效,缓存是安全的。
+	// 它挡的是重连风暴里同一个坏 token 反复打上游;5s 足够短,即使上游
+	// 临时误判也只影响 5 秒。
+	NegativeTTL time.Duration
+
+	// BreakerThreshold 是熔断阈值:连续多少次暂时性失败后进入冷却,默认 5。
+	// BreakerCooldown 是冷却时长,默认 2s。
+	//
+	// 上游挂起(不是拒连)时每次 stale 命中都要等满 Timeout;没有熔断时
+	// 重连风暴会把认证吞吐钉在「并发数 / Timeout」。冷却期内直接走 stale,
+	// 不再逐次等上游。
+	BreakerThreshold int
+	BreakerCooldown  time.Duration
+
 	// MaxInflight 是同时进行的上游调用上限,默认 256。超出时等待,
 	// 等待受调用方 ctx 约束。
 	MaxInflight int
@@ -85,6 +102,15 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxInflight <= 0 {
 		c.MaxInflight = 256
+	}
+	if c.NegativeTTL <= 0 {
+		c.NegativeTTL = 5 * time.Second
+	}
+	if c.BreakerThreshold <= 0 {
+		c.BreakerThreshold = 5
+	}
+	if c.BreakerCooldown <= 0 {
+		c.BreakerCooldown = 2 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -117,6 +143,10 @@ type Client struct {
 	stales   atomic.Int64
 	upstream atomic.Int64
 	rejected atomic.Int64
+	// negative 是负缓存命中数;breakerFailures/breakerUntil 实现熔断。
+	negative        atomic.Int64
+	breakerFailures atomic.Int64
+	breakerUntil    atomic.Int64 // unixnano;0 = 关闭
 }
 
 type entry struct {
@@ -178,10 +208,25 @@ func (c *Client) Authenticate(ctx context.Context, token, device string) (int64,
 	key := sha256.Sum256([]byte(token))
 
 	if uid, fresh, ok := c.get(key); ok && fresh {
+		if uid == 0 {
+			// 负缓存:上游明确判过无效的 token,不必再问一次。
+			c.negative.Add(1)
+			return 0, gateway.ErrAuthFailed
+		}
 		c.hits.Add(1)
 		return uid, nil
 	}
 	c.misses.Add(1)
+
+	// 熔断打开时直接走 stale,不回源 —— 这是「上游挂起」场景的关键:
+	// 每次回源都要等满 Timeout,重连风暴会把认证吞吐钉死。冷却期本身就是
+	// 用几次失败换来的「别再试了」的结论。
+	if c.breakerOpen() {
+		if uid, _, ok := c.get(key); ok && uid > 0 {
+			c.stales.Add(1)
+			return uid, nil
+		}
+	}
 
 	// 单飞的 context 不能直接用调用方的:第一个调用者因为客户端断开而取消时,
 	// 其他等待者会一起拿到 context.Canceled —— 表现为「别人的连接被我的
@@ -203,13 +248,28 @@ func (c *Client) Authenticate(ctx context.Context, token, device string) (int64,
 		// 上游调用可能覆盖多个等待者,删掉能让下一次直接回源而不是再兜一次。
 		if isRejection(err) {
 			c.remove(key)
+			// 负缓存:确定性拒绝写一个短 TTL 的 uid=0 条目,挡重连风暴。
+			c.putNegative(key)
 			return 0, gateway.ErrAuthFailed
+		}
+		// 熔断:上游连续失败时不再逐次等 Timeout,直接走 stale。
+		c.recordBreakerFailure()
+		if c.breakerOpen() {
+			if uid, _, ok := c.get(key); ok && uid > 0 {
+				c.stales.Add(1)
+				return uid, nil
+			}
 		}
 		// 暂时性故障(超时/连不上/内部错误)。已认证过的用户在 StaleTTL 内
 		// 仍可重连——这就是 stale 窗口的全部用途。
-		if uid, _, ok := c.get(key); ok {
+		if uid, _, ok := c.get(key); ok && uid > 0 {
 			c.stales.Add(1)
-			c.log.Warn("auth: 上游不可用,使用过期缓存", "token_prefix", tokenPrefix(key), "err", err)
+			// 日志采样:上游挂起时每个 stale 命中都会失败一次,重连风暴下
+			// 逐条 Warn 会把日志打满。
+			if n := c.stales.Load(); n <= 100 || n&(n-1) == 0 {
+				c.log.Warn("auth: 上游不可用,使用过期缓存",
+					"token_prefix", tokenPrefix(key), "total_stale", n, "err", err)
+			}
 			return uid, nil
 		}
 		c.upstream.Add(1)
@@ -261,8 +321,55 @@ func (c *Client) verify(ctx context.Context, token, device string, key [32]byte)
 		// 被拒绝,看起来一样,但它占着 LRU 位置且永远不会被上游纠正。
 		return 0, status.Error(codes.Unauthenticated, "verify returned no uid")
 	}
+	c.resetBreaker()
 	c.put(key, resp.GetUid(), resp.GetExpiresAt())
 	return resp.GetUid(), nil
+}
+
+// putNegative 写一个 uid=0 的负缓存条目(过期即被 get 清掉)。
+func (c *Client) putNegative(key [32]byte) {
+	now := time.Now()
+	fresh := now.Add(c.cfg.NegativeTTL)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.cache[key]; ok {
+		e.uid, e.fresh, e.stale = 0, fresh, fresh
+		c.lru.MoveToFront(e.elem)
+		return
+	}
+	e := &entry{key: key, uid: 0, fresh: fresh, stale: fresh}
+	e.elem = c.lru.PushFront(e)
+	c.cache[key] = e
+	for len(c.cache) > c.cfg.CacheSize {
+		last := c.lru.Back()
+		if last == nil {
+			break
+		}
+		old := last.Value.(*entry)
+		c.lru.Remove(old.elem)
+		delete(c.cache, old.key)
+	}
+}
+
+// breakerOpen 判断熔断是否处于冷却期。
+func (c *Client) breakerOpen() bool {
+	until := c.breakerUntil.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+// recordBreakerFailure 记一次暂时性失败;连续失败达阈值后打开冷却。
+func (c *Client) recordBreakerFailure() {
+	if c.breakerFailures.Add(1) < int64(c.cfg.BreakerThreshold) {
+		return
+	}
+	c.breakerUntil.Store(time.Now().Add(c.cfg.BreakerCooldown).UnixNano())
+	c.breakerFailures.Store(0)
+}
+
+// resetBreaker 在上游恢复时清掉熔断状态。
+func (c *Client) resetBreaker() {
+	c.breakerFailures.Store(0)
+	c.breakerUntil.Store(0)
 }
 
 func (c *Client) put(key [32]byte, uid int64, expiresAt int64) {
@@ -342,10 +449,14 @@ type Stats struct {
 	Stale    int64 // 上游失败时用过期缓存兜底
 	Upstream int64 // 上游失败且无缓存可用
 	Rejected int64 // 并发已满且等到超时
+	Negative int64 // 负缓存命中(确定性拒绝的短 TTL 缓存)
+	Breaker  bool  // 熔断是否处于冷却期
 }
 
 func (c *Client) Stats() Stats {
 	return Stats{
+		Negative: c.negative.Load(),
+		Breaker:  c.breakerOpen(),
 		Hit:      c.hits.Load(),
 		Miss:     c.misses.Load(),
 		Stale:    c.stales.Load(),

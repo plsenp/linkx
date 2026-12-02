@@ -29,6 +29,7 @@ import (
 	appconfig "github.com/plsenp/linkx/internal/config"
 	"github.com/plsenp/linkx/internal/media"
 	"github.com/plsenp/linkx/internal/obs"
+	"github.com/plsenp/linkx/internal/wire"
 )
 
 func main() {
@@ -155,6 +156,7 @@ func run(path string) error {
 	if err != nil {
 		return err
 	}
+	wire.RegisterAuthClientMetrics(rt.Metrics(), auth.Stats)
 	defer func() {
 		s := auth.Stats()
 		log.Info("认证统计", "hit", s.Hit, "miss", s.Miss, "stale", s.Stale,

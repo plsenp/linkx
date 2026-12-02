@@ -32,6 +32,7 @@ import (
 	"github.com/plsenp/linkx/internal/gateway"
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/presence"
+	"github.com/plsenp/linkx/internal/wire"
 	gatewayv1 "github.com/plsenp/linkx/proto/linkx/gateway/v1"
 )
 
@@ -81,7 +82,7 @@ func run(path string) error {
 	// 认证先装配:配错(两个都配/都不配/证书文件缺失)是部署时能立刻发现的
 	// 错,没必要先花时间建 gRPC 连接和 Redis 探针,再在一个更远的报错里
 	// 把它盖住。
-	auth, closeAuth, err := setupAuth(&cfg, log, rt.DialOptions())
+	auth, closeAuth, err := setupAuth(&cfg, log, rt.Metrics(), rt.DialOptions())
 	if err != nil {
 		return err
 	}
@@ -502,7 +503,7 @@ func (c *config) setDefaults() error {
 }
 
 // setupAuth 按配置建立认证能力。返回的 cleanup 在关停时调用。
-func setupAuth(cfg *config, log *slog.Logger, dialOpts []grpc.DialOption) (gateway.Authenticator, func(), error) {
+func setupAuth(cfg *config, log *slog.Logger, mx *obs.Metrics, dialOpts []grpc.DialOption) (gateway.Authenticator, func(), error) {
 	if cfg.AuthService.Addr == "" {
 		log.Warn("使用静态 token 表:无法吊销、没有过期,只允许用于开发联调")
 		return gateway.StaticTokens(cfg.Tokens), func() {}, nil
@@ -519,6 +520,7 @@ func setupAuth(cfg *config, log *slog.Logger, dialOpts []grpc.DialOption) (gatew
 	if err != nil {
 		return nil, nil, err
 	}
+	wire.RegisterAuthClientMetrics(mx, c.Stats)
 	log.Info("认证走独立认证服务", "addr", cfg.AuthService.Addr,
 		"cache_ttl", cfg.AuthService.CacheTTL.Std(), "stale_ttl", cfg.AuthService.StaleTTL.Std())
 	return c, func() {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,22 +123,68 @@ func TestAuthenticateRejectsEmptyTokenWithoutUpstream(t *testing.T) {
 	}
 }
 
-// uid=0 是「认证服务没认出来」,必须拒绝且不缓存:缓存一个 uid=0 会占着
-// LRU 位置,而且后续同 token 会「命中」后继续被拒,看起来一样但永远不会
-// 被上游纠正。
-func TestAuthenticateRejectsZeroUIDAndDoesNotCache(t *testing.T) {
+// uid=0 是「认证服务检查过并判定无效」:必须拒绝,并写一个短 TTL 的负缓存
+// (CL-02)。原来「不缓存」的写法会让重连风暴里同一个坏 token 每次都打上游;
+// 负缓存把这类确定性拒绝挡住,且过期后自然会重新回源。
+func TestAuthenticateCachesDeterministicRejection(t *testing.T) {
 	f := &fakeAuth{fn: func(context.Context, *authv1.VerifyRequest) (*authv1.VerifyResponse, error) {
 		return &authv1.VerifyResponse{Uid: 0}, nil
 	}}
 	c := start(t, f, Config{})
 
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		if _, err := c.Authenticate(context.Background(), "tk-x", "d"); !errors.Is(err, gateway.ErrAuthFailed) {
 			t.Fatalf("uid=0 应当拒绝,得到 %v", err)
 		}
 	}
-	if n := f.count(); n != 2 {
-		t.Fatalf("上游被调了 %d 次,期望 2(不缓存)", n)
+	if n := f.count(); n != 1 {
+		t.Fatalf("上游被调了 %d 次,期望 1(确定性拒绝走负缓存)", n)
+	}
+	if got := c.Stats().Negative; got != 2 {
+		t.Fatalf("负缓存命中 = %d, want 2", got)
+	}
+}
+
+// TestAuthenticateBreakerFallsBackToStale 验证熔断:上游持续失败时,
+// 已有缓存的请求在冷却期内直接走 stale,不再逐次等满 Timeout。
+func TestAuthenticateBreakerFallsBackToStale(t *testing.T) {
+	var fail atomic.Bool
+	f := &fakeAuth{fn: func(context.Context, *authv1.VerifyRequest) (*authv1.VerifyResponse, error) {
+		if fail.Load() {
+			return nil, status.Error(codes.Unavailable, "down")
+		}
+		return &authv1.VerifyResponse{Uid: 7}, nil
+	}}
+	c := start(t, f, Config{
+		CacheTTL:         10 * time.Millisecond,
+		StaleTTL:         time.Minute,
+		BreakerThreshold: 2,
+		BreakerCooldown:  time.Minute,
+	})
+
+	// 先建立一条新鲜缓存,等它过期(变 stale)。
+	if uid, err := c.Authenticate(context.Background(), "tk-b", "d"); err != nil || uid != 7 {
+		t.Fatalf("warm: uid=%d err=%v", uid, err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	fail.Store(true)
+
+	// 连续两次暂时性失败后熔断打开;第三次应直接走 stale(不再回源)。
+	for i := 0; i < 3; i++ {
+		if uid, err := c.Authenticate(context.Background(), "tk-b", "d"); err != nil || uid != 7 {
+			t.Fatalf("call %d: uid=%d err=%v(应走 stale 兜底)", i, uid, err)
+		}
+	}
+	st := c.Stats()
+	if !st.Breaker {
+		t.Fatal("熔断应处于冷却期")
+	}
+	if st.Stale == 0 {
+		t.Fatal("应有 stale 兜底计数")
+	}
+	// 上游调用次数 = 1(预热) + 2(触发熔断) —— 第三次没回源。
+	if n := f.count(); n != 3 {
+		t.Fatalf("上游被调了 %d 次, want 3(熔断后不再回源)", n)
 	}
 }
 

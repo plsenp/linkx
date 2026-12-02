@@ -11,6 +11,7 @@ package wire
 // 采样侧只读各子系统的 Stats()(原子计数快照),不碰热路径。
 
 import (
+	"github.com/plsenp/linkx/internal/clients/authclient"
 	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/pusher"
@@ -18,6 +19,32 @@ import (
 )
 
 // RegisterStoreMetrics 注册落库消费者的业务指标。
+// RegisterAuthClientMetrics 注册认证客户端的缓存/熔断指标。
+//
+// 缓存命中率是判断 CacheTTL 是否合理的唯一依据;熔断状态是「上游是不是
+// 在持续失败」的开关信号 —— 两者原来只在进程退出时打一条 Info 日志。
+func RegisterAuthClientMetrics(mx *obs.Metrics, stats func() authclient.Stats) {
+	mx.CounterFunc("auth_client_hits_total", "认证缓存新鲜命中数。",
+		func() float64 { return float64(stats().Hit) })
+	mx.CounterFunc("auth_client_misses_total", "认证回源数(含单飞合并后的等待者)。",
+		func() float64 { return float64(stats().Miss) })
+	mx.CounterFunc("auth_client_stale_total", "上游失败时用过期缓存兜底的次数。",
+		func() float64 { return float64(stats().Stale) })
+	mx.CounterFunc("auth_client_upstream_failures_total", "上游失败且无缓存可用的次数。",
+		func() float64 { return float64(stats().Upstream) })
+	mx.CounterFunc("auth_client_rejected_total", "并发已满且等待超时的次数。",
+		func() float64 { return float64(stats().Rejected) })
+	mx.CounterFunc("auth_client_negative_hits_total", "负缓存命中数(确定性拒绝的短 TTL 缓存)。",
+		func() float64 { return float64(stats().Negative) })
+	mx.GaugeFunc("auth_client_breaker_open", "认证上游熔断是否处于冷却期(1/0)。",
+		func() float64 {
+			if stats().Breaker {
+				return 1
+			}
+			return 0
+		})
+}
+
 func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {
 	mx.CounterFunc("store_stored_total", "落库成功的记录数。",
 		func() float64 { return float64(stats().Stored) })

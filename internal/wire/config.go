@@ -36,6 +36,20 @@ type Kafka struct {
 	// PartitionCount 必须与两个 topic 的实际分区数、migrations/0002 的
 	// seed 行数一致。启动时校验。
 	PartitionCount int `json:"partition_count"`
+	// ProducerLingerMs 是 producer 的 linger(毫秒),用于吞吐/延迟调参。
+	// nil = 默认 2ms;0 = 不 linger(逐条立即发送);>0 = 指定值。
+	// 它同时作用于 ingress 写 raw 与 sequencer 写 kafka-seq 两条 produce
+	// 路径 —— 两者的 ack 延迟都在几百微秒到几毫秒量级,linger 的取舍
+	// 只能用同一口径的压测数据决定。
+	ProducerLingerMs *int `json:"producer_linger_ms"`
+}
+
+// ProducerLinger 解析 producer_linger_ms。默认 2ms(与历史硬编码值一致)。
+func (k Kafka) ProducerLinger() time.Duration {
+	if k.ProducerLingerMs == nil {
+		return 2 * time.Millisecond
+	}
+	return time.Duration(*k.ProducerLingerMs) * time.Millisecond
 }
 
 // SetDefaults 填公共默认值。调用方之后再做「这个进程需要哪些字段」的校验。
@@ -312,6 +326,7 @@ func (s EntrySettings) Runtime() EntryConfig {
 		Callers:           s.Auth,
 		Validation:        s.Validation,
 		SendTimeout:       s.SendTimeout.Std(),
+		ProducerLinger:    s.Kafka.ProducerLinger(),
 		OutboxInterval:    s.OutboxInterval.Std(),
 		EventSyncTimeout:  s.EventSyncTimeout.Std(),
 		RevokeWindow:      s.RevokeWindow.Std(),

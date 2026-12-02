@@ -45,6 +45,7 @@ func NewRunner(
 	t wire.SequencerTuning,
 	stages seq.StageObserver,
 	sessionTimeout time.Duration,
+	producerLinger time.Duration,
 	st seq.Store,
 	rep seq.Replier,
 	log *slog.Logger,
@@ -66,6 +67,7 @@ func NewRunner(
 		SeqTopic:       k.SeqTopic,
 		Partitions:     k.PartitionCount,
 		SessionTimeout: sessionTimeout,
+		ProducerLinger: producerLinger,
 		Worker:         workerConfig(t, log, stages),
 	}, st, rep, log)
 	if err != nil {

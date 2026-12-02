@@ -133,6 +133,36 @@ SeaweedFS)、core+gateway+authmock+media 四进程同机。
 **后续**:分析 ack 路径的瓶颈(sequencer 单分区串行 / ingress 等 NATS 回复 /
 gateway 处理),确定写路径的真实天花板,再决定要不要同时扩写路径。
 
+## Kafka producer linger 对比实验(2026-12)
+
+**方法**:形态 B(单 pusher),64 对 × 100 条,在途窗口 16。`producer_linger_ms`
+同时作用于 ingress 写 raw 与 sequencer 写 kafka-seq 两条 produce 路径;每改一次
+配置重启对应进程,**先跑一轮预热(不计入)再测 2 轮**,打乱组顺序抵消冷启动/
+顺序效应。指标取 `ingress_stage_seconds{stage="produce"}` 与
+`sequencer_stage_seconds{stage="emit_ack"}` 的均值。
+
+| 组 | ingress linger | sequencer linger | 吞吐 | ack p50 | produce | emit_ack |
+|---|---|---|---|---|---|---|
+| 基线 | 2ms | 2ms | 3.3–3.6k | ~210ms | 4.0–4.2ms | 3.7–4.0ms |
+| A | 0 | 2ms | 3.3–3.6k | ~205ms | 3.4–3.7ms | 3.4–3.6ms |
+| B | 5ms | 2ms | 3.1–3.7k | ~215ms | 3.5–5.1ms | 3.5–4.5ms |
+| C | 2ms | 0 | 3.0–3.4k | ~215ms | 3.8–4.6ms | **3.1–3.5ms** |
+| D | 2ms | 5ms | 3.4–3.6k | ~225ms | 3.6–4.2ms | **4.9–5.0ms** |
+
+**结论**:
+
+1. **linger 对吞吐与端到端 ack 延迟没有显著影响**(差异都在 ±10% 的环境噪声内,
+   本机单 broker + 本地环回,批量收益与等待成本互相抵消)。
+2. **唯一的单调信号**在 sequencer 的 emit_ack:linger 0 / 2 / 5ms 对应
+   3.2 / 3.9 / 4.9ms —— linger 直接加在 produce ack 上,符合预期。
+3. ingress produce 的 linger 效应更弱(3.4–4.2ms,差 <1ms):2ms 及以上的合并
+   把 broker 请求数降下来,抵掉了等待成本。
+4. **参数建议**:默认保持 2ms;若更在意单条 ack 延迟,sequencer 可用 0
+   (少 ~0.7ms,代价是 broker 请求数上升,多实例时需要权衡);**5ms 没有收益**。
+5. **写路径的进一步提升不在 linger 上**:瓶颈是 Kafka broker 侧的 produce
+   ack(~3–5ms 的固定成本,两次 produce 叠加),方向应是 broker 调优/扩容
+   或减少 produce 次数,而非生产者参数微调。
+
 ## 后续
 
 - 群消息(1k / 10k 成员)的扇出成本单独测;

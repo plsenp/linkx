@@ -80,7 +80,7 @@ func run(path string) error {
 	runner, err := seqrun.NewRunner(cfg.Kafka, cfg.Sequencer,
 		wire.StageMetrics(rt.Metrics(), "sequencer_stage_seconds",
 			"定序引擎各阶段耗时(prefetch/process/snapshot/total)。"),
-		cfg.SessionTimeout.Std(),
+		cfg.SessionTimeout.Std(), cfg.Kafka.ProducerLinger(),
 		pgstore.New(pool), natsreply.New(nc), log)
 	if err != nil {
 		return err

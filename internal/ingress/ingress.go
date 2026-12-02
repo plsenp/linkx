@@ -45,6 +45,9 @@ type Config struct {
 	// 调用方应当重发同一个 cmid,命中去重拿回原 seq。
 	ReplyTimeout time.Duration
 	Logger       *slog.Logger
+	// ProducerLinger 是写 raw 的 linger,默认 2ms;0 = 逐条立即发送。
+	// 它决定「合并更多小批」与「单条 ack 延迟」的取舍。
+	ProducerLinger time.Duration
 	// Observer 观测 Send 内部阶段(produce / reply);nil = 关闭。
 	Observer StageObserver
 	// NATSName 是这条 NATS 连接的名字。NATS 侧按它归因到进程。
@@ -103,7 +106,7 @@ func New(cfg Config) (*Ingress, error) {
 		// key = conv_id,同一会话必须落在同一分区(sequencer 的 seq 作用域是分区内的会话)。
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
-		kgo.ProducerLinger(2*time.Millisecond),
+		kgo.ProducerLinger(cfg.ProducerLinger),
 		kgo.RecordDeliveryTimeout(cfg.ProduceTimeout),
 		// 内存上界:MaxBufferedRecords 只限条数,不限字节。单帧 payload
 		// 上限 64KB,1 万条满载就是 640MB —— 积压时先用满内存再 OOM,

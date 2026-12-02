@@ -67,7 +67,9 @@ type Config struct {
 	// 由分区键 + partitioner + 分区数共同决定。前两者是代码,最后一个是运维
 	// 状态 —— 它漂移时现有代码不会报错,只会安静地产生重复 seq。
 	Partitions int
-	Worker     seq.Config // 模板,Partition 由 Runner 填充
+	// ProducerLinger 是写 kafka-seq 的 linger,0 = 不 linger。
+	ProducerLinger time.Duration
+	Worker         seq.Config // 模板,Partition 由 Runner 填充
 }
 
 type Runner struct {
@@ -164,7 +166,7 @@ func NewRunner(cfg Config, store seq.Store, rep seq.Replier, log *slog.Logger) (
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
-		kgo.ProducerLinger(2*time.Millisecond),
+		kgo.ProducerLinger(cfg.ProducerLinger),
 		kgo.ProducerBatchMaxBytes(1<<20),
 		kgo.ProducerBatchCompression(kgo.Lz4Compression()),
 		kgo.RecordDeliveryTimeout(seq.DefaultDeliveryTimeout),

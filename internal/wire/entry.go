@@ -44,7 +44,9 @@ type EntryConfig struct {
 	// Validation 是成员/封禁校验开关。内容校验始终开启,不受它控制。
 	Validation Validation
 
-	SendTimeout       time.Duration
+	SendTimeout time.Duration
+	// ProducerLinger 是 ingress 写 raw 的 producer linger(0 = 不 linger)。
+	ProducerLinger    time.Duration
 	OutboxInterval    time.Duration
 	EventSyncTimeout  time.Duration
 	RevokeWindow      time.Duration
@@ -113,11 +115,12 @@ func NewEntry(ctx context.Context, cfg EntryConfig, pool *pgxpool.Pool, log *slo
 		}
 	}
 	e.ing, err = ingress.New(ingress.Config{
-		Brokers:  cfg.Kafka.Brokers,
-		Topic:    cfg.Kafka.RawTopic,
-		NATSURL:  cfg.NATSURL,
-		Observer: ingressStages,
-		Logger:   log,
+		Brokers:        cfg.Kafka.Brokers,
+		Topic:          cfg.Kafka.RawTopic,
+		NATSURL:        cfg.NATSURL,
+		ProducerLinger: cfg.ProducerLinger,
+		Observer:       ingressStages,
+		Logger:         log,
 	})
 	if err != nil {
 		return nil, err

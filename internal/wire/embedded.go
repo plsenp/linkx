@@ -160,6 +160,10 @@ func NewPusher(cfg PusherConfig) (_ *Pusher, err error) {
 	if cfg.Fanout.Offline == nil {
 		cfg.Fanout.Offline = pusher.NewNATSOfflinePublisher(nc, "", log)
 	}
+	// 阶段耗时观测:压测只能看到端到端 push 延迟,分不出慢在哪一段。
+	if cfg.Metrics != nil && cfg.Fanout.Observer == nil {
+		cfg.Fanout.Observer = RegisterPusherStageMetrics(cfg.Metrics)
+	}
 	p.Fanout, err = pusher.NewFanout(cfg.Members, reader, p.pc, cfg.Fanout)
 	if err != nil {
 		return nil, err

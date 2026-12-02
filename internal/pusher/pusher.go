@@ -42,6 +42,23 @@ import (
 	convv1 "github.com/plsenp/linkx/proto/linkx/conv/v1"
 )
 
+// StageObserver 观测一次处理的各阶段耗时。nil 表示不观测(默认)。
+//
+// 接口定义在本包而不是直接依赖 obs:pusher 不该因为埋点而链接
+// Prometheus(与 authcontract 同样的取舍 —— 依赖方向指向中立契约)。
+// 阶段名见 Stage* 常量;直方图在 wire 层注册(pusher_stage_seconds)。
+type StageObserver interface {
+	Observe(stage string, d time.Duration)
+}
+
+// 阶段名是指标标签的取值,不允许改名(告警/面板按它们筛选)。
+const (
+	StageRecipients = "recipients" // 算收件人(单聊解析 / 群成员缓存或 DB)
+	StageRoutes     = "routes"     // 查在线(Redis)
+	StagePush       = "push"       // 网关 Push RPC(同步等返回)
+	StageTotal      = "total"      // 整个 Deliver/DeliverBatch
+)
+
 // Config 是 Fanout 与 Consumer 共用的参数。
 type Config struct {
 	// LookupBatch 是 presence 批量查询一片多少个 uid,默认 500。
@@ -75,6 +92,9 @@ type Config struct {
 	// 限批是为了让「一批处理多久」有上界:不限批时一个积压分区一次能拉回
 	// 上万条,单批耗时会随积压线性放大。
 	MaxPollRecords int
+	// Observer 观测各阶段耗时;nil = 关闭(测试与不接指标的部署)。
+	// 它只做观测,不影响任何行为。
+	Observer StageObserver
 	// Offline 是离线触达事件的发布端。nil 表示不发(只保留计数):
 	// 没有接推送网关的部署不需要它,不影响消息投递。
 	Offline OfflinePublisher
@@ -218,6 +238,13 @@ func NewFanout(members GroupMembers, presence Presence, client Client, cfg Confi
 	}, nil
 }
 
+// observe 记录一个阶段的耗时。observer 为 nil 时几乎零开销(一次判空)。
+func (f *Fanout) observe(stage string, d time.Duration) {
+	if f.cfg.Observer != nil {
+		f.cfg.Observer.Observe(stage, d)
+	}
+}
+
 // Stats 返回计数快照。
 func (f *Fanout) Stats() Stats {
 	return Stats{
@@ -274,6 +301,10 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 		}
 	}
 
+	start := time.Now()
+	if f.cfg.Observer != nil {
+		defer func() { f.observe(StageTotal, time.Since(start)) }()
+	}
 	f.c.Batches.Add(1)
 
 	// 查成员与查在线共用一份预算,理由同 Deliver。
@@ -281,7 +312,9 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 	defer rcancel()
 
 	// 用第一条算收件人:批内没有事件,成员集合在整批内是同一个。
+	recStart := time.Now()
 	uids, err := f.recipients(rctx, msgs[0])
+	f.observe(StageRecipients, time.Since(recStart))
 	if err != nil {
 		f.c.RouteErrors.Add(1)
 		return err
@@ -294,7 +327,9 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 	// 否则拿这两个数做比值会突然失真。
 	f.c.Recipients.Add(int64(len(uids)) * int64(len(msgs)))
 
+	routeStart := time.Now()
 	routes, err := f.routes(rctx, uids)
+	f.observe(StageRoutes, time.Since(routeStart))
 	if err != nil {
 		f.c.RouteErrors.Add(1)
 		return err
@@ -310,10 +345,12 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 
 	// 逐条推、不跨消息并发:同一会话的多条消息必须按 seq 顺序到达客户端。
 	// 扇出本身已经按网关并行了,这里的串行只发生在消息之间。
+	pushStart := time.Now()
 	for _, m := range msgs {
 		f.c.Messages.Add(1)
 		f.pushAll(ctx, m, routes)
 	}
+	f.observe(StagePush, time.Since(pushStart))
 	return nil
 }
 
@@ -326,6 +363,10 @@ func (f *Fanout) DeliverBatch(ctx context.Context, msgs []seqmsg.Message) error 
 //
 // 批量出行时用 DeliverBatch,它把「算谁该收」这一步摊到多条消息上。
 func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
+	start := time.Now()
+	if f.cfg.Observer != nil {
+		defer func() { f.observe(StageTotal, time.Since(start)) }()
+	}
 	f.c.Batches.Add(1)
 
 	// 会话事件一到,先让成员缓存失效,再算收件人。
@@ -340,7 +381,9 @@ func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
 	rctx, rcancel := context.WithTimeout(ctx, f.cfg.RouteTimeout)
 	defer rcancel()
 
+	recStart := time.Now()
 	uids, err := f.recipients(rctx, m)
+	f.observe(StageRecipients, time.Since(recStart))
 	if err != nil {
 		f.c.RouteErrors.Add(1)
 		return err
@@ -351,7 +394,9 @@ func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
 	}
 	f.c.Recipients.Add(int64(len(uids)))
 
+	routeStart := time.Now()
 	routes, err := f.routes(rctx, uids)
+	f.observe(StageRoutes, time.Since(routeStart))
 	if err != nil {
 		f.c.RouteErrors.Add(1)
 		return err
@@ -366,7 +411,9 @@ func (f *Fanout) Deliver(ctx context.Context, m seqmsg.Message) error {
 	}
 
 	// 推送用原 ctx:每个网关各自有 PushTimeout,不该被路由阶段的预算卡住。
+	pushStart := time.Now()
 	f.pushAll(ctx, m, routes)
+	f.observe(StagePush, time.Since(pushStart))
 	return nil
 }
 

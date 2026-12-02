@@ -581,3 +581,72 @@ func TestLookupsConcurrencyOne(t *testing.T) {
 		t.Fatalf("并发度配成 1,峰值却是 %d", got)
 	}
 }
+
+// recordingObserver 记录观测到的阶段名,用于验证埋点覆盖。
+type recordingObserver struct {
+	mu     sync.Mutex
+	stages []string
+}
+
+func (o *recordingObserver) Observe(stage string, _ time.Duration) {
+	o.mu.Lock()
+	o.stages = append(o.stages, stage)
+	o.mu.Unlock()
+}
+
+func (o *recordingObserver) seen() map[string]bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make(map[string]bool, len(o.stages))
+	for _, s := range o.stages {
+		out[s] = true
+	}
+	return out
+}
+
+// TestDeliverObservesStages 验证阶段观测覆盖 recipients/routes/push/total。
+//
+// 这是「pusher 慢在哪」的唯一直接证据:端到端 push 延迟分不出是查在线、
+// 查成员还是网关 RPC 慢。
+func TestDeliverObservesStages(t *testing.T) {
+	obs := &recordingObserver{}
+	mem := &fakeMembers{byID: map[string][]int64{"g:1": {1}}}
+	pres := &fakePresence{byUID: map[int64][]string{1: {"gw1"}}}
+	cli := &fakeClient{result: Result{Delivered: 1}}
+	f := newFanout(t, mem, pres, cli, Config{Observer: obs})
+
+	err := f.Deliver(context.Background(), seqmsg.Message{Conv: "g:1", Seq: 1, Sender: 1})
+	if err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	got := obs.seen()
+	for _, stage := range []string{StageRecipients, StageRoutes, StagePush, StageTotal} {
+		if !got[stage] {
+			t.Fatalf("缺少阶段观测 %q,已有 %v", stage, got)
+		}
+	}
+}
+
+// TestDeliverBatchObservesStages 验证批量路径同样有观测(否则群消息的
+// 诊断会缺一块)。
+func TestDeliverBatchObservesStages(t *testing.T) {
+	obs := &recordingObserver{}
+	mem := &fakeMembers{byID: map[string][]int64{"g:1": {1}}}
+	pres := &fakePresence{byUID: map[int64][]string{1: {"gw1"}}}
+	cli := &fakeClient{result: Result{Delivered: 1}}
+	f := newFanout(t, mem, pres, cli, Config{Observer: obs})
+
+	err := f.DeliverBatch(context.Background(), []seqmsg.Message{
+		{Conv: "g:1", Seq: 1, Sender: 1},
+		{Conv: "g:1", Seq: 2, Sender: 1},
+	})
+	if err != nil {
+		t.Fatalf("deliver batch: %v", err)
+	}
+	got := obs.seen()
+	for _, stage := range []string{StageRecipients, StageRoutes, StagePush, StageTotal} {
+		if !got[stage] {
+			t.Fatalf("batch 缺少阶段观测 %q,已有 %v", stage, got)
+		}
+	}
+}

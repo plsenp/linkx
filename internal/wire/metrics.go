@@ -11,6 +11,10 @@ package wire
 // 采样侧只读各子系统的 Stats()(原子计数快照),不碰热路径。
 
 import (
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/plsenp/linkx/internal/clients/authclient"
 	"github.com/plsenp/linkx/internal/conv"
 	"github.com/plsenp/linkx/internal/obs"
@@ -43,6 +47,23 @@ func RegisterAuthClientMetrics(mx *obs.Metrics, stats func() authclient.Stats) {
 			}
 			return 0
 		})
+}
+
+// RegisterPusherStageMetrics 注册 pusher 各阶段耗时直方图,并返回一个可注入
+// pusher.Config.Observer 的实现。
+//
+// 这是「pusher 到底慢在哪」的直接证据:压测只能看到 push 端到端延迟,
+// 分不出是查在线(Redis)、查成员(DB/缓存)还是网关 RPC 慢。
+func RegisterPusherStageMetrics(mx *obs.Metrics) pusher.StageObserver {
+	return pusherStageObserver{h: mx.HistogramVec("pusher_stage_seconds",
+		"pusher 单条消息各阶段耗时(recipients/routes/push/total)。",
+		obs.LatencyBuckets, "stage")}
+}
+
+type pusherStageObserver struct{ h *prometheus.HistogramVec }
+
+func (o pusherStageObserver) Observe(stage string, d time.Duration) {
+	o.h.WithLabelValues(stage).Observe(d.Seconds())
 }
 
 func RegisterStoreMetrics(mx *obs.Metrics, stats func() store.Stats) {

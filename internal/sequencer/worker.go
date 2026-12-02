@@ -320,11 +320,46 @@ func (w *Worker) waitPendingBelow(ctx context.Context) error {
 	return nil
 }
 
+// readRetry 对只读查询做有限退避重试(最多 3 次,50ms/200ms)。
+//
+// 只读查询失败原来是 fatal:一次瞬时抖动(连接重置/主备切换)就让整个分区
+// 重启,而 64 个分区一起重启会把 PG 再打一遍。它们没有副作用,重试是安全的;
+// 只有 ctx 取消才应当放弃(SQ-04)。
+func readRetry(ctx context.Context, log *slog.Logger, what string, fn func(context.Context) error) error {
+	var backoff time.Duration
+	for attempt := 1; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt >= 3 {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		if backoff == 0 {
+			backoff = 50 * time.Millisecond
+		} else {
+			backoff *= 4
+		}
+		log.Warn("read-only query failed, retrying", "what", what, "attempt", attempt, "in", backoff, "err", err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // Run 阻塞直到 ctx 取消(优雅退出,返回 nil)或发生必须放弃分区的错误。
 // 任何非 nil 返回都意味着:调用方必须丢弃本 Worker 的全部内存状态,
 // 重新 Claim 并从检查点重放,绝不能跳过任何一条。
 func (w *Worker) Run(ctx context.Context) error {
-	if err := w.loadDedup(ctx); err != nil {
+	if err := readRetry(ctx, w.log, "load dedup", w.loadDedup); err != nil {
+		if ctx.Err() != nil {
+			return nil // 关停/revoke 期间取消:不是故障
+		}
 		return err
 	}
 	tick := time.NewTicker(w.cfg.SnapshotInterval)
@@ -473,9 +508,18 @@ func (w *Worker) prefetch(ctx context.Context, batch []RawRecord) error {
 	}
 	if len(miss) > 0 {
 		clear(w.missSet)
-		got, err := w.st.LoadConvSeq(ctx, miss)
+		var got map[string]int64
+		ids := miss
+		err := readRetry(ctx, w.log, "load conv seq", func(c context.Context) error {
+			var lerr error
+			got, lerr = w.st.LoadConvSeq(c, ids)
+			return lerr
+		})
 		if err != nil {
-			return fmt.Errorf("load conv seq: %w", err)
+			if ctx.Err() != nil {
+				return nil // 关停中:让 Run 的取消分支处理
+			}
+			return err
 		}
 		for _, id := range miss {
 			w.convs[id] = &conv{id: id, last: got[id]} // 不存在即 0

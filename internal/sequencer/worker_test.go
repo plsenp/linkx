@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,6 +31,9 @@ type fakeStore struct {
 	snaps     int
 	failAfter int   // >=0:成功 failAfter 次后所有快照都返回错误(模拟 PG 故障)
 	snapErr   error // 非 nil 时快照直接返回它(模拟围栏/冲突)
+
+	// convSeqFails >0 时,接下来这么多次 LoadConvSeq 返回错误(模拟瞬时抖动)。
+	convSeqFails atomic.Int64
 }
 
 func newFakeStore() *fakeStore {
@@ -48,6 +52,9 @@ func (f *fakeStore) Claim(_ context.Context, _ int32) (Claim, error) {
 }
 
 func (f *fakeStore) LoadConvSeq(_ context.Context, ids []string) (map[string]int64, error) {
+	if f.convSeqFails.Add(-1) >= 0 {
+		return nil, errors.New("pg: connection reset by peer")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := map[string]int64{}
@@ -851,5 +858,45 @@ func TestCancelDropsQueuedBatches(t *testing.T) {
 	}
 	if n := sink.count(); n != 1 {
 		t.Fatalf("consumed %d batches after cancel, want 1", n)
+	}
+}
+
+// TestLoadConvSeqTransientFailureDoesNotKillWorker 验证 SQ-04:只读查询
+// 瞬时失败(连接重置)应当有限重试后继续,而不是让整个分区重启。
+//
+// 原来是 fatal:一次抖动 → 64 分区重启 → 把 PG 再打一遍。
+func TestLoadConvSeqTransientFailureDoesNotKillWorker(t *testing.T) {
+	st := newFakeStore()
+	st.convSeqFails.Store(1) // 第一次 LoadConvSeq 失败,第二次成功
+	sink, rep := &fakeSink{}, newFakeReplier()
+	w := newTestWorker(st, sink, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+
+	// 重试后应当正常拿到 seq 回复,而不是 worker 退出。
+	waitFor(t, 3*time.Second, "reply after transient failure", func() bool { return rep.count() == 1 })
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker exited with %v, want nil(瞬时失败应被重试吸收)", err)
+	}
+}
+
+// TestLoadConvSeqCancelledDuringRetryIsCleanShutdown 验证重试期间 ctx 取消
+// 走正常关停语义,不把「revoke/关停」当成故障。
+func TestLoadConvSeqCancelledDuringRetryIsCleanShutdown(t *testing.T) {
+	st := newFakeStore()
+	st.convSeqFails.Store(100) // 一直失败
+	sink, rep := &fakeSink{}, newFakeReplier()
+	w := newTestWorker(st, sink, rep, 5*time.Minute)
+	cancel, errCh := start(w)
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+	time.Sleep(30 * time.Millisecond) // 让它进入重试退避
+	cancel()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker exited with %v, want nil(关停不算故障)", err)
 	}
 }

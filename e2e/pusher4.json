@@ -1,0 +1,38 @@
+{
+  "kafka_brokers": [
+    "127.0.0.1:57909"
+  ],
+  "seq_topic": "kafka-seq",
+  "consumer_group": "linkx-pusher",
+  "pg_dsn": "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable",
+  "nats_url": "nats://127.0.0.1:54222",
+  "redis": {
+    "addr": "127.0.0.1:56379",
+    "username": "",
+    "password": "",
+    "db": 0,
+    "key_prefix": "online:"
+  },
+  "lookup_batch": 500,
+  "push_timeout": "3s",
+  "route_timeout": "5s",
+  "retry_budget": "1m",
+  "shutdown_timeout": "15s",
+  "log_level": "debug",
+  "member_cache": {
+    "ttl": "30s",
+    "max_entries": 4096,
+    "max_uids": 2000000
+  },
+  "auth": {
+    "self": {
+      "name": "pusher",
+      "token": "tk-pusher"
+    }
+  },
+  "obs": {
+    "metrics": {
+      "listen": "127.0.0.1:59740"
+    }
+  }
+}

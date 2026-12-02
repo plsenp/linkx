@@ -95,6 +95,44 @@ SeaweedFS)、core+gateway+authmock+media 四进程同机。
   **在途窗口的排队**:100 条消息、窗口 16,平均有 ~16 条在排队,单条处理
   5ms 就解释了大部分延迟。这是排队论意义上的正常值,不是服务端变慢。
 
+## 水平扩 pusher 实例验证(2026-12)
+
+**方法**:形态 B(ingress/sequencer/store/pusher/gateway 五进程)+ 起 N 个同消费组
+`linkx-pusher` 的 pusher 实例(每实例独立 metrics 端口,配置见
+`e2e/pusher2.json` / `pusher3.json` / `pusher4.json`);网关、Redis、Kafka 均为
+单实例。64 对会话 × 每连接 100 条,在途窗口 16。
+
+| pusher 实例 | 吞吐 | push p50 | ack p50 |
+|---|---|---|---|
+| 1 | 2656 msg/s | 974 ms | 222 ms |
+| 2 | 3212 msg/s | 815 ms | 220 ms |
+| 4 | 3749 msg/s | 396 ms | 228 ms |
+
+**单实例阶段耗时**(`linkx_pusher_stage_seconds`,按批;平均 1.58 条/批):
+
+| 阶段 | 每批耗时 | 说明 |
+|---|---|---|
+| recipients | 0.0003 ms | 单聊零查询(群聊才查成员缓存/DB) |
+| routes | 0.264 ms | Redis 批量查在线(单次往返) |
+| push | 0.298 ms | 网关 Push RPC(单次往返,同步等) |
+| total | 0.566 ms | → 单实例上限 ≈ 2770 msg/s,与实测 2656 吻合 |
+
+**结论**:
+
+1. **扩实例确实有效**:吞吐 +41%,push p50 −59%(974→396ms)。
+2. **但收益递减**,且拐点很清楚:2 实例只 +21%,4 实例相对 2 实例再 +17%。
+   原因是**瓶颈在 2–4 实例之间转移到了上游写路径**——ack p50 稳定在
+   ~220ms,完全不随 pusher 实例数变化;端到端总耗时的决定项从「推送完成」
+   变成了「生产(ack)完成」。
+3. 当前形态 B 的天花板 ≈ **3.75k msg/s**,由 ack 路径
+   (gateway → ingress → sequencer)决定,不是 pusher。
+4. 单实例 0.57ms 里 99% 是两次网络往返(Redis + 网关 RPC),CPU 基本空闲:
+   **扩实例是当前最经济的提升手段**;单实例内的进一步优化应聚焦减少往返
+   (本地在线状态缓存 / Push RPC 合并)或流水线化(conv 级并行)。
+
+**后续**:分析 ack 路径的瓶颈(sequencer 单分区串行 / ingress 等 NATS 回复 /
+gateway 处理),确定写路径的真实天花板,再决定要不要同时扩写路径。
+
 ## 后续
 
 - 群消息(1k / 10k 成员)的扇出成本单独测;

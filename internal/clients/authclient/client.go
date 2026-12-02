@@ -1,4 +1,4 @@
-// Package authclient 把独立认证服务的 Verify 包成 gateway.Authenticator。
+// Package authclient 把独立认证服务的 Verify 包成 authcontract.Authenticator。
 //
 // linkx 不签发、不续期、不吊销 token —— 那三件事归认证服务。网关只做一次
 // 转换:token → uid。但这条路径在**每一次客户端连接**上都会走,所以本包
@@ -33,7 +33,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/plsenp/linkx/internal/app"
-	"github.com/plsenp/linkx/internal/gateway"
+	"github.com/plsenp/linkx/internal/authcontract"
 	authv1 "github.com/plsenp/linkx/proto/linkx/auth/v1"
 )
 
@@ -117,7 +117,7 @@ func (c *Config) setDefaults() {
 	}
 }
 
-// Client 实现 gateway.Authenticator。
+// Client 实现 authcontract.Authenticator。
 type Client struct {
 	conn *grpc.ClientConn
 	svc  authv1.AuthServiceClient
@@ -198,12 +198,12 @@ func (c *Client) Close() error { return c.conn.Close() }
 // Conn 暴露底层连接(与别的 client 包一致,便于同一进程复用)。
 func (c *Client) Conn() *grpc.ClientConn { return c.conn }
 
-// Authenticate 实现 gateway.Authenticator。
+// Authenticate 实现 authcontract.Authenticator。
 func (c *Client) Authenticate(ctx context.Context, token, device string) (int64, error) {
 	// 空 token 不查上游:认证服务没必要为它做一次查询,而且空串在缓存里
 	// 会变成一个永远命中的 key。
 	if token == "" {
-		return 0, gateway.ErrAuthFailed
+		return 0, authcontract.ErrAuthFailed
 	}
 	key := sha256.Sum256([]byte(token))
 
@@ -211,7 +211,7 @@ func (c *Client) Authenticate(ctx context.Context, token, device string) (int64,
 		if uid == 0 {
 			// 负缓存:上游明确判过无效的 token,不必再问一次。
 			c.negative.Add(1)
-			return 0, gateway.ErrAuthFailed
+			return 0, authcontract.ErrAuthFailed
 		}
 		c.hits.Add(1)
 		return uid, nil
@@ -250,7 +250,7 @@ func (c *Client) Authenticate(ctx context.Context, token, device string) (int64,
 			c.remove(key)
 			// 负缓存:确定性拒绝写一个短 TTL 的 uid=0 条目,挡重连风暴。
 			c.putNegative(key)
-			return 0, gateway.ErrAuthFailed
+			return 0, authcontract.ErrAuthFailed
 		}
 		// 熔断:上游连续失败时不再逐次等 Timeout,直接走 stale。
 		c.recordBreakerFailure()
@@ -273,7 +273,7 @@ func (c *Client) Authenticate(ctx context.Context, token, device string) (int64,
 			return uid, nil
 		}
 		c.upstream.Add(1)
-		return 0, gateway.ErrAuthFailed
+		return 0, authcontract.ErrAuthFailed
 	}
 	return v.(int64), nil
 }
@@ -471,4 +471,4 @@ func tokenPrefix(key [32]byte) string {
 	return hex.EncodeToString(key[:4])
 }
 
-var _ gateway.Authenticator = (*Client)(nil)
+var _ authcontract.Authenticator = (*Client)(nil)

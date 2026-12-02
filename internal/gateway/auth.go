@@ -2,31 +2,20 @@ package gateway
 
 import (
 	"context"
-	"errors"
+
+	"github.com/plsenp/linkx/internal/authcontract"
 )
 
-// ErrAuthFailed 是 token 无效的统一错误。不要向客户端区分"不存在"与"过期":
-// 那等于给出枚举 oracle。
-var ErrAuthFailed = errors.New("gateway: authentication failed")
+// ErrAuthFailed / Authenticator / AuthenticatorFunc 的契约已下沉到
+// internal/authcontract(CL-01):authclient 曾经为了拿它们反向 import
+// gateway,导致 media 链入整套 gwx。这里保留别名,包内与调用方代码不变。
+var ErrAuthFailed = authcontract.ErrAuthFailed
 
-// Authenticator 把 token 换成 uid。
-//
-// device 是客户端声明的设备标识,原样往下传,由实现决定要不要用。传它的
-// 理由是「同一 token 出现在多个设备上」是认证服务能做的判断,而网关只看得见
-// 自己这一条连接。**它是客户端可控的,不能作为授权依据** —— 授权归认证服务。
-//
-// 返回 uid,不返回 device:device 用于顶号判定,不承担安全语义。
-// 实现必须并发安全(每条连接的 OnMessage 都会调)。
-type Authenticator interface {
-	Authenticate(ctx context.Context, token, device string) (uid int64, err error)
-}
+// Authenticator 把 token 换成 uid(见 authcontract 的接口注释)。
+type Authenticator = authcontract.Authenticator
 
 // AuthenticatorFunc 让函数直接满足接口,便于测试与接入方注入。
-type AuthenticatorFunc func(ctx context.Context, token, device string) (int64, error)
-
-func (f AuthenticatorFunc) Authenticate(ctx context.Context, token, device string) (int64, error) {
-	return f(ctx, token, device)
-}
+type AuthenticatorFunc = authcontract.AuthenticatorFunc
 
 // StaticTokens 是开发与联调用的静态 token 表(token → uid)。
 //

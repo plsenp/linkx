@@ -440,6 +440,33 @@ type shutdownEntry interface {
 //
 // 返回的错误已记过账(WaitFirst 消费掉的那一个不在其中);Pending>0 说明
 // 有子系统没在超时内退出,打告警后继续返回 —— 进程已经走到这里,能做的
+// Subsystem 是入口服务的一个可注册子系统。
+type Subsystem struct {
+	Name string
+	Run  func() error
+}
+
+// Subsystems 返回入口服务的公共子系统清单(grpc / relay / admin / cold-http)。
+//
+// core 与 ingress 曾经各写一份 g.Go 注册样板:两边的重叠项(4 个)必须
+// 逐字一致,漏改一边就会出现「进程起来了但某个服务没监听」——而这类问题
+// 只在真正用到该服务时才暴露。清单只有一份后,新增/删除子系统改这里,
+// 调用方用 for-range 注册,再追加自己特有的子系统(core 的 sequencer /
+// store / pusher)。
+func (e *Entry) Subsystems(rootCtx context.Context) []Subsystem {
+	out := []Subsystem{
+		{Name: "grpc", Run: e.ServeGRPC},
+		{Name: "relay", Run: func() error { return e.RelayRun(rootCtx) }},
+	}
+	if e.HasAdmin() {
+		out = append(out, Subsystem{Name: "admin-grpc", Run: e.ServeAdmin})
+	}
+	if e.HasColdHTTP() {
+		out = append(out, Subsystem{Name: "cold-http", Run: e.ServeColdHTTP})
+	}
+	return out
+}
+
 // 只有留下可排查的日志。
 func ShutdownEntry(
 	ctx context.Context,

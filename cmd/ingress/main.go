@@ -91,13 +91,10 @@ func run(path string) error {
 	g := app.NewGroup(4)
 	wire.RegisterIngressMetrics(rt.Metrics(), entry.IngressStats)
 	wire.RegisterConvMetrics(rt.Metrics(), entry.RelayStats)
-	g.Go("grpc", entry.ServeGRPC)
-	g.Go("relay", func() error { return entry.RelayRun(rootCtx) })
-	if entry.HasAdmin() {
-		g.Go("admin-grpc", entry.ServeAdmin)
-	}
-	if entry.HasColdHTTP() {
-		g.Go("cold-http", entry.ServeColdHTTP)
+	// 入口公共子系统(grpc/relay/admin/cold-http)的注册只有一份实现,
+	// 见 wire.Entry.Subsystems —— core 与 ingress 不再各写一遍。
+	for _, sub := range entry.Subsystems(rootCtx) {
+		g.Go(sub.Name, sub.Run)
 	}
 
 	log.Info("ingress started",

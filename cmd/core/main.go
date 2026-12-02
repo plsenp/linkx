@@ -119,13 +119,10 @@ func run(path string) error {
 	// store / pusher。容量给上界,计数由 Group 负责。
 	g := app.NewGroup(8)
 	g.Go("sequencer", func() error { return runner.Run(rootCtx) })
-	g.Go("grpc", entry.ServeGRPC)
-	g.Go("relay", func() error { return entry.RelayRun(rootCtx) })
-	if entry.HasAdmin() {
-		g.Go("admin-grpc", entry.ServeAdmin)
-	}
-	if entry.HasColdHTTP() {
-		g.Go("cold-http", entry.ServeColdHTTP)
+	// 入口公共子系统(grpc/relay/admin/cold-http)的注册只有一份实现,
+	// 见 wire.Entry.Subsystems —— core 与 ingress 不再各写一遍。
+	for _, sub := range entry.Subsystems(rootCtx) {
+		g.Go(sub.Name, sub.Run)
 	}
 
 	// ---- store:消费 kafka-seq 落库 ----

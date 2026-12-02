@@ -633,6 +633,7 @@ func (w *Worker) process(r *RawRecord) error {
 		ClientMsgID: r.ClientMsgID,
 		Kind:        r.Kind,
 		Device:      r.Device,
+		TraceParent: r.TraceParent,
 		Body:        r.Body,
 	}, func(err error) { w.onAck(k, seq, reply, err) })
 	return nil

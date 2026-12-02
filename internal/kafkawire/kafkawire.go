@@ -15,12 +15,13 @@ package kafkawire
 // 记录头约定。raw 与 kafka-seq 的消费方(ingress / store / pusher)共用
 // 这些常量。
 const (
-	HdrSender      = "sender"  // raw:发送者 uid
-	HdrClientMsgID = "cmid"    // raw:客户端消息 id
-	HdrReply       = "reply"   // raw:NATS reply subject,可空
-	HdrKind        = "kind"    // raw:消息种类,空=用户消息;sequencer 不解释它
-	HdrDevice      = "device"  // raw:发送端设备标识,空=未知;只做风控/多端策略,不落库
-	HdrSeq         = "seq"     // seq:8B 大端
-	HdrTs          = "ts"      // seq:8B 大端,单调时间包络(ms)
-	HdrRawOffset   = "raw_off" // seq:8B 大端,对应 raw offset
+	HdrSender      = "sender"      // raw:发送者 uid
+	HdrClientMsgID = "cmid"        // raw:客户端消息 id
+	HdrReply       = "reply"       // raw:NATS reply subject,可空
+	HdrKind        = "kind"        // raw:消息种类,空=用户消息;sequencer 不解释它
+	HdrDevice      = "device"      // raw:发送端设备标识,空=未知;只做风控/多端策略,不落库
+	HdrTraceParent = "traceparent" // raw/seq:W3C traceparent,异步链路追踪(OB-01)
+	HdrSeq         = "seq"         // seq:8B 大端
+	HdrTs          = "ts"          // seq:8B 大端,单调时间包络(ms)
+	HdrRawOffset   = "raw_off"     // seq:8B 大端,对应 raw offset
 )

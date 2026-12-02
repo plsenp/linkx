@@ -36,6 +36,7 @@ const (
 	HdrTs          = kafkawire.HdrTs
 	HdrRawOffset   = kafkawire.HdrRawOffset
 	HdrDevice      = kafkawire.HdrDevice
+	HdrTraceParent = kafkawire.HdrTraceParent
 )
 
 // RawRecord 是 raw topic 里一条已解析的记录。Key=conv_id。
@@ -48,6 +49,9 @@ type RawRecord struct {
 	Reply       string
 	Kind        string // 消息种类,空=用户消息。sequencer 不解释,只透传
 	Device      string // 发送端设备标识,只透传(不参与定序)
+	// TraceParent 是 W3C traceparent,异步链路追踪(OB-01):ingress 注入、
+	// sequencer 原样带到 kafka-seq,store/pusher 恢复后能看到整条链。
+	TraceParent string
 	Body        []byte
 }
 
@@ -62,6 +66,7 @@ type OutRecord struct {
 	ClientMsgID string
 	Kind        string
 	Device      string
+	TraceParent string
 	Body        []byte
 }
 

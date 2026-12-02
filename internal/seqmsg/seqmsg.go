@@ -32,6 +32,9 @@ type Message struct {
 	Body      []byte
 	Ts        int64
 	RawOffset int64
+	// TraceParent 是 W3C traceparent(来自 raw/seq record header)。
+	// store/pusher 用它把消费端 span 挂回生产端(OB-01)。
+	TraceParent string
 	// Device 是发送端设备标识(如 "ios"/"web"),空=未知。
 	// 它只用于风控/多端策略这类下游判断,不落库(conv_msg 没有 device 列):
 	// 落库会让每条消息多一个几乎不查的列,而需要时从 Kafka header 里拿。
@@ -73,6 +76,8 @@ func Parse(r *kgo.Record) (Message, error) {
 			m.Kind = string(h.Value)
 		case kafkawire.HdrDevice:
 			m.Device = string(h.Value)
+		case kafkawire.HdrTraceParent:
+			m.TraceParent = string(h.Value)
 		case kafkawire.HdrRawOffset:
 			if len(h.Value) == 8 {
 				m.RawOffset = int64(binary.BigEndian.Uint64(h.Value))

@@ -631,6 +631,8 @@ func convert(recs []*kgo.Record) []seq.RawRecord {
 				o.Kind = string(h.Value)
 			case seq.HdrDevice:
 				o.Device = string(h.Value)
+			case seq.HdrTraceParent:
+				o.TraceParent = string(h.Value)
 			}
 		}
 	}
@@ -672,6 +674,11 @@ func (s *sink) Emit(o seq.OutRecord, done func(error)) {
 	// 也能拿到设备,不必回头查 raw。
 	if o.Device != "" {
 		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: seq.HdrDevice, Value: []byte(o.Device)})
+	}
+	// traceparent 原样透传到 kafka-seq:异步链路的下一跳(store/pusher)
+	// 靠它把消费端 span 挂回生产端。
+	if o.TraceParent != "" {
+		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: seq.HdrTraceParent, Value: []byte(o.TraceParent)})
 	}
 	s.cl.Produce(context.Background(), rec, func(_ *kgo.Record, err error) { done(err) })
 }

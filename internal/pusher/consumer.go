@@ -10,6 +10,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/plsenp/linkx/internal/deliver"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/seqmsg"
 )
 
@@ -113,6 +114,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 
 		recs, msgs := c.decode(fetches)
+		if len(msgs) > 0 {
+			// 异步链路:从记录头恢复 trace ctx(OB-01)。
+			if tp := msgs[0].TraceParent; tp != "" {
+				ctx = obs.ExtractKafka(ctx, obs.KafkaHeaderCarrier{"traceparent": tp})
+			}
+		}
 		if len(recs) == 0 {
 			continue
 		}

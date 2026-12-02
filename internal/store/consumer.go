@@ -10,6 +10,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/plsenp/linkx/internal/seqmsg"
 )
 
@@ -121,6 +122,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 		recs, msgs := c.decode(fetches)
 		if len(msgs) > 0 {
+			// 异步链路:从记录头恢复 trace ctx(OB-01),后续日志/span 能挂回
+			// 生产端。取批次首条的 traceparent —— 一批记录通常来自同一条
+			// 发送链路,逐条恢复只会多分配。
+			if tp := msgs[0].TraceParent; tp != "" {
+				ctx = obs.ExtractKafka(ctx, obs.KafkaHeaderCarrier{"traceparent": tp})
+			}
 			n, skipped, err := insertWithRetry(ctx, c.st.Insert, msgs, c.log)
 			if err != nil {
 				// 进程关停:没写完的批不提交,下次启动从检查点重读。

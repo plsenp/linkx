@@ -25,6 +25,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/plsenp/linkx/internal/deliver"
 	"github.com/plsenp/linkx/internal/kafkawire"
+	"github.com/plsenp/linkx/internal/obs"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -198,6 +199,11 @@ func (i *Ingress) Send(ctx context.Context, m deliver.Outbound) (deliver.Result,
 	// device 原样带给下游(风控/多端策略);空值不写。
 	if m.Device != "" {
 		headers = append(headers, kgo.RecordHeader{Key: kafkawire.HdrDevice, Value: []byte(m.Device)})
+	}
+	// 异步链路:把当前 trace context 写进 raw header。没有活跃 span 时
+	// InjectKafka 返回空(不写空 header)。
+	for k, v := range obs.InjectKafka(ctx) {
+		headers = append(headers, kgo.RecordHeader{Key: k, Value: []byte(v)})
 	}
 
 	rec := &kgo.Record{

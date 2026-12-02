@@ -15,11 +15,25 @@ import (
 const DefaultDeliveryTimeout = 30 * time.Second
 
 // StageObserver 观测定序处理的阶段耗时。接口放本包,不让埋点引入指标依赖。
-// 阶段:prefetch(只读查询)、process(emit 到 kafka-seq)、snapshot(快照落库)、
-// total(整批处理)。
 type StageObserver interface {
 	Observe(stage string, d time.Duration)
 }
+
+// 阶段名是指标标签的取值,不允许改名(告警/面板按它们筛选)。
+const (
+	StagePrefetch = "prefetch" // 只读查询(LoadConvSeq/去重段)
+	StageProcess  = "process"  // 本批记录的处理(分配 seq + emit 调用)
+	StageSnapshot = "snapshot" // 快照落库
+	StageTotal    = "total"    // 整批处理
+	// StageRawAge 是「Kafka 记录时间戳 → worker 开始处理」的延迟:包含
+	// poll 拉取、dispatch 队列排队。它是 reply 等待里最大的盲区。
+	StageRawAge = "raw_age"
+	// StageEmitAck 是「emit 到 kafka-seq → produce ack 回调」的延迟:
+	// process 阶段只测了 emit 调用本身,真正的 produce 等待在这里。
+	StageEmitAck = "emit_ack"
+	// StageReply 是 onAck 里发布 NATS 回复的耗时(本地 publish,通常很小)。
+	StageReply = "reply"
+)
 
 type Config struct {
 	Partition        int32
@@ -453,17 +467,24 @@ func (w *Worker) loadDedup(ctx context.Context) error {
 func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 	start := time.Now()
 	if w.observer != nil {
-		defer func() { w.observer.Observe("total", time.Since(start)) }()
+		defer func() { w.observer.Observe(StageTotal, time.Since(start)) }()
 	}
 	if err := w.failure(); err != nil {
 		return err
+	}
+	// rawAge 取批内首条:批是顺序处理的,首条最老,它的年龄就是「这条记录
+	// 等了我多久」。TsMillis 是 Kafka 的 LogAppendTime,所以这个值包含
+	// broker 内排队 + poll 拉取 + dispatch 队列等待 —— reply 延迟里最大的
+	// 盲区就在这里。
+	if w.observer != nil && len(batch) > 0 {
+		w.observer.Observe(StageRawAge, time.Since(time.UnixMilli(batch[0].TsMillis)))
 	}
 	prefetchStart := time.Now()
 	if err := w.prefetch(ctx, batch); err != nil {
 		return err
 	}
 	if w.observer != nil {
-		w.observer.Observe("prefetch", time.Since(prefetchStart))
+		w.observer.Observe(StagePrefetch, time.Since(prefetchStart))
 	}
 	processStart := time.Now()
 	for i := range batch {
@@ -493,7 +514,7 @@ func (w *Worker) handleBatch(ctx context.Context, batch []RawRecord) error {
 		}
 	}
 	if w.observer != nil {
-		w.observer.Observe("process", time.Since(processStart))
+		w.observer.Observe(StageProcess, time.Since(processStart))
 	}
 	w.mu.Lock()
 	w.dedup.evict(w.nextTs - w.windowMs)
@@ -646,6 +667,7 @@ func (w *Worker) process(r *RawRecord) error {
 
 	reply := r.Reply
 	// Emit 必须在锁外调用:done 可能被同步调用并重新获取 mu。
+	emitAt := time.Now()
 	w.sink.Emit(OutRecord{
 		Partition:   w.cfg.Partition,
 		Conv:        r.Conv,
@@ -658,7 +680,14 @@ func (w *Worker) process(r *RawRecord) error {
 		Device:      r.Device,
 		TraceParent: r.TraceParent,
 		Body:        r.Body,
-	}, func(err error) { w.onAck(k, seq, reply, err) })
+	}, func(err error) {
+		if w.observer != nil {
+			// emit_ack:从 emit 调用到 produce 回调 —— Kafka produce 的
+			// 真实等待(含 broker 侧 batching/排队),失败路径也记录。
+			w.observer.Observe(StageEmitAck, time.Since(emitAt))
+		}
+		w.onAck(k, seq, reply, err)
+	})
 	return nil
 }
 
@@ -679,7 +708,11 @@ func (w *Worker) onAck(k dedupKey, seq int64, reply string, err error) {
 	w.cond.Broadcast()
 	w.mu.Unlock()
 
+	replyStart := time.Now()
 	w.rep.Reply(reply, Reply{Status: StatusOK, Seq: seq})
+	if w.observer != nil {
+		w.observer.Observe(StageReply, time.Since(replyStart))
+	}
 	for _, s := range waiters {
 		w.rep.Reply(s, Reply{Status: StatusOK, Seq: seq, Duplicate: true})
 	}
@@ -741,7 +774,7 @@ func (w *Worker) trySnapshot(ctx context.Context) error {
 		snapStart := time.Now()
 		err := w.st.Snapshot(pctx, snap)
 		if w.observer != nil {
-			w.observer.Observe("snapshot", time.Since(snapStart))
+			w.observer.Observe(StageSnapshot, time.Since(snapStart))
 		}
 		w.persistDone <- persistResult{p: p, err: err} // 容量 1 且同时只有一个在途
 	}()

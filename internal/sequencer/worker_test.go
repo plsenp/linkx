@@ -900,3 +900,51 @@ func TestLoadConvSeqCancelledDuringRetryIsCleanShutdown(t *testing.T) {
 		t.Fatalf("worker exited with %v, want nil(关停不算故障)", err)
 	}
 }
+
+// stageRecorder 记录观测到的阶段名与次数。
+type stageRecorder struct {
+	mu     sync.Mutex
+	stages map[string]int
+}
+
+func (o *stageRecorder) Observe(stage string, _ time.Duration) {
+	o.mu.Lock()
+	if o.stages == nil {
+		o.stages = make(map[string]int)
+	}
+	o.stages[stage]++
+	o.mu.Unlock()
+}
+
+func (o *stageRecorder) has(stage string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stages[stage] > 0
+}
+
+// TestWorkerObservesReplyStages 验证 reply 延迟拆解的三个埋点都存在:
+// raw_age(poll/队列排队)、emit_ack(produce 等待)、reply(NATS 发布)。
+//
+// 这三个值合起来解释「ingress 等 seq 的 8ms 花在哪」—— handleBatch 只有
+// 0.1ms,其余全在这三段里。
+func TestWorkerObservesReplyStages(t *testing.T) {
+	st := newFakeStore()
+	sink, rep := &fakeSink{}, newFakeReplier()
+	w := newTestWorker(st, sink, rep, 5*time.Minute)
+	obsRec := &stageRecorder{}
+	w.observer = obsRec
+	cancel, _ := start(w)
+
+	w.In() <- []RawRecord{rec(0, 1000, "A", "u1", "m1")}
+	waitFor(t, 3*time.Second, "reply", func() bool { return rep.count() == 1 })
+	cancel()
+
+	for _, stage := range []string{
+		StageRawAge, StageEmitAck, StageReply,
+		StagePrefetch, StageProcess, StageTotal,
+	} {
+		if !obsRec.has(stage) {
+			t.Fatalf("缺少阶段观测 %q", stage)
+		}
+	}
+}

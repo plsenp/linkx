@@ -80,7 +80,7 @@ if want go; then
 	done
 	[ "$missing" = 0 ] || exit 1
 	latest_num=$(ls migrations/*.sql | tail -1 | sed 's/.*\///' | cut -c1-4)
-	for f in docs/seq.md docs/observability.md; do
+	for f in docs/reference/sequencer/invariants.md docs/reference/runtime/observability.md; do
 		got=$(grep -oE '0001[^0-9]+[0-9]{4}' "$f" 2>/dev/null | grep -oE '[0-9]{4}$' | tail -1)
 		if [ -n "$got" ] && [ "$got" != "$latest_num" ]; then
 			echo "$f 的适用版本($got)与实际最新 migration($latest_num)不一致" >&2
@@ -88,6 +88,9 @@ if want go; then
 		fi
 	done
 	echo "文档目录与迁移版本号一致(migrations 最新 $latest_num)"
+
+	step "文档索引与链接"
+	go run ./tools/docsgen -check
 
 	step "go build"
 	go build ./...

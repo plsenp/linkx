@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench ci sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
+.PHONY: proto sqlc gen test build bench ci docs docs-check sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -38,6 +38,12 @@ build:
 
 bench:
 	go test -bench . -benchmem -run '^$$' ./internal/gateway/
+
+# 文档索引:生成 docs/INDEX.md;CI 用 docs-check 校验 frontmatter/链接/索引。
+docs:
+	go run ./tools/docsgen
+docs-check:
+	go run ./tools/docsgen -check
 
 # SDK 侧的校验。wire 基准是服务端(gwx codec)生成的,Rust core 与它是同一份
 # 字节基准;改协议/分帧后先跑这三个。

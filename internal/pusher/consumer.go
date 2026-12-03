@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -152,21 +153,15 @@ func (c *Consumer) decode(fetches kgo.Fetches) ([]*kgo.Record, []seqmsg.Message)
 	return recs, msgs
 }
 
-// deliverWithBudget 退避重试同一批,直到成功、超过 RetryBudget 或 ctx 取消。
+// deliverWithBudget 在重试预算内重试「失败的组」,预算耗尽后放弃并提交整批。
 //
-// 返回 false 只在进程关停时:此时整批不提交。超过预算返回 true(放弃并提交):
-// 这批消息仍在 conv_msg 里,客户端重连能拉到,不提交只会让整个分区停在这里。
-//
-// Deliver 返回 error 意味着「谁该收」没算出来、一条都没推,所以重试整批不会
-// 造成重复推送;网关推送失败不返回 error,不在重试范围内。
+// done 的语义从「连续前缀长度」改成「成功组的记录数」:组间并行后完成
+// 顺序不再是批内顺序,按前缀切片重试会重复处理前缀之后的成功组(无害但
+// 浪费预算)。重试只作用于失败的组,组内重新串行 —— 与原来的语义等价,
+// 只是重试单位从「前缀切片」变成「失败组集合」。
 func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message) bool {
 	budget := c.fan.cfg.RetryBudget
 	var elapsed, backoff time.Duration
-	// done 是本批已成功推送的前缀长度。重试只作用于 msgs[done:] ——
-	// 原实现整批重试会把前半批已成功的 conv 再推一遍(重试预算 2m 内约
-	// 20 次),用户看到重复推送,而「Deliver 返回 error 意味着一 条都没推」
-	// 只在单条路径成立。
-	done := 0
 
 	// push 预算是「整批推送阶段(含重试)」的总时限:单个网关黑洞时
 	// pushAll 对每条消息同步等 PushTimeout,一批几百条就能让实例数分钟
@@ -179,15 +174,16 @@ func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message)
 	pushCtx, pushCancel := context.WithTimeout(ctx, pushBudget)
 	defer pushCancel()
 
+	groups := splitConvGroups(msgs)
+	total := len(msgs)
 	for {
-		n, err := c.processMessages(pushCtx, msgs[done:])
-		done += n
+		failed, err := c.processGroups(pushCtx, groups)
+		done := total - recordsOf(failed)
 		if err == nil {
 			if pushCtx.Err() != nil {
 				// 预算在推送过程中耗尽:本批可能部分/全部推送被放弃。
-				// 计整批而不是「未处理数」:processMessages 对推送失败只计数
-				// 不返回 error,pushAll 内部已经推了多少条这里看不到
-				// (done 只反映「算收件人」的成功数)。
+				// 计整批而不是「未处理数」:processGroup 对推送失败只计数
+				// 不返回 error,实际推了多少条这里看不到。
 				c.fan.c.BudgetExhausted.Add(int64(len(msgs)))
 				c.log.Warn("push budget exhausted mid-batch, committing with partial delivery",
 					"msgs", len(msgs), "budget", c.fan.cfg.PushBudget)
@@ -220,70 +216,173 @@ func (c *Consumer) deliverWithBudget(ctx context.Context, msgs []seqmsg.Message)
 		case <-ctx.Done():
 			return false
 		}
+		groups = failed
 	}
 }
 
-// processMessages 处理一批已解析的消息,返回第一个错误。
+// msgGroup 是同一会话的连续记录段。组内按 offset 顺序处理(顺序保证),
+// 不同组之间没有依赖,可以并行。
+type msgGroup struct {
+	start int // 组首记录在批内的下标(诊断 / 失败重试用)
+	msgs  []seqmsg.Message
+}
+
+// splitConvGroups 把一批记录按会话切成连续组。
 //
-// 攒批:一次 poll 里同一个会话的连续用户消息合成一批,共享一次收件人与
-// 在线查询。实测(一万人群)稳态下一次 poll 平均拿到 2 条同会话记录,积压时
-// p90 四百多条 —— 所以不需要引入时间窗口去「等」,poll 的天然批次就够了。
+// 同一 conv 的记录必须落在同一组:组内串行是「同会话顺序」的唯一保证。
+// 事件消息不单独成组 —— 它和同 conv 的后续消息有先后关系(事件先失效
+// 成员缓存,后续消息才能查到新成员),切开并行会破坏这个顺序。
+func splitConvGroups(msgs []seqmsg.Message) []msgGroup {
+	// 按 conv 全局归组,不能只切「连续段」:一次 poll 返回的是多个分区的
+	// 合并结果,同 conv 的记录会和其他分区的记录交错出现。按连续段切会把
+	// 同一会话拆成两组并行处理,直接破坏「同 conv 有序」这个前提。
+	//
+	// 组的 start 取组内首条记录在批内的下标(重试与诊断用);组内保持
+	// 批内相对顺序(即 Kafka 分区内的 offset 顺序)。
+	byConv := make(map[string]int, 8)
+	var groups []msgGroup
+	for i, m := range msgs {
+		idx, ok := byConv[m.Conv]
+		if !ok {
+			idx = len(groups)
+			byConv[m.Conv] = idx
+			groups = append(groups, msgGroup{start: i})
+		}
+		groups[idx].msgs = append(groups[idx].msgs, m)
+	}
+	return groups
+}
+
+// processMessages 处理一批记录,组间并行、组内串行。
 //
-// 会话事件不能进批:它会让成员缓存失效,事件前后的消息收件人可能不同。
-// 遇到事件时先把已攒的冲掉,再单独处理它。
-//
-// 出错后不再处理后续记录:Deliver 的错误只来自查库或查在线的系统级故障,
-// 后面那些记录会遇到同一个故障,逐个试只是把故障期间的时间耗在重试上。
-// 整批留给 deliverWithBudget 重试。
+// 返回「成功处理的记录数」与第一个错误;失败组由 deliverWithBudget 重试。
+// 并行只发生在批内处理阶段 —— offset 提交仍由 Run 在整批 barrier 之后
+// 一次性完成,因为 Kafka 的 committed offset 是分区级位置,不能按 conv 跳:
+// 跳过未完成的 conv 会在崩溃时丢推送。最坏情况是「已处理组重复推送」,
+// 客户端按 (conv, seq) 去重吸收。
 func (c *Consumer) processMessages(ctx context.Context, msgs []seqmsg.Message) (processed int, first error) {
-	var (
-		curConv  string
-		curMsgs  []seqmsg.Message
-		curStart int // curMsgs[0] 在 msgs 里的下标
-	)
-	flush := func() {
-		if len(curMsgs) > 0 && first == nil {
-			if err := c.fan.DeliverBatch(ctx, curMsgs); err != nil {
-				first = fmt.Errorf("conv=%s seq=%d..%d (%d 条): %w",
-					curConv, curMsgs[0].Seq, curMsgs[len(curMsgs)-1].Seq, len(curMsgs), err)
-			} else {
-				processed = curStart + len(curMsgs)
+	groups := splitConvGroups(msgs)
+	failed, first := c.processGroups(ctx, groups)
+	failedSet := make(map[int]bool, len(failed))
+	for _, g := range failed {
+		failedSet[g.start] = true
+	}
+	for _, g := range groups {
+		if !failedSet[g.start] {
+			processed += len(g.msgs)
+		}
+	}
+	return processed, first
+}
+
+// processGroups 并行处理若干组(组内串行),返回失败的组与第一个错误。
+//
+// 失败组继续处理其余组:不同 conv 的失败原因可能独立(某个群成员查询
+// 失败不该让其他群的消息卡住),全部失败组收集后由调用方统一重试。
+func (c *Consumer) processGroups(ctx context.Context, groups []msgGroup) (failed []msgGroup, first error) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	conc := c.fan.cfg.BatchConcurrency
+	if conc <= 1 || len(groups) == 1 {
+		// 单组/串行:不为一个组付 goroutine 开销。
+		for _, g := range groups {
+			if ctx.Err() != nil {
+				failed = append(failed, g)
+				continue
+			}
+			if err := c.processGroup(ctx, g); err != nil {
+				failed = append(failed, g)
+				if first == nil {
+					first = err
+				}
 			}
 		}
-		// 复用底层数组:DeliverBatch 是同步的,返回时已经不再引用它。
-		curMsgs = curMsgs[:0]
+		return failed, first
 	}
 
-	for i, m := range msgs {
-		if first != nil {
-			return processed, first
-		}
-		if m.Kind == deliver.KindConvEvent {
-			flush()
-			if first != nil {
-				return processed, first
-			}
-			if err := c.fan.Deliver(ctx, m); err != nil {
-				first = fmt.Errorf("conv=%s seq=%d: %w", m.Conv, m.Seq, err)
-				return processed, first
-			}
-			processed = i + 1
-			// 事件之后的消息要用新的成员集合,不能让它们接上前一批。
-			curConv = ""
+	// 并行路径:信号量限并发,错误按组下标收集(保证 first 是「组顺序上的
+	// 第一个错误」,与串行语义一致,便于测试与日志诊断)。
+	sem := make(chan struct{}, conc)
+	errs := make([]error, len(groups))
+	var wg sync.WaitGroup
+	for i := range groups {
+		g := groups[i]
+		wg.Add(1)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			// 预算耗尽:未启动的组标记为未完成(errs[i] 非 nil)。
+			errs[i] = ctx.Err()
+			wg.Done()
 			continue
 		}
-		if m.Conv != curConv {
-			flush()
-			if first != nil {
-				return processed, first
+		go func(idx int, g msgGroup) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := c.processGroup(ctx, g); err != nil {
+				errs[idx] = err
 			}
-			curConv = m.Conv
-			curStart = i
-		}
-		curMsgs = append(curMsgs, m)
+		}(i, g)
 	}
-	flush()
-	return processed, first
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			failed = append(failed, groups[i])
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	return failed, first
+}
+
+// processGroup 处理一个会话段:普通消息攒批走 DeliverBatch,事件单独走
+// Deliver(事件会先失效成员缓存,必须排在它后面的消息之前)。
+func (c *Consumer) processGroup(ctx context.Context, g msgGroup) error {
+	var (
+		cur  []seqmsg.Message
+		head *seqmsg.Message // cur[0],错误信息用
+	)
+	flush := func() error {
+		if len(cur) == 0 {
+			return nil
+		}
+		if err := c.fan.DeliverBatch(ctx, cur); err != nil {
+			return fmt.Errorf("conv=%s seq=%d..%d (%d 条): %w",
+				head.Conv, head.Seq, cur[len(cur)-1].Seq, len(cur), err)
+		}
+		cur = cur[:0]
+		head = nil
+		return nil
+	}
+	for i := range g.msgs {
+		m := g.msgs[i]
+		if m.Kind == deliver.KindConvEvent {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := c.fan.Deliver(ctx, m); err != nil {
+				return fmt.Errorf("conv=%s seq=%d: %w", m.Conv, m.Seq, err)
+			}
+			continue
+		}
+		if head == nil {
+			head = &m
+		}
+		cur = append(cur, m)
+	}
+	return flush()
+}
+
+// recordsOf 返回若干组的记录总数。
+func recordsOf(groups []msgGroup) int {
+	n := 0
+	for _, g := range groups {
+		n += len(g.msgs)
+	}
+	return n
 }
 
 func (c *Consumer) commit(ctx context.Context, recs []*kgo.Record) {

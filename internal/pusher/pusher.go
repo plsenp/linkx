@@ -71,6 +71,16 @@ type Config struct {
 	// 串行 201ms,4 路并发 43ms,8 路 37ms —— 再加就平了。Redis 是单线程,
 	// 并发只用来填满往返间隙,开太多只会增加调度和内存峰值。
 	LookupConcurrency int
+	// BatchConcurrency 是一批记录内「不同会话」的并行处理度,默认 8。
+	//
+	// 批内处理原本是单 goroutine 串行:每个 conv 的 DeliverBatch 要同步等
+	// Redis(presence)+ 网关 Push RPC,一条 0.5ms 的往返串起来就是单实例
+	// 吞吐天花板(~2.7k msg/s,见 docs/bench.md)。不同 conv 之间没有顺序
+	// 依赖,可以并行;同 conv 仍由组内串行保证有序。
+	//
+	// 注意它只决定「组间并行度」,不改变 offset 提交语义:提交仍是整批
+	// barrier 之后的单点提交(Kafka offset 是分区位置,不能按 conv 跳)。
+	BatchConcurrency int
 	// PushTimeout 是单次 Push RPC 的超时,默认 3s。
 	// 它只覆盖「网关把帧塞进各连接的队列」,不等待客户端收到。
 	PushTimeout time.Duration
@@ -107,6 +117,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.LookupConcurrency <= 0 {
 		c.LookupConcurrency = 4
+	}
+	if c.BatchConcurrency <= 0 {
+		c.BatchConcurrency = 8
 	}
 	if c.PushTimeout <= 0 {
 		c.PushTimeout = 3 * time.Second

@@ -152,7 +152,7 @@ func testConfig() Config {
 	}
 }
 
-func newFanout(t *testing.T, mem *fakeMembers, pres *fakePresence, cli *fakeClient, cfg Config) *Fanout {
+func newFanout(t *testing.T, mem GroupMembers, pres *fakePresence, cli *fakeClient, cfg Config) *Fanout {
 	t.Helper()
 	f, err := NewFanout(mem, pres, cli, cfg)
 	if err != nil {

@@ -231,3 +231,105 @@ func TestDeliverWithBudgetRetriesOnlyRemaining(t *testing.T) {
 		t.Fatalf("Dead = %d, want 0(重试后成功)", got)
 	}
 }
+
+// slowMembers 给成员查询加延迟:用来证明不同会话的组是并行处理的。
+type slowMembers struct {
+	byID  map[string][]int64
+	delay time.Duration
+
+	mu    sync.Mutex
+	calls int
+}
+
+func (m *slowMembers) ActiveMembers(ctx context.Context, conv string) ([]int64, error) {
+	m.mu.Lock()
+	m.calls++
+	m.mu.Unlock()
+	select {
+	case <-time.After(m.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return m.byID[conv], nil
+}
+
+// TestProcessGroupsRunInParallel 验证不同会话的组真的并行:三组的成员查询
+// 各延迟 60ms,串行要 180ms,并行应在 ~60-100ms 内完成。
+func TestProcessGroupsRunInParallel(t *testing.T) {
+	mem := &slowMembers{
+		byID:  map[string][]int64{"g:A": {1}, "g:B": {2}, "g:C": {3}},
+		delay: 60 * time.Millisecond,
+	}
+	pres := &fakePresence{byUID: map[int64][]string{
+		1: {"gw:9091"}, 2: {"gw:9091"}, 3: {"gw:9091"},
+	}}
+	cli := &fakeClient{}
+	c := &Consumer{fan: newFanout(t, mem, pres, cli, testConfig()), log: testLogger()}
+	msgs := []seqmsg.Message{
+		{Conv: "g:A", Seq: 1, Sender: 1},
+		{Conv: "g:B", Seq: 1, Sender: 2},
+		{Conv: "g:C", Seq: 1, Sender: 3},
+	}
+
+	start := time.Now()
+	if _, err := c.processMessages(context.Background(), msgs); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("三组耗时 %s, 看起来是串行(每条 60ms)", elapsed)
+	}
+}
+
+// failFirstMembers 只让指定会话的第一次查询失败,用于验证重试只作用于
+// 失败的组,已成功的组不会重复处理。
+type failFirstMembers struct {
+	failConv string
+
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func newFailFirstMembers(conv string) *failFirstMembers {
+	return &failFirstMembers{failConv: conv, calls: map[string]int{}}
+}
+
+func (m *failFirstMembers) ActiveMembers(_ context.Context, conv string) ([]int64, error) {
+	m.mu.Lock()
+	m.calls[conv]++
+	n := m.calls[conv]
+	m.mu.Unlock()
+	if conv == m.failConv && n == 1 {
+		return nil, errors.New("pg is down")
+	}
+	return nil, nil // 空群:不推送,也不需要 presence/client
+}
+
+func (m *failFirstMembers) count(conv string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls[conv]
+}
+
+// TestDeliverWithBudgetRetriesOnlyFailedGroups 验证重试单位是「失败的组」:
+// 组间并行后完成顺序不定,若按前缀切片重试会把已成功的组再推一遍。
+func TestDeliverWithBudgetRetriesOnlyFailedGroups(t *testing.T) {
+	mem := newFailFirstMembers("g:bad")
+	c := newTestConsumer(mem, 5*time.Second)
+	msgs := []seqmsg.Message{
+		{Conv: "g:bad", Seq: 1, Sender: 1},
+		{Conv: "g:good", Seq: 1, Sender: 2},
+	}
+
+	if !c.deliverWithBudget(context.Background(), msgs) {
+		t.Fatal("expected the batch to finish, not shutdown")
+	}
+	if got := mem.count("g:bad"); got != 2 {
+		t.Fatalf("失败会话查询 %d 次, want 2(失败一次 + 重试一次)", got)
+	}
+	if got := mem.count("g:good"); got != 1 {
+		t.Fatalf("成功会话查询 %d 次, want 1(不能重复处理)", got)
+	}
+	if got := c.fan.c.Dead.Load(); got != 0 {
+		t.Fatalf("最终成功的批次不应计 dead, got %d", got)
+	}
+}

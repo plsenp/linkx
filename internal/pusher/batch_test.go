@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"sort"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -118,8 +119,10 @@ func TestProcessSplitsOnConvEvent(t *testing.T) {
 	}
 }
 
-// 不同会话不能合并 —— 收件人是两批人。
-func TestProcessSplitsOnConvChange(t *testing.T) {
+// 不同会话不能合并 —— 收件人是两批人。同一会话的记录即使被其他会话的
+// 记录交错(一次 poll 是多分区的合并结果,这是常态),也必须归到同一组:
+// 组内有序,跨组可以并行,不带顺序约束。
+func TestProcessGroupsByConv(t *testing.T) {
 	mem := &fakeMembers{byID: map[string][]int64{
 		"g:1": {1, 2},
 		"g:2": {3, 4},
@@ -138,11 +141,14 @@ func TestProcessSplitsOnConvChange(t *testing.T) {
 	if _, err := c.processMessages(context.Background(), msgs); err != nil {
 		t.Fatalf("process: %v", err)
 	}
-	if n := mem.callCount(); n != 3 {
-		t.Fatalf("成员查询 %d 次, want 3(每个会话各自一段)", n)
+	if n := mem.callCount(); n != 2 {
+		t.Fatalf("成员查询 %d 次, want 2(同一会话合并成一组)", n)
 	}
-	if got := cli.msgSeqs(); !slices.Equal(got, []int64{1, 1, 2}) {
-		t.Fatalf("推送 seq = %v, want [1 1 2]", got)
+	// 跨会话的推送顺序不做要求(并行完成顺序不定);只校验集合。
+	got := append([]int64(nil), cli.msgSeqs()...)
+	sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+	if !slices.Equal(got, []int64{1, 1, 2}) {
+		t.Fatalf("推送 seq = %v, want 排序后 [1 1 2]", got)
 	}
 }
 

@@ -15,7 +15,12 @@ cd "$(dirname "$0")"
 
 REPO="$(cd .. && pwd)"
 PG=linkx-e2e-pg-1
-KAFKA=linkx-e2e-kafka-1
+# Kafka 容器与 bootstrap 地址可覆盖:多 broker 验证用独立集群
+# (kafka-cluster.yml),不复用默认的单 broker 容器。
+KAFKA=${KAFKA_CONTAINER:-linkx-e2e-kafka-1}
+KAFKA_BOOTSTRAP=${KAFKA_BOOTSTRAP:-localhost:29092}
+# 副本因子:默认 1(单 broker e2e);多 broker 验证时设 3。
+KAFKA_RF=${KAFKA_REPLICATION_FACTOR:-1}
 WEED=linkx-e2e-seaweedfs-1
 K=/opt/kafka/bin/kafka-topics.sh
 
@@ -52,7 +57,7 @@ done
 sleep 2
 for t in raw kafka-seq; do
   docker exec $KAFKA $K --bootstrap-server localhost:29092 --create --topic $t \
-    --partitions 64 --replication-factor 1 \
+    --partitions 64 --replication-factor "$KAFKA_RF" \
     --config message.timestamp.type=LogAppendTime \
     --config cleanup.policy=delete --config retention.ms=259200000 >/dev/null
 done

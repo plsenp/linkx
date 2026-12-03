@@ -163,6 +163,38 @@ gateway 处理),确定写路径的真实天花板,再决定要不要同时扩写
    ack(~3–5ms 的固定成本,两次 produce 叠加),方向应是 broker 调优/扩容
    或减少 produce 次数,而非生产者参数微调。
 
+## 多 broker 验证(2026-12)
+
+**方法**:用 `e2e/kafka-cluster.yml` 起 3 节点 KRaft 集群(单 controller),
+topic 64 分区、`replication-factor=3`;其余与单 broker 基线相同(形态 B,
+单 pusher,64 对 × 100,在途窗口 16)。本机 VM:8 CPU / 7.8GiB。
+
+> 首次测量被污染:上次多实例实验残留的第二个 pusher 进程还在跑,同组两
+> 实例各分一半分区,推送只到 3500/6400。清掉残留进程后重测,以下数据是
+> 干净环境的。
+
+| 环境 | 吞吐 | ack p50 | ingress produce | sequencer emit_ack | push p50 |
+|---|---|---|---|---|---|
+| 单 broker(RF=1) | 3.3k msg/s | ~210 ms | 4.0 ms | 3.9 ms | ~730 ms |
+| 3 broker(RF=3, acks=all) | 1.2–1.5k msg/s | 578–748 ms | **27 ms** | **18 ms** | 970–1600 ms |
+
+**结论**:
+
+1. **本机环境下多 broker 显著变慢**:produce 4→27ms、emit_ack 3.9→18ms,
+   吞吐降到 1/2~1/3。变慢发生在写路径的副本确认上,不是 CPU(3 个 broker
+   CPU 占用只有 1–3%)。
+2. 成本来源:**`acks=all` + `replication-factor=3` 的副本确认**——leader
+   要等 ISR 里两个 follower 的 fetch 确认,follower 的拉取节奏
+   (`replica.fetch.*`)构成了 ack 延迟的下限;叠加 3 个 JVM 在 7.8GiB VM
+   里的内存竞争(3×~1GB)。
+3. **不能据此否定多 broker**:本机是单 VM、共享资源、环回网络,与生产
+   跨机部署的权衡完全不同。但数据说明:**写路径对副本确认成本非常敏感**。
+   生产若用 RF=3,应调优 `replica.fetch.wait.max.ms`/`replica.fetch.max.bytes`,
+   或按消息重要性分级用 `acks`,或用 `min.insync.replicas=2` 平衡持久性
+   与延迟。
+4. 后续:资源独立的 broker 上复测、`acks=1` 对比、2 broker + RF=2 的
+   折中方案。
+
 ## 后续
 
 - 群消息(1k / 10k 成员)的扇出成本单独测;

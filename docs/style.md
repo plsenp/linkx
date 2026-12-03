@@ -1,6 +1,7 @@
 # 代码规范
 
-从现有代码里提炼的,不是凭空定的。有异议直接改这份文件,别在 review 里口头争。
+> 状态:**当前规范**。从现有代码里提炼,不是凭空定的;有异议直接改这份文件,
+> 别在 review 里口头争。
 
 ## Go
 
@@ -43,8 +44,9 @@ for i := 0; i < b.N; i++ {
 ### 生成代码
 
 - proto 由 buf 生成,**就地**输出到 `proto/` 下(`.pb.go` 与 `.proto` 同目录)。
-- SQL 由 sqlc 生成到各模块自己的子包:`sequencer/adapter/pgstore/sqlcgen`、
-  `conv/convgen`。分开生成是为了让读的一方不被迫 import 写的一方的类型。
+- SQL 由 sqlc 生成到各模块自己的子包:`internal/sequencer/adapter/pgstore/sqlcgen`、
+  `internal/conv/convgen`、`internal/store/msgstore`、`internal/read/readgen`。
+  分开生成是为了让读的一方不被迫 import 写的一方的类型。
 - 生成物全部入库,构建与 CI 不依赖 buf / protoc / sqlc。
 - 改定义必须跑 `make gen` 并提交;生成目录不手改。
 

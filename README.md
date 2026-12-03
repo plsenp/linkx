@@ -14,7 +14,7 @@ gateway ──gRPC──> core(形态 A)
                     ├─ sequencer 去重 + 会话内 seq
                     ├─ store     消费 kafka-seq,落进 conv_msg
                     ├─ history   HistoryService:读 conv_msg,先校验成员
-                    └─ pusher    下行推送(conv_msg 的读者,Redis 路由)
+                    └─ pusher    下行推送(kafka-seq 的读者,Redis 路由)
                           │
                     raw ──┴──> kafka-seq
 
@@ -50,11 +50,12 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 
 | 目录 | 内容 | 状态 |
 |---|---|---|
-| `sdk/` | SDK:`spec/` 语言无关基准、`rust/` 客户端内核(P0–P2 + P3 I/O/C ABI)、`dart/` Flutter 绑定、`flutter/` Android 真机 IM demo、`go/` 服务端接入(P1) | P0/P1/P2,绑定见 §14 |
-| `proto/` | 协议定义的唯一来源(protobuf + buf),**公共契约** | 可用 |
+| `sdk/` | SDK:`spec/` 语言无关基准、`rust/` 客户端内核 + native I/O/C ABI、`dart/` 绑定、`flutter/` Android 真机 IM demo、`go/` 服务端接入 | 已实现;Android 真机已联调,iOS/macOS 与 AAR/XCFramework 待补 |
+| `proto/` | **服务端线上协议**的唯一来源(protobuf + buf),公共契约;SDK 控制协议在 `sdk/proto` | 可用 |
 | `internal/app/` | 进程骨架:日志、PG/NATS 连接、信号、子系统记账、gRPC 优雅关停 | 可用 |
 | `internal/wire/` | 装配层:core / ingress 共用的配置形状(`EntrySettings`)与入口服务装配(`NewEntry`) | 可用 |
 | `internal/obs/` | 可观测性:日志(slog + trace_id)、指标(Prometheus)、链路追踪(OTel/OTLP) | 可用 |
+| `internal/authcontract/` | token 认证的中立契约(`Authenticator` / `ErrAuthFailed`),切断 client 对 gateway 的反向依赖 | 可用 |
 | `internal/gateway/` | 长连接接入:认证、协议、ack、心跳、下行扇出(`GatewayPushService`) | 可用 |
 | `internal/presence/` | 在线状态:uid → 网关列表(Redis hash,field 级 TTL) | 可用 |
 | `internal/ingress/` | `IngressService`:校验 → 写 raw → 等 seq | 可用 |
@@ -62,8 +63,11 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 | `internal/sequencer/` | 每个 raw 分区一个 worker:去重 + seq 分配 | 可用 |
 | `internal/store/` | 消费 kafka-seq,落进 `conv_msg`;`Load*` 供 `history` 读 | 可用 |
 | `internal/history/` | `HistoryService`:分页 + 成员校验 | 可用 |
-| `internal/pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送 | 可用 |
+| `internal/read/` | `ReadService`:已读位置(只前进的指针)与会话列表 | 可用 |
+| `internal/profile/` | `ProfileService`:用户资料只读投影(业务方同步写、网关批量读) | 可用 |
+| `internal/pusher/` | 消费 kafka-seq:收件人 → 在线 → 按网关分组 → 推送(批内按 conv 并行) | 可用 |
 | `internal/seqmsg/` | kafka-seq 记录的解析(store 与 pusher 共用) | 可用 |
+| `internal/kafkawire/` | raw / kafka-seq 记录头契约(零依赖,生产与消费两侧共用) | 可用 |
 | `internal/deliver/` | 投递请求/结果的数据结构(切断反向依赖) | 可用 |
 | `internal/media/` | 媒体上传/下载 HTTP 服务(独立进程,`cmd/media`) | 可用 |
 | `internal/admin/` | 管理查询 AdminService(只读,独立端口,让后台不直连 PG) | 可用 |
@@ -75,19 +79,20 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 | `internal/clients/authclient/` | 把认证服务的 Verify 包成 `gateway.Authenticator`(缓存/单飞/限流) | 可用 |
 | `internal/clients/convclient/` | 把 `ConvService` 包成 `gateway.Convs` | 可用 |
 | `internal/clients/readclient/` | 把 `ReadService` 包成 `gateway.Reads` | 可用 |
+| `internal/clients/profileclient/` | 把 `ProfileService` 包成 `gateway.Profiles` | 可用 |
 | `internal/caller/` | 服务间调用身份(令牌 + 调用方白名单) | 可用 |
 | `internal/config/` | 配置加载(`Duration`、日志级别) | 可用 |
-| `migrations/` | PG 表结构(定序/会话/消息/冷数据/已读)与分区 seed | 可用 |
+| `migrations/` | PG 表结构(定序/会话/outbox/消息/冷数据/已读/资料/去重)与分区 seed | 可用 |
 | `cmd/gateway/` | 接入进程 | 可用 |
 | `cmd/authmock/` | 认证服务的参考实现(仅 e2e 与本地联调) | 可用 |
-| `cmd/core/` | 形态 A:ingress + conv + sequencer + history + store + pusher | 可用 |
-| `cmd/ingress/` | 形态 B:IngressService + ConvService + HistoryService + relay(对网关的入口面) | 可用 |
+| `cmd/core/` | 形态 A:ingress + conv + sequencer + history + read + profile + store + pusher | 可用 |
+| `cmd/ingress/` | 形态 B:入口面(IngressService + ConvService + HistoryService + ReadService + ProfileService)+ relay | 可用 |
 | `cmd/sequencer/` | 形态 B:定序(raw → kafka-seq) | 可用 |
 | `cmd/store/` | 形态 B:落库消费者(纯消费,无端口) | 可用 |
 | `cmd/pusher/` | 形态 B:下行推送 | 可用 |
 | `cmd/archiver/` | 冷数据归档 / 导出任务 / 对象 GC | 可用 |
 | `cmd/media/` | 媒体服务进程 | 可用 |
-| `e2e/` | 端到端验证:compose + 断言用例(手工跑,不是 CI) | 可用 |
+| `e2e/` | 端到端验证:compose + 断言用例(每日定时 + 手动触发,不在每个 PR 的必跑路径) | 可用 |
 | `docs/` | 跨模块设计文档(定序、OA 接入等) | 可用 |
 
 ## 依赖
@@ -95,8 +100,9 @@ gateway 的 `Sender` 接口在两种形态下完全一致,只换地址。入口�
 - Kafka:raw 与 kafka-seq 各 64 分区,分区数必须一致。raw 需要
   `message.timestamp.type=LogAppendTime`、`cleanup.policy=delete`、保留 ≥72h。
 - PostgreSQL:`migrations/` 里的全部表,**按文件名升序执行**(sequencer 检查点/去重/事件持久去重、会话/成员/outbox、消息、冷表、已读)+ 64 行分区 seed。建表步骤见「跑起来」。
-- NATS:sequencer 用它把 seq 回给 ingress。**只是加速通道**,丢了不影响正确性
-  (客户端会重试并命中去重)。
+- NATS:sequencer 用它把 seq 回给 ingress;pusher 还用它订阅已读回执事件。
+  **回 seq 只是加速通道**,丢了不影响正确性(客户端会重试并命中去重);
+  pusher 需要 `nats_url`,未配置时拒绝启动。
 - Redis(≥ 7.4):在线状态,客户端用 [rueidis](https://github.com/redis/rueidis)。
   **写端**(gateway)需要 hash field 级 TTL(`HEXPIRE`),7.4 才有,启动时用
   探针验证,不支持直接拒绝启动——降级成「推送永远找不到人」比不启动更难查。
@@ -133,7 +139,7 @@ go run . -config gateway.json
 
 把 core 换成四个独立消费者进程(`store.enabled` 与 `pusher.enabled` 置 false,
 或干脆不起 core)。**gateway 的 `core_addr` 指向 ingress 进程** —— 它是网关
-唯一要连的下游地址,Send / 历史 / 会话管理三个服务都在上面。
+唯一要连的下游地址,Send / 历史 / 会话管理 / 已读 / 用户资料等服务都在上面。
 
 ```bash
 # ingress:校验 + 会话状态 + 历史(对网关的整个入口面)
@@ -153,7 +159,7 @@ go run . -config store.json
 
 # pusher:推送消费者
 cd cmd/pusher
-cp config.example.json pusher.json        # 改 kafka / pg / redis
+cp config.example.json pusher.json        # 改 kafka / pg / redis / nats_url
 go run . -config pusher.json
 
 # gateway:core_addr 指向 ingress 的 gRPC 端口
@@ -265,14 +271,16 @@ ConvService.AddMember
 
 | 事故 | 为什么不会发生 |
 |---|---|
-| 状态变了但通知丢了 | 事件在同一个事务里,提交成功就一定有记录,relay 无限重试 |
+| 状态变了但通知丢了 | 事件在同一个事务里,提交成功就一定有记录;**relay 有界重试**(默认 10 次),超限写 `dead_ts` 进死信,`outbox_dead_total` 必须告警并人工补投 |
 | 通知发了但状态没变 | 状态先写,事务没提交就没有记录 |
 | 重投产生两条消息 | `cmid = evt-<outbox id>`,sequencer 按 cmid 去重 |
 
 **`kind` header 一路透传**。`deliver.Outbound.Kind` → raw header →
-`OutboxRow.Kind` → kafka-seq header。下游靠它区分用户消息与
-`linkx.conv.v1.ConvEvent`。这个字段只能由进程内设置,gateway 的
-`SendRequest` 没有对应字段,客户端无法伪造事件往消息流里注入「X 退群了」。
+`OutboxRow.Kind` → kafka-seq header。下游靠它区分用户消息与事件/撤回/卡片
+更新。`conv_event` 只能由 relay 写;`revoke` / `card_update` 由 ingress 的
+专用 RPC 在服务端构造。gateway 的 `SendRequest` 没有 kind 字段,客户端无法
+伪造事件往消息流里注入「X 退群了」。完整列表见
+[`docs/kinds.md`](docs/kinds.md)。
 
 **事件占 seq**,和用户消息在同一条时间线上。所以一次退群会让会话的 seq 前进
 一格。这是有意的:客户端按 seq 排序渲染时间线,事件必须在这个序列里。
@@ -337,17 +345,19 @@ ConvService.AddMember
   走的是索引扫描,但热点会话翻页会把同一段数据反复读出来。
 - **`ConvService` 等服务间身份用令牌,不是 mTLS**。`internal/caller` 做
   令牌 + 调用方白名单(默认拒绝、常量时间比较),身份在 ctx 里按调用方名字
-  授权。mTLS 的分期方案见上文「网关不支持 mTLS」一节。
+  授权。mTLS 的分期方案见下文「网关不支持 mTLS」一节。
 - **群成员列表缓存默认开启,失效靠会话事件驱动**。缓存条目按 conv 只存在
   于一个 pusher 进程内 —— 一致性前提是「同一会话的记录落在同一 Kafka 分区、
   由同一实例按序处理」,所以成员变更事件到达的那一刻就是缓存失效的分界线,
   不需要跨实例广播。TTL(默认 30s)只是事件链路长时间断开时的兜底;
   分区 rebalance 时 pusher 会清空整个缓存(避免分区迁回后旧成员表在 TTL
   窗口内继续使用)。可以用配置关闭缓存排查问题。
-- **pusher 单分区串行**。一条大群消息的扇出(查成员 + 查在线 + N 次 RPC)
-  会把整个分区堵住,而同一分区的其他会话只能等。按 conv 再做一层 lane
-  并行可以解决,但它会让「同会话有序」从「Kafka 分区保证」变成「代码保证」,
-  所以先不做。
+- **pusher 只在批内按 conv 并行,同会话仍然串行**。一批记录按 conv 分组,
+  组间并行(`BatchConcurrency`,默认 8)、组内串行,offset 仍是整批 barrier
+  之后单点提交。这样一条大群消息的扇出只堵它自己的 conv,不再堵整个分区;
+  但同一会话的连续消息必须按序处理,单会话(尤其大群)的扇出成本仍是串行的,
+  压测尚未覆盖 1k/10k 成员场景。并行实测见 `docs/bench.md`(push p50
+  730ms → 203ms)。
 - **推送可能早于落库**。store 与 pusher 是并行读同一个 kafka-seq 的两个消费者,
   所以客户端收到推送时,那条消息不一定已经出现在 `conv_msg` 里。这不是 bug,
   是这条链路的固有性质:补缺口(FORWARD)不能「拉一次就断定没漏」,要再确认
@@ -371,7 +381,7 @@ store 消费 kafka-seq,把每条记录按 `(conv_id, seq)` 落进 `conv_msg`。
 |---|---|
 | `conv_id`, `seq` | 主键。seq 是**会话内**序号,跨会话比较没有意义 |
 | `sender` | 用户消息是发送者;事件消息是**发起者**(actor),不是被操作的人 |
-| `kind` | 空 = 用户消息;`conv_event` = 状态变更,body 是 `ConvEvent` |
+| `kind` | 空 = 用户消息;流内另有 `conv_event` / `revoke` / `card_update`;仅 Push 的 `read` 不落库。见 [`docs/kinds.md`](docs/kinds.md) |
 | `ts` | sequencer 的时间包络,单调不降。展示顺序用它,不用 raw 的写入时间 |
 | `stored_ts` | 落库时间。与 `ts` 的差值是消费延迟 |
 
@@ -389,6 +399,10 @@ Kafka 的 offset 一旦提交就回不去。代价是提交失败时重新消费
 goroutine,不会被踢出组;进程重启后从检查点重读),数据不会缺,代价是停摆
 期间实例不推进、需要告警。pusher 同理在内存里重试,只是它有 `retry_budget`,
 超预算才放弃并提交。
+
+**永久错误是例外:会跳过并提交。** 约束/数据异常这类重试不会变好的错误逐条
+跳过,计入 `Stats().Dead` 与 `linkx_store_insert_permanent_errors_total`;
+这部分数据会永久缺失,必须告警并人工补,不要把它当成「PG 抖动会自愈」。
 
 **畸形记录跳过但提交。** 缺 seq、缺 sender 的记录无法落库(主键缺值),
 留着它会永远卡在这个分区。计数在 `Stats().Invalid`。
@@ -473,17 +487,19 @@ gwx 的 `Registry.Sessions(uid, device)` 在本地做。少存一个字段就少
 `-2` 表示 field 或 key 根本不存在(Redis 重启、被驱逐、进程死在 HSET 之前),
 这时要连值一起补写。
 
-### 失败的两类
+### 失败的处理
 
 | 情况 | 处置 | 理由 |
 |---|---|---|
 | 认证时 Redis 抖动 | 放行,打 Warn,条目留在本地账本等续期补写 | 在线状态是推送路由,不是访问控制。为它拒绝认证比丢推送严重得多 |
 | 注销时 Redis 抖动 | 打 Warn,等 TTL | 本地账本必须立刻删,否则续期会把一条已关的连接续成「活着」 |
-| Redis < 7.4 | **启动失败** | 能力缺失,重试不会变好。静默降级会留下一个「看起来在跑、推送永远找不到人」的网关 |
-| 启动时连不上 | **启动失败** | rueidis 在 `NewClient` 时就要拨号问拓扑,没有懒连接。运行时断开会自动重连,只有「启动那一刻恰好不可用」会走到这里 |
+| Redis < 7.4(无 `HEXPIRE`) | **启动失败** | 能力缺失,重试不会变好。静默降级会留下一个「看起来在跑、推送永远找不到人」的网关 |
+| 启动时 `NewClient` 失败 | **默认降级**:只 Warn,本实例不参与在线状态,**需重启恢复**;`redis.require_on_start=true` 时改为启动失败 | 没有可用的 client,运行期无法自动重连。拒绝启动会让 Redis 的一次重启拖垮所有网关;要求 fail-closed 的部署显式打开 |
+| 启动探针 `Check` 非版本错误 | Warn,后续操作会自动重试 | client 已建立,运行期断线由 rueidis 重连 |
 
-启动时连不上 Redis 只打 Warn 并继续:每次操作都会重试,Redis 恢复后自动接管。
-如果这里退出,Redis 的一次重启会让所有网关节点起不来。
+注意 `NewClient` 失败与 `Check` 失败不是一回事:前者没有 client,只能重启;
+后者已经拿到 client,Redis 恢复后会自动接管。`presence.Check` 遇到 `HEXPIRE`
+不支持时仍然 fail-closed。
 
 ### 已知窗口
 
@@ -588,6 +604,10 @@ RPC,而每次 RPC 的大部分字节都是同一条消息体。所以形状是�
 
 ### 顺序
 
+pusher 在一批记录内**按 conv 分组、组间并行、组内串行**(`BatchConcurrency`,
+默认 8),offset 仍是整批 barrier 之后单点提交。同一会话的消息仍由「分区 +
+组内串行」保证顺序,不同会话可以并行;单群扇出只堵它自己的组。
+
 `Push` 内部串行处理 uids,但**不保证与另一次 `Push` 之间的顺序**。同一会话
 的消息必须由 pusher 串行推送——因为分区键是 conv_id,同一会话天然落在同一个
 分区、同一个消费者的同一条串行流里,只要不并发调用就成立。
@@ -603,16 +623,17 @@ RPC,而每次 RPC 的大部分字节都是同一条消息体。所以形状是�
 ```bash
 make gen     # proto + sqlc 都跑
 make proto   # .proto → 同目录 .pb.go(buf)
-make sqlc    # queries/*.sql → 各自的 sqlcgen 包(pgstore / conv)
+make sqlc    # queries/*.sql → 各自的生成包(pgstore/conv/store/read)
 ```
 
-生成物全部入库,构建与 CI 不依赖 buf / protoc / sqlc。改了定义必须重跑并提交。
+生成物全部入库,**构建与运行**不依赖 buf / protoc / sqlc;CI workflow 会安装
+并重跑生成器做一致性检查(工作树必须无 diff)。改了定义必须重跑并提交。
 
 数据库访问的分工:**静态语句走 sqlc**(`queries/*.sql`),参数形状无法被
 sqlc 推导的语句直接走驱动(`pgstore` 里的 `upsertConvSeq`)。
 
-`sqlc.yaml` 有四条配置,分别生成到 `sequencer/adapter/pgstore/sqlcgen`、
-`conv/convgen`、`store/msgstore`、`read/readgen`。分开是因为把不同域的查询
+`sqlc.yaml` 有四条配置,分别生成到 `internal/sequencer/adapter/pgstore/sqlcgen`、
+`internal/conv/convgen`、`internal/store/msgstore`、`internal/read/readgen`。分开是因为把不同域的查询
 混在一个包里,会让读的一方被迫 import 写的一方的类型。
 
 ## 测试
@@ -632,12 +653,13 @@ make ci            # 提交前的完整检查(与 CI 同一份脚本)
 没装 buf/sqlc/dart 时对应检查会跳过并提示(CI 里 `CI_EXPECT_TOOLS=1`,
 缺工具直接失败)。集成测试没配 `PG_TEST_DSN` / `REDIS_TEST_ADDR` 时自动 skip。
 
-CI 在 `.github/workflows/ci.yml`(三个 job 并行,Go job 带真 PG/Redis service);
+CI 在 `.github/workflows/ci.yml`(两个 job 并行:`go` 带真 PG/Redis service,
+`sdk` 跑 Rust/Dart);
 端到端套件在 `.github/workflows/e2e.yml`(手动或每日一次,起 Docker 中间件后
 跑 `e2e` 与 `e2e -s1`)。**注意** `go.mod` 用 `replace ... => ../gwx`,CI 会把
 gwx 检出成兄弟目录;gwx 若是私有仓库需要配 `GWX_TOKEN` secret。
 
-- `sequencer`:15 个用例,含崩溃重放、僵尸栅栏、去重窗口、快照失败重试。
+- `sequencer`:20+ 个用例,含崩溃重放、僵尸栅栏、去重窗口、快照失败重试、背压。
 - `gateway`:用 gwx 的内存引擎驱动 Handler,覆盖认证、顶号、超时关连接。
 - `ingress` 的 Service:校验拒绝必须先于投递、oneof 与错误映射(ingressclient 用 bufconn 起真 gRPC)。
 - `ingress` 的 Rules:表驱动覆盖每条规则,含「合法单聊不查库」与「状态查询失败必须可重试」。
@@ -649,48 +671,69 @@ gwx 检出成兄弟目录;gwx 若是私有仓库需要配 `GWX_TOKEN` secret。
   权限矩阵逐条验证「被拒绝后状态确实没变」;`TestStateRollsBackWhenOutboxFails`
   把 outbox 表改名制造写入失败,验证状态跟着回滚 —— 这条是 `inTx` 的存在理由。
   `TestSingleOwnerConstraint` 直接改库制造第二个群主,验证唯一索引真的在拦。
-- `presence`:6 条集成测试需要 `REDIS_TEST_ADDR`(Redis >= 7.4),没配时 skip。
+- `presence`:十几条集成测试需要 `REDIS_TEST_ADDR`(Redis >= 7.4),没配时 skip。
   覆盖多网关、同网关多连接去重、field TTL 真的过期、续期修复丢失的 field、
-  续期不复活已注销的连接。gateway 侧的 6 条用 fake presence 验证钩子接线。
+  续期不复活已注销的连接。gateway 侧用 fake presence 验证钩子接线。
 - `store`:批量写入的幂等(原样重放写 0 行)、分片边界(1200 条跨三个分片)、
   `kind` 原样保留、seq 只在会话内唯一;`decodeRecord` 的表驱动单测覆盖畸形记录。
 - `pgstore`:集成测试,同上。
 
 ## 文档
 
-- [`HANDOVER.md`](HANDOVER.md):交接文档。一条消息的完整生命周期、八条易踩规则、
+文档分三类:**当前实现**随代码更新,**设计/计划**写尚未落地的方案,
+**历史快照**保留当时的结论、不再追代码。文档与代码冲突时以代码为准,
+改代码的同一个 PR 里同步改文档。完整索引与维护约定见
+[`docs/README.md`](docs/README.md)。
+
+**当前实现(随代码更新)**
+
+- [`HANDOVER.md`](HANDOVER.md):总交接。一条消息的完整生命周期、八条易踩规则、
   运维手册、验证边界与待办。**接手的人从这里开始。**
+- [`docs/handover-2026-12.md`](docs/handover-2026-12.md):**最近一轮交接**(2026-12)。
+  review issue 修复、观测体系、压测基线与瓶颈结论。
 - [`docs/seq.md`](docs/seq.md):**定序(seq)设计**。为什么重写 imx、三条不变量、
   恢复/围栏/冲突检测、运维约束与演练清单。**动 sequencer 之前必读。**
-- [`docs/oa-integration.md`](docs/oa-integration.md):OA 接入的契约与阶段二改动清单
-  (卡片动作上行、卡片状态下行、成员同步)。
+- [`docs/sequencer-handover.md`](docs/sequencer-handover.md):定序模块的心智模型、易踩点、运维手册。
+- [`internal/sequencer/README.md`](internal/sequencer/README.md):13 条不变量与代码位置对照。
+- [`internal/gateway/README.md`](internal/gateway/README.md):接入协议与装配。
 - [`docs/observability.md`](docs/observability.md):日志/指标/链路追踪的配置、
   指标清单、trace 传播边界与排查手册。
-- [`docs/sdk.md`](docs/sdk.md):**SDK 设计 v2**。Rust 统一客户端内核(Sans-I/O +
-  native/wasm 双壳)、Go 服务端接入、`linkx.sdk.v1` 控制协议、本地消息库
-  (SQLite 两文件)、代理/TLS、契约与 parity 测试、11–14 周分期。
-- [`docs/style.md`](docs/style.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
-- [`docs/sequencer-handover.md`](docs/sequencer-handover.md):定序模块的心智模型、易踩点、运维手册。
-- [`internal/sequencer/README.md`](internal/sequencer/README.md):九条不变量与代码位置对照。
-- [`internal/gateway/README.md`](internal/gateway/README.md):接入协议与装配。
 - [`docs/partitioning.md`](docs/partitioning.md):`conv_msg` 的分区与归档 v3(已实施)。
   热表 64 分区 + 90 天滑动窗口,冷数据进 SeaweedFS,冷读是异步导出。
-- [`docs/pushing.md`](docs/pushing.md):大规模群的推送策略(设计 v1)。
-  结论:群规模上限 1 万时,并发化就够了(实测 8.9ms/条),索引方案档 2 以上暂缓,
-  触发条件写在文档里;含 SDK 的游标补拉契约。
-- [`docs/business.md`](docs/business.md):业务语义的接入方式(设计 v1,未实施)。
-  按「拒绝会不会在会话流里留痕迹」分三类:准入型走同步 hook(已有 `Validator`)、
-  语义型只能内建(撤回必须追加消息而非改写,由归档架构决定)、旁路型走 kafka
-  独立消费组。含四类业务的落位与实施分期。
+- [`docs/pushing.md`](docs/pushing.md):大规模群的推送策略(设计 v1,P1 已实施)。
+  结论:群规模上限 1 万时,并发化就够了(实测 8.9ms/条),索引方案档 2 以上暂缓;
+  2026-12 起 pusher 在批内按 conv 并行(见 `docs/bench.md`),含 SDK 的游标补拉契约。
+- [`docs/kinds.md`](docs/kinds.md):`kind` 注册表。每个 kind 的 body、写入方与客户端行为。
+- [`docs/business.md`](docs/business.md):业务语义的接入方式(设计 v1,P0–P6 已实施)。
+  按「拒绝会不会在会话流里留痕迹」分三类:准入型走同步 hook、语义型只能内建、
+  旁路型走 kafka 独立消费组。撤回、已读、bot/通话记录均已落地。
 - [`docs/offline-push.md`](docs/offline-push.md):**离线触达契约**。linkx 与
   推送网关之间的 `OfflineEvent`(NATS subject、字段语义、推送网关的职责)。
-- [`docs/web-wasm.md`](docs/web-wasm.md):**Web/WASM(P5)可行性评估**。core
-  已可编译 wasm32、网关已支持 wss;剩余 wasm 壳与 JS 胶水的拆分与风险。
+- [`docs/sdk.md`](docs/sdk.md):**SDK 设计 v2**(核心已实现)。Rust 统一客户端内核
+  (Sans-I/O + native 壳/C ABI;wasm 未实施)、Go 服务端接入、
+  `linkx.sdk.v1` 控制协议、本地消息库。已实现范围与未做项见文档开头和 §14。
+- [`docs/client-completion.md`](docs/client-completion.md):客户端能力完善记录
+  (L1–L11 已完成;P5 Web/WASM 未实施)。
+- [`docs/style.md`](docs/style.md):代码规范(benchmark / 注释 / 错误 / 生成代码 / 测试)。
+- [`docs/bench.md`](docs/bench.md):端到端压测的方法、2026-12 基线与瓶颈结论
+  (数字是环境快照,方法可复现)。
 - [`e2e/README.md`](e2e/README.md):端到端环境的起法、验的清单。
-- [`docs/review-2026-11.md`](docs/review-2026-11.md):**2026-11 全量复核报告**。
-  并发/可靠性/性能视角的结论与优先级(复核后的版本,含修正说明)。
-- [`docs/review-2026-11-issues.md`](docs/review-2026-11-issues.md):**复核问题清单**。
-  每条问题的证据、验收标准、文件范围与预估;P1/P2 分批推进。
+
+**设计 / 计划(未实施或部分实施)**
+
+- [`docs/oa-integration.md`](docs/oa-integration.md):OA 接入的契约与阶段二改动清单
+  (卡片动作上行、卡片状态下行、成员同步)。**2a(`UpdateCardState`)已实现;
+  2b CardAction/webhook、2c SyncConvMembers 待实施**。
+- [`docs/web-wasm.md`](docs/web-wasm.md):**Web/WASM(P5)可行性评估**。core
+  已可编译 wasm32、网关已支持 wss;wasm 壳与 JS 胶水**未实施**。
+
+**历史快照(不再随代码更新,以当时基线为准)**
+
+- [`docs/review-2026-11.md`](docs/review-2026-11.md):2026-11 全量复核报告
+  (基线 `0a120fe`)。
+- [`docs/review-2026-11-issues.md`](docs/review-2026-11-issues.md):复核问题清单。
+  49 条 issue 已在 2026-12 全部处理(其中 3 条部分完成),完成情况以
+  [`docs/handover-2026-12.md`](docs/handover-2026-12.md) 为准。
 - [`docs/review-2026-11-verification.md`](docs/review-2026-11-verification.md):
   复核结论的逐条验证(哪些成立、哪些需要修正、哪些不成立)。
 

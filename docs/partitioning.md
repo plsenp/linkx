@@ -4,9 +4,10 @@
 > 热 90 天（滑动 + 月对齐封存）、冷 5 年（从 `ts` 起算）、归档器默认关、
 > 冷数据进 **SeaweedFS**（MinIO SDK）、冷读是 **异步导出式**。
 >
-> 实现落在：`migrations/0007` + `0008`、`archive/`、`cmd/archiver`、
-> `history/`（三个导出 RPC + HTTP 下载端点）、`gateway/`（帧 12–15）。
-> 验证见第 11 节。
+> 实现落在：`migrations/0007` + `0008` + `0016` + `0017`、`internal/archive/`、
+> `cmd/archiver`、`internal/history/`（三个导出 RPC + HTTP 下载端点）、
+> `internal/gateway/`（帧 12–15）。归档器只有 **`cmd/archiver` 独立进程**这一种
+> 部署形态，core 不内嵌。验证见第 11 节。
 
 ## 0. 结论
 
@@ -17,8 +18,8 @@
 | 冷存储 | **对象存储**，S3 兼容；目标部署是 **SeaweedFS** |
 | 对象存储 SDK | **`minio-go/v7`**。不用 AWS SDK（依赖树太重，本项目只要 Put/Get/Stat/Delete/Presign） |
 | 凭证 | **配置文件**（`object_store.access_key` / `secret_key`），不走环境变量 |
-| 冷索引 | PG 两张小表：`conv_msg_cold_index`（活对象）+ `conv_msg_cold_floor`（已清理水位） |
-| 归档器 | 独立进程 / core 内嵌，`archive.enabled` **默认 false** |
+| 冷索引 | PG 三张小表：`conv_msg_cold_index`（活对象）+ `conv_msg_cold_floor`（已清理水位）+ `conv_msg_cold_export`（导出任务） |
+| 归档器 | **独立进程 `cmd/archiver`**，`archive.enabled` **默认 false**；不起它就没人归档/GC/导出 |
 | 保留 | 冷数据 5 年，**从 `ts`（数据产生时间）起算**；到期删对象 + 删索引 + 写 floor |
 | 普通历史 | **只查热表**，单表单语句；响应带 `older` 状态 |
 | 冷读 | **异步导出**：建任务 → worker 裁剪归档对象 → 落导出对象 → 客户端 HTTP 下载。**不阻塞普通翻页** |
@@ -170,7 +171,8 @@ CREATE INDEX conv_msg_cold_export_dedup
 2. 对每个封存月，对 64 个热分区：找出该月有数据的 `conv_id`（`(ts, conv_id)` 索引上做 index-only 扫描后去重）。
 3. 对每个 (conv, 月)：读出该 conv 该月仍在热表的全部行（`conv_id` 主键前缀 + `ts` 过滤）→ 序列化 → `Put` 对象（key 由 `min(seq),max(seq)` 决定）→ `Stat` 校验 size 一致。
 4. **单事务**：`INSERT` 索引行 + `DELETE` 对应的热表行。
-5. 批间节流；单轮上限（如每分区 200 个 conv），跑不完下一轮继续。
+5. 批间节流；conv 列表按 keyset 分页，每页 200 个（`BatchConvs`），
+   循环翻页直到该分区该月没有更多 conv——不是单轮只处理 200 个。
 
 **崩溃语义：**
 
@@ -195,7 +197,8 @@ CREATE INDEX conv_msg_cold_export_dedup
 
 前两类是回收空间。第四类改的是**读路径会看到的状态**：索引行留着会让 `older` 一直答 `ARCHIVED`，客户端于是建一个必然失败的导出任务（worker 报 `cold_data_expired`，但没人会去看）。所以 GC 不只删行，还要把 floor 推到这一行的 `to_seq` —— 两件事必须同一个事务，只删行会让 `older` 退回 `NONE`，那是谎报「到底了」。
 
-**GC 是全系统唯一有删除权限的地方，所以它的规则必须保守到「看不懂就放过」。** 三条护栏：
+**GC 与保留期 purge 是仅有的两条删除路径**（`Writer.purge` 删过期冷对象与索引，
+GC 删四类残留）；GC 的规则必须保守到「看不懂就放过」。三条护栏：
 
 - **key 形状不认识就不动**。归档对象是 `<2 hex>/<conv>/<YYYY-MM>.<from>-<to>.jsonl.zst`，导出对象是 `export/<2 hex>/<conv>/<task_id>.jsonl.gz`，其余一律跳过。同一个 bucket 里可能有别的系统写的东西，也可能是将来新增的对象类型，而这个版本的 GC 不认识它。
 - **太新的孤儿不动**（默认 7 天）。`archiveConv` 是「先 Put 再提交事务」，中间那几秒对象在索引里查不到 —— 它看起来就是孤儿。
@@ -256,7 +259,7 @@ message CreateExportRequest {
   int64 uid = 1;               // 由上层认证后填入
   string conv = 2;
   Direction direction = 3;
-  int64 anchor_seq = 4;        // 语义同 List.seq；0 = 从冷区边界开始
+  int64 seq = 4;               // 语义同 List.seq；0 = 从冷区边界开始
   int32 limit = 5;             // 最多多少条，0 取默认 500，上限 5000
 }
 message CreateExportResponse { ExportTask task = 1; }
@@ -264,9 +267,12 @@ message CreateExportResponse { ExportTask task = 1; }
 message GetExportRequest { int64 uid = 1; string task_id = 2; }
 message GetExportResponse { ExportTask task = 1; }
 
+message RefreshExportRequest { int64 uid = 1; string task_id = 2; }
+message RefreshExportResponse { ExportTask task = 1; }
+
 rpc CreateExport(CreateExportRequest) returns (CreateExportResponse);
 rpc GetExport(GetExportRequest) returns (GetExportResponse);
-rpc RefreshExport(GetExportRequest) returns (GetExportResponse);  // 重签 token
+rpc RefreshExport(RefreshExportRequest) returns (RefreshExportResponse);  // 重签 token
 ```
 
 **为什么是三个 RPC 而不是一个 `LoadCold` 同步返回**（这是本轮的核心改动）：
@@ -277,7 +283,8 @@ rpc RefreshExport(GetExportRequest) returns (GetExportResponse);  // 重签 toke
 
 **网关侧帧命令**：`CMD_HISTORY_EXPORT_CREATE`(12) / `CMD_HISTORY_EXPORT_CREATE_RESULT`(13) / `CMD_HISTORY_EXPORT_GET`(14) / `CMD_HISTORY_EXPORT_GET_RESULT`(15)。`uid` 仍由网关从连接取，客户端不能自报。**大文件不走网关**——帧上限 64KB，走网关等于自己造一个分段协议。
 
-**下载走独立 HTTP 端点**（`cold_http.addr`，默认 `:9095`）：
+**下载走独立 HTTP 端点**（`cold_http.addr`，**没有默认值**：不配置就不启动；
+e2e 示例用 `:9095`）：
 
 ```
 GET /v1/cold/export/{task_id}
@@ -310,7 +317,7 @@ Authorization: Bearer <download_token>
 6. 单事务更新任务行：`status=2`、`rows`、`bytes`、`first_seq`、`last_seq`、`has_more_cold`、`object_key`、`token`、`token_expires_at = now+1h`、`object_expires_at = now+24h`。
 7. 失败：`attempts < 3` 则退回 `PENDING`（带 30s 退避，靠 `updated_at` 判断）；否则 `FAILED` + `error`。
 
-**租约与崩溃**：RUNNING 且 `updated_at` 超过 5 分钟未更新 → 视为 worker 崩溃，重置为 `PENDING`。所以 worker 在处理长任务时必须定期 `updated_at=now`（心跳，每 30s）。`attempts` 到 3 次后放弃。
+**租约与崩溃**：RUNNING 且 `updated_at` 超过 5 分钟未更新 → 视为 worker 崩溃，重置为 `PENDING`。所以 worker 在处理长任务时必须定期 `updated_at=now`（心跳，`leaseTTL/3`，约 100s）。`attempts` 到 3 次后放弃。
 
 **去重窗口**：`CreateExport` 先查「最近 10 分钟内同 `(conv, uid, direction, anchor_seq, max_msgs)` 且 `status != FAILED` 的任务」，命中直接返回它。客户端重试、双击、断线重连都不会刷出多个任务。
 
@@ -327,7 +334,7 @@ Authorization: Bearer <download_token>
 
 ## 8. 保留 5 年与 EXPIRED
 
-- **5 年从 `ts` 起算**（数据产生时间，不是归档时间）。归档器每日运行；封存月内所有行 `ts < now - 5y` 后，purge 阶段：`Delete` 对象 → 删索引行 → `upsert` 一行 floor（`purged_before_seq = max(to_seq)`）。
+- **5 年从 `ts` 起算**（数据产生时间，不是归档时间）。归档器默认每小时运行一轮（`archive.interval`）；封存月内所有行 `ts < now - 5y` 后，purge 阶段：`Delete` 对象 → 删索引行 → `upsert` 一行 floor（`purged_before_seq = max(to_seq)`）。
 - 用 `ts` 而不是归档时间的原因：用户看到的是「这条消息多老了」，不是「它什么时候被搬走」。归档器停摆一周，从归档时间起算会把这批数据悄悄续命一周。
 - floor 让 `older` 能回答 `EXPIRED`：请求的 anchor 比所有活对象更早、但 floor 覆盖它 → 数据存在过、已清理。
 - 5 年内不可恢复的删除（用户注销/会话解散）走另一条路径：`DELETE by conv_id`（热表裁剪到 1 个分区，冷对象按 conv 前缀直接删目录）。不在本篇范围。
@@ -341,7 +348,7 @@ Authorization: Bearer <download_token>
 5. ✅ `history/`：`ListResponse` 的 `older`/`gap_in_cold`；三个导出 RPC；HTTP 下载 handler。
 6. ✅ `gateway/`：`HistoryResult` 透传 `older`/`gap_in_cold`；帧 12–15；新增 `ERROR_CODE_NOT_FOUND`。
 7. ✅ 配置：`object_store.*`、`cold_http.addr`（`cmd/core` 与 `cmd/ingress` 各一份）。
-8. ✅ e2e：compose 加 SeaweedFS（`-s3` + 显式 s3.config）；`-archive` 专项 26 条断言（含 RefreshExport 端到端 5 条、GC 6 条）。
+8. ✅ e2e：compose 加 SeaweedFS（`-s3` + 显式 s3.config）；`-archive` 专项 25 条断言（含 RefreshExport 端到端 5 条、GC 段 8 条）。
 
 实现时与本文档的三处差异：
 
@@ -374,8 +381,8 @@ Authorization: Bearer <download_token>
 - **读路径单元测试**：`has_more=true` 时不查冷区；冷区查询失败时不影响本页；`gap_in_cold` 只在 `older=ARCHIVED` 时置；**热表空页且 older=ARCHIVED**（会话全部归档后 `List` 返回空，但必须告诉客户端去冷区）。
 - **下载端点**：令牌有效 / 缺失 / 无效 / 对象过期 410 / 退群后 403 / POST 405。
 - **反向验证两条**：① 把归档改成「先删热行后写对象」，`Put` 失败用例变红（热行已删，数据丢了）；② 去掉导出的 `CanAccess`，退群用例变红（下载成功）。
-- **e2e `-archive` 专项 12 条**（形态 A 与形态 B 各跑一遍）：建群发 10 条 → 改 `ts` → 跑 `archiver -once` → 热表空 + `older=ARCHIVED` → 建导出 → 轮询 READY → HTTP 下载解压比对 → 续拉到底 → 非成员 FORBIDDEN → 错误令牌 404 → purge 后 `older=EXPIRED` → 旧导出对象仍可下载 → 冷区空后新任务 `rows=0`。
-- **回归**：形态 A / B 的标准套件 18 条在分区表上重跑通过。
+- **e2e `-archive` 专项 25 条**（形态 A 与形态 B 各跑一遍）：建群发 10 条 → 改 `ts` → 跑 `archiver -once` → 热表空 + `older=ARCHIVED` → 建导出 → 轮询 READY → HTTP 下载解压比对 → 续拉到底 → 非成员 FORBIDDEN → 错误令牌 404 → purge 后 `older=EXPIRED` → 旧导出对象仍可下载 → 冷区空后新任务 `rows=0`。
+- **回归**：形态 A / B 的标准套件 52 条在分区表上重跑通过。
 
 未覆盖、留给生产前：
 

@@ -70,7 +70,7 @@
 
 所以它不能是异步的、不能是事后的、不能是消费组。必须是同步调用，且必须在 `Deliverer.Send` 之前。
 
-代价是它占了发送路径的延迟预算。所以**每个 hook 实现都必须是点查，不能有扫描**。`Rules` 现在查 `LoadMemberView`（PK 点查）+ `Banned`（PK 点查），符合。
+代价是它占了发送路径的延迟预算。所以**每个 hook 实现都必须是点查，不能有扫描**。`Rules` 的群聊路径现在用合并查询 `LoadMemberViewWithBan`（一次点查同时拿成员状态与封禁），单聊路径不查库；符合。
 
 ### 2.2 语义型为什么 hook 不了
 
@@ -94,7 +94,7 @@
 | 有序性 | 业务方自己保证不了 | 按 conv 分区，白送 |
 | 发版 | 业务改一行要重发 linkx | 独立部署、独立扩容、任意语言 |
 
-而且基础设施已经就绪：`internal/pusher/consumer.go` 的 `cfg.Group` 与 `cfg.Topic` 都是配置项，topic 默认 `kafka-seq`。业务方起一个新 group id 就拿到全量消息流（`kind=""` 用户消息 + `kind="conv_event"` 会话事件），骨架零改动。
+而且基础设施已经就绪：`internal/pusher/consumer.go` 的 `cfg.Group` 与 `cfg.Topic` 都是配置项，topic 默认 `kafka-seq`。业务方起一个新 group id 就拿到全量消息流（`kind=""` 用户消息 + `conv_event` / `revoke` / `card_update` 流内记录；`read` 只在 Push 里、不在 kafka-seq），骨架零改动。
 
 **唯一的要求是把这件事写成契约**，不能让业务方去猜 group id 命名和格式兼容策略。见第 8 节。
 
@@ -104,7 +104,7 @@
 
 | 接口 | 位置 | 用途 | 实现 | 开关 |
 |---|---|---|---|---|
-| `ingress.Validator` | `internal/ingress/service.go` | 发之前校验 | `ingress.Rules` | `validation.enabled` |
+| `ingress.Validator` | `internal/ingress/service.go` | 发之前校验 | `Chain{Rules, ContentRules}` | `validation.enabled` |
 | `ingress.Deliverer` | 同上 | 写 raw 等 seq | `*ingress.Ingress` | — |
 | `history.Access` | `internal/history/service.go` | 读历史权限 | `conv.Store` | — |
 | `history.Cold` | 同上 | 冷区状态 | `archive.Index` | `object_store.endpoint` |
@@ -690,7 +690,7 @@ P4 只能排在 P1 之后：「只有管理后台能调」这句话，在没有�
    `custom` 并自己承担审核；多一个，骨架就多一份要维护的渲染与审核逻辑。
    注意 `card` 值得单独想 —— 结构化卡片既能被服务端理解（审核得动），又足够
    通用（业务不必为每种卡片加类型），通常是「基础类型的最后一个」。
-2. **`kind` 是开放 string，需要一份注册表。** 现在加一个新 kind 不需要改 store / history / pusher —— 成本极低，但也**没有任何东西会拦住你加错**。半年后没人知道有哪些 kind、各自的 body 是什么格式。~~需要一个 `kinds.md`~~ → **已补**，见 [`kinds.md`](kinds.md)：三个 kind、body 格式、以及「加一个 kind 必须回答的四个问题」。
+2. **`kind` 是开放 string，需要一份注册表。** 现在加一个新 kind 不需要改 store / history / pusher —— 成本极低，但也**没有任何东西会拦住你加错**。半年后没人知道有哪些 kind、各自的 body 是什么格式。~~需要一个 `kinds.md`~~ → **已补**，见 [`kinds.md`](kinds.md)：四个流内 kind + 仅 Push 的 `read`、body 格式、以及「加一个 kind 必须回答的四个问题」。
 3. ~~**bot 发消息走哪条路？**~~ → **已选 ① 单独 RPC `SendAsService`**，而且它同时是通话记录的入口（见 4.5 末尾）。②（bot 接入网关）被否掉的理由不是「麻烦」，而是它答不了一个问题：bot 的长连接挂在网关的 uid 命名空间里，那 bot 就是一个普通用户 —— 可它需要的能力（以任意 uid 写通话记录）恰恰不是普通用户该有的。把两种能力放在同一条认证路径上，迟早要在这条路径上开一个口子。
 4. ~~**撤回的时间窗口上限。**~~ → 已定为配置项 `revoke_window`（默认 2 分钟）。上限不超过热窗口这条边界由 `RevokeRules` 只读热表**物理保证**：查不到行就没法判定。真要放开，先回答导出对象要不要重做。
 5. ~~**编辑是否做。**~~ → **已决定不做（2026-11-19）**，用「撤回 + 重新发送」替代，与微信一致。
@@ -776,10 +776,10 @@ SET last_seq = GREATEST(conv_read.last_seq, EXCLUDED.last_seq)
 而它服务的是"会话列表里的一个数字"。客户端不受影响：**收到推送时自己 +1**，
 本地增量覆盖了那几秒。
 
-### 9.5 三个明确不做的
+### 9.5 明确不做与已实现的分界
 
-| 不做 | 为什么 |
+| 项 | 决定 |
 |---|---|
-| **群聊显示已读人数** | 一条消息在万人群里可能有 1 万人读了 —— 那是"每条消息一个 bitmap"级别的成本，而用户能感知的信息只有"有人读了"。`GetReads` 因此有 200 个 uid 的上限，它不是为这个用途设计的。 |
-| **已读回执实时推送** | 客户端进会话时拉一次（`GetReads`），发完消息后按需再拉。走推送要多一个 kafka topic + pusher 的一条旁路，而"对方已读"晚两秒没有任何人能感知到。 |
-| **服务端的单聊会话列表** | 单聊没有"加入"这个动作，`conv_id` 里就是双方 uid —— 服务端没有一张"我有哪些单聊"的表。硬要补的话，得在发第一条消息时写一行记录，退群/拉黑/注销都要维护它。客户端的单聊列表来自本地记录。 |
+| **群聊显示已读人数** | **不做**。一条消息在万人群里可能有 1 万人读了 —— 那是"每条消息一个 bitmap"级别的成本，而用户能感知的信息只有"有人读了"。`GetReads` 因此有 200 个 uid 的上限，它不是为这个用途设计的。 |
+| **单聊已读回执实时推送** | **已实现**（client-completion L8）：`MarkRead` 落库后经 NATS 发事件，pusher 推 `kind="read"` 给对方；`GetReads` 只是丢包兜底。群聊不推。 |
+| **服务端的单聊会话列表** | **不做**。单聊没有"加入"这个动作，`conv_id` 里就是双方 uid —— 服务端没有一张"我有哪些单聊"的表。硬要补的话，得在发第一条消息时写一行记录，退群/拉黑/注销都要维护它。客户端的单聊列表来自本地记录。 |

@@ -1,5 +1,8 @@
 # `kind` 注册表
 
+> 状态:**当前实现**。新增/修改 kind 时必须在同一个 PR 更新本表与
+> `internal/deliver/deliver.go` 的常量。
+
 一条消息的 `kind` 表达它的**性质**,`body` 表达它的**内容**。两者是正交的:
 `kind="conv_event"` 的 body 是 `ConvEvent`,`kind="revoke"` 的 body 是
 `Revoke`,`kind=""` 的 body 是 `Content`。
@@ -8,11 +11,20 @@
 任何东西会拦住你加错**。所以这份表必须有人维护:没有它,半年后没人知道
 线上有哪些 kind、各自的 body 是什么格式。
 
+**流内 kind** 占 seq、会落 `conv_msg`、进历史与归档:
+
 | kind | body | 谁写 | 客户端做什么 |
 |---|---|---|---|
 | `""` | `linkx.msg.v1.Content` | 客户端经 `CMD_SEND`,或服务端经 `SendAsService` | 按 `Content` 的分支渲染 |
 | `conv_event` | `linkx.conv.v1.ConvEvent` | relay(outbox),进程内 | 更新会话状态(成员、群名、禁言) |
 | `revoke` | `linkx.msg.v1.Revoke` | ingress 的 `Revoke`(本人)或 `AdminRevoke`(后台) | 把 `target_seq` 那条标记为已撤回 |
+| `card_update` | `linkx.msg.v1.CardUpdate` | ingress 的 `UpdateCardState`(业务系统调用) | 不渲染气泡;按 `target_seq` 找到卡片,`revision` 更大则就地更新 |
+
+**只出现在 Push 里的 kind** 不占 seq、不落库,客户端不能把它当历史消息:
+
+| kind | body | 谁写 | 客户端做什么 |
+|---|---|---|---|
+| `read` | `linkx.read.v1.ReadReceipt` | pusher,从 NATS 已读事件构造 | 只更新已读状态;`Seq=0`,不按 seq 排序/合并 |
 
 `revoke` 的 `Revoke.mode` 是**同一性质下的属性**,不是新 kind:
 
@@ -44,6 +56,7 @@
 
 ## 为什么不用 enum
 
-`kind` 在 kafka header、`conv_msg.kind`、`Push.kind` 三处原样透传。用 string
-省掉三层映射表,代价是拼错不报错 —— 由本表和 `deliver` 包的常量守住:
-**除空串外,所有 kind 都必须在这里有一行,且在 `deliver` 包里有常量。**
+流内 kind 在 kafka header、`conv_msg.kind`、`Push.kind` 三处原样透传;
+`read` 只走 `Push.kind`。用 string 省掉三层映射表,代价是拼错不报错 ——
+由本表和 `deliver` 包的常量守住:**除空串外,所有 kind 都必须在这里有一行,
+且在 `deliver` 包里有常量。**

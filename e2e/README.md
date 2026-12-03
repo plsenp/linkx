@@ -12,7 +12,7 @@
 
 这里的东西需要一个能跑容器和长驻进程的环境。e2e.yml 已经用 docker compose
 在每日定时任务里跑(以及手动触发),但**不在每次 PR 的必跑路径上** —— 一次
-e2e 要起六个中间件与五个进程,几分钟起步,不适合拦每个提交。
+e2e 要起五个中间件与五个进程,几分钟起步,不适合拦每个提交。
 
 ## 起环境
 
@@ -243,7 +243,7 @@ redis、presence_ttl 必须一致(同一个 uid 域、同一个在线状态库)�
 ./bin/e2e -archive -pg "postgres://postgres:postgres@127.0.0.1:55432/linkx?sslmode=disable"
 ```
 
-26 条断言，四段：
+25 条断言，四段：
 
 **归档与导出（主路径）**：建群发 10 条 → 把 `ts` 挪到 100 天前 →
 `archiver -once` → 热表清空且 `older=ARCHIVED` → 建导出任务 → 轮询到 `READY` →
@@ -255,7 +255,7 @@ HTTP 下载并解压比对 → 续拉到底（`has_more_cold=false`）→ 非成
 `RefreshExport` 换新票（`task_id`/`rows`/区间不变，说明是重签不是新建）→
 新票能下且内容一致 → 旧票失效 → 成员重签别人的任务 `FORBIDDEN`。
 
-**GC（6 条）**：把产物置为过期 → 跑 `archiver -once -mode=gc` → 对象没了、
+**GC（8 条）**：把产物置为过期 → 跑 `archiver -once -mode=gc` → 对象没了、
 行留着、`object_key` 清空、下载 410（不是 404：重签没用，要重建任务）→
 8 天前的 READY 行连对象一起删 → 孤儿对象删除、看不懂的对象不碰 →
 悬空索引删行且水位推到 `to_seq`（`older` 从 `ARCHIVED` 变 `EXPIRED`）。

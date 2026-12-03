@@ -1,7 +1,7 @@
 # 定序(seq)设计
 
 > 状态:已实施。适用版本:`migrations/0001`–`0017`。
-> 读者:要改 `sequencer/`、`ingress/`、`store/`、`pusher/` 的人,以及负责部署/扩容的运维。
+> 读者:要改 `internal/sequencer/`、`internal/ingress/`、`internal/store/`、`internal/pusher/` 的人,以及负责部署/扩容的运维。
 > **动 sequencer 之前必读本文;本文的「运维约束」是硬约束,不是建议。**
 
 ---
@@ -173,9 +173,9 @@ trySnapshot:
 |---|---|
 | `internal/ingress/ingress.go` | raw producer 用 `StickyKeyPartitioner`,`Key = conv_id` |
 | `kafkarun/runner.go` | kafka-seq 用 `ManualPartitioner`,分区号 = raw 分区号 |
-| **启动校验(新增)** | `verifyPartitions`:raw 与 kafka-seq 分区数必须相等;配置了 `partition_count` 时还必须等于配置值。不一致**拒绝启动** |
-| **`conv_seq.partition` 围栏(新增)** | 快照写 `conv_seq` 时带分区号;若该行曾被别的分区写过 → 该行不被更新 → 事务回滚 + `ErrConvSeqConflict` + 放弃分区 |
-| `seq_ckpt` seed | `migrations/0002` 只为 0..N-1 建行;分区号超出 → `Claim` 报 "not seeded" |
+| **启动校验** | `verifyPartitions`:raw 与 kafka-seq 分区数必须相等;配置了 `partition_count` 时还必须等于配置值。不一致**拒绝启动** |
+| **`conv_seq.partition` 围栏** | 快照写 `conv_seq` 时带分区号;若该行曾被别的分区写过 → 该行不被更新 → 事务回滚 + `ErrConvSeqConflict` + 放弃分区 |
+| `seq_ckpt` seed | `migrations/0002` 当前硬编码 `generate_series(0, 63)`;N≠64 时要同步改迁移重建 seed,否则分区号超出会报 "not seeded" |
 
 ### I2:重放确定性
 
@@ -204,19 +204,25 @@ trySnapshot:
 |---|---|---|
 | O1 | `raw` 与 `kafka-seq` 的分区数**相同且固定** | 写不存在的分区 / 同一 conv 跨分区 → 重复 seq |
 | O2 | `seq_ckpt` 的 seed 行数 = 分区数 | 未 seed 的分区无法 Claim,sequencer 拒绝启动该分区 |
-| O3 | **不允许在线改分区数**。要改必须:停写 → 重建两个 topic → 重建/迁移 `seq_ckpt` 与 `conv_seq` → 再启动 | 就地扩分会改变 conv→分区的映射,启动校验与 `conv_seq` 围栏都会拒绝 |
+| O3 | **不允许在线改分区数**。要改必须:停写 → 重建两个 topic → 重建/迁移 `seq_ckpt` 与 `conv_seq` → **清空 `seq_dedup_seg` 与 `seq_evt_dedup`** → 再启动 | 就地扩分会改变 conv→分区的映射,启动校验与 `conv_seq` 围栏都会拒绝;残留的事件去重键会让重投返回旧 seq 且不再 emit |
 | O4 | raw 用 `message.timestamp.type=LogAppendTime` | ts 变成客户端/生产者墙钟,时间包络不再单调,去重窗口失真,撤回窗口判定偏移 |
 | O5 | raw 保留期 ≥ 最长停机重放窗口(默认建议 ≥72h);`cleanup.policy=delete`、不 compact | 截断后 offset 不连续 → sequencer fatal(数据丢失) |
 | O6 | kafka-seq:`acks=all`、`min.insync.replicas=2`、`unclean.leader.election=false` | 已回 ack 的 seq 记录丢失 → 空洞 |
 | O7 | 三个消费者组必须不同(sequencer/store/pusher);sequencer 多实例时 `instance_id` 必须各自唯一 | 抢分区 / rebalance 风暴 |
-| O8 | 一台机器上不要跑多个 sequencer 实例(静态成员 + 每实例 buffer);`queue_batches` × 4MB 是常驻内存上限 | OOM → 写路径停摆 |
+| O8 | 一台机器上不要跑多个 sequencer 实例(静态成员 + 每实例 buffer);队列上限取「`queue_batches` × 4MB」与 `queue_max_bytes`(默认 256MiB/分区)的先到者,另有 `max_pending_entries`(默认 200 万/分区)待持久化硬上限 | OOM → 写路径停摆 |
 | O9 | 生产建议在配置里显式写 `partition_count`(默认 64),与 `0002` seed 对齐 | 只校验 raw==seq,无法发现"两个 topic 一起被扩到 128" |
-| O10 | `seq_evt_dedup` 的保留期(`sequencer.event_dedup_retain`,默认 7 天)必须大于 outbox 的重试地平线(`conv_outbox` 的 Retain,默认 24h) | 积压超过保留期的事件重投仍会拿到第二个 seq;靠 outbox `attempts` 告警兜底 |
+| O10 | `seq_evt_dedup` 的保留期(`sequencer.event_dedup_retain`,默认 7 天)必须大于 outbox 的重试/死信地平线。注意 `RelayConfig.Retain`(默认 24h)只清理**已投递**(`sent_ts>0`)或**已死信**(`dead_ts>0`)的行;未投递行走 `next_attempt_ts` 退避,不会被 24h 清掉 | 积压超过保留期的事件重投仍会拿到第二个 seq;用 outbox `attempts` / `dead_ts` 告警 |
 
 **改分区数的正确姿势**(只有这一种):停写(网关摘流)→ 用新分区数重建 `raw` 与
-`kafka-seq` → 重建 `seq_ckpt`(按新 N seed,`raw_offset=0`)→ 清空 `conv_seq`/`seq_dedup_seg`
-→ 从空流重新累积(历史消息在 `conv_msg` 里,不受影响;但**重启后 conv 的 seq 从 1 重新开始**,
-与已有历史 seq 冲突 —— 因此生产上等价于"新集群 + 历史迁移",不要轻试)。
+`kafka-seq` → 重建 `seq_ckpt`(按新 N seed,`raw_offset=0`)→ 清空
+`conv_seq` / `seq_dedup_seg` / **`seq_evt_dedup`** → 从空流重新累积。
+
+`seq_evt_dedup` 必须一起清:它是全局哈希表(主键是 128 位事件键,没有分区列),
+清理只按 `allocated_ts`。如果 `conv_seq` 已清零而事件去重键还在,重投会命中旧键、
+返回旧 seq 且不再 emit,新时间线就会缺事件或 seq 错位。
+
+历史消息在 `conv_msg` 里,不受影响;但**重启后 conv 的 seq 从 1 重新开始**,
+与已有历史 seq 冲突 —— 因此生产上等价于"新集群 + 历史迁移",不要轻试。
 
 ---
 
@@ -227,11 +233,13 @@ trySnapshot:
 | `conv_seq` 推进停滞 / raw lag | sequencer 没在消费或 produce 卡住 | lag 持续 > 1 分钟 |
 | `Worker.Stats().SnapshotFailures` | PG 快照失败 | 持续增长 |
 | `Worker.Stats().DedupEntries` / `Inflight` | 去重表与在途量 | 明显偏离"窗口内消息量" |
-| `Worker.Stats().EventDedupErrors` | 持久去重查询失败(已降级) | >0 即查 PG;持续增长说明跨窗口重投可能重复 |
-| `seq reply timeout`(ingress 新增 `ErrReplyTimeout`) | NATS 丢失/sequencer 慢 | 有持续出现即查 |
+| `Worker.Stats().EventDedupErrors` / `linkx_sequencer_event_dedup_errors_total` | 持久去重查询失败(已降级) | >0 即查 PG;持续增长说明跨窗口重投可能重复 |
+| `linkx_sequencer_pending_entries` / `linkx_sequencer_backpressure_total` | 待持久化条目数 / 达到硬上限暂停消费 | pending 持续上升或 backpressure>0 查 PG 快照 |
+| `linkx_sequencer_stage_seconds{stage=raw_age/emit_ack/reply}` | 定序各阶段耗时(raw 等待 / emit ack / 回复) | p99 异常先定位到具体阶段 |
+| `seq reply timeout`(ingress `ErrReplyTimeout`) | NATS 丢失/sequencer 慢 | 有持续出现即查 |
 | `ErrConvSeqConflict` / `ErrFenced` 日志 | 分区映射漂移 / 双 owner | **立即人工介入** |
 | `partition mapping verified` 启动日志 | 启动校验通过(raw/seq/expected 三个数) | 发布后确认 |
-| outbox `attempts` / `last_error` | relay 卡住(sequencer 不可用) | attempts 持续增长 |
+| `linkx_outbox_attempts` / `linkx_outbox_dead_total` | relay 卡住(sequencer 不可用)/ 事件进死信 | attempts 持续增长;dead > 0 立即人工补投 |
 | raw 分区数变化(infra 侧) | O1 被破坏 | 禁止的操作 |
 
 ---
@@ -245,9 +253,11 @@ trySnapshot:
 5. **丢 NATS 回复**:客户端超时后用同 cmid 重发,拿回原 seq(store 只有一条);
 6. **映射漂移**(手工构造):让同一 conv 出现在两个分区,确认 `ErrConvSeqConflict` → 进程退出,而不是静默重号;
 7. **raw 截断**:删除 raw 的一段,sequencer 必须 fatal(offset gap),不能静默跳过;
-8. **事件跨窗口重投**:事件拿到 seq 后手工把 outbox 行改回未投递(sent_ts=0)、等超过内存窗口再重启 relay,
-   重投必须回原 seq、`conv_msg` 只有一条;
-9. **outbox 已有 seq**:把 outbox 行 `seq` 置为已分配的号、`sent_ts=0`,relay 应只补标记、不产生新的 kafka-seq 记录。
+8. **事件跨窗口重投**:事件拿到 seq 后手工把 outbox 行改回未投递
+   (`sent_ts=0` **且 `seq=0`**)、等超过内存窗口再重启 relay,
+   重投必须回原 seq、`conv_msg` 只有一条。只改 `sent_ts` 会走 `seq>0` 短路,
+   覆盖不到持久去重;
+9. **outbox 已有 seq**:把 outbox 行 `seq` 置为已分配的号、`sent_ts=0`,relay 应只补标记、不产生新的 kafka-seq 记录(防御性/手工恢复路径)。
 
 ---
 
@@ -257,10 +267,10 @@ trySnapshot:
 |---|---|---|
 | 分区数漂移 | 启动校验(equal + `partition_count`)+ `conv_seq.partition` 围栏 + `seq_ckpt` seed 三道检测 | 保持;O3 写进部署基线 |
 | partitioner 变更 | 代码发布风险,无法运行时检测(所有 producer 必须同版本) | 发布检查单:改 partitioner 等价于改分区数 |
-| **L4:去重窗口 vs outbox 无界重试** | **已实施(两层防御)**:①`seq_evt_dedup` 持久去重 —— `kind != ""` 的记录按 128 位键落 PG(保留 7 天),跨过内存窗口的重投命中后返回原 seq、不再 emit;②`conv_outbox.seq` 记录投递拿到的 seq,重投时 `seq > 0` 直接跳过 produce 只补标记 | 残余窗口:①「Send 成功 → 写 outbox seq」之间崩溃,且持久去重尚未被快照覆盖(PG 同时不可用);②重投发生在保留期之外。两者都由 outbox `attempts`/`last_error` 告警兜底 |
-| relay 卡死 | 已修:ingress 等回复有 `ReplyTimeout`(默认 5s),relay 单条投递有 `DeliverTimeout`(默认 3s),传输失败本轮停止 | 保持;`attempts` 进监控 |
+| **L4:去重窗口 vs outbox 重试** | ①`seq_evt_dedup` 持久去重 —— `kind != ""` 的记录按 128 位键落 PG(保留 7 天),跨过内存窗口的重投命中后返回原 seq、不再 emit;②`conv_outbox.seq` 是**防御性/手工恢复路径**:正常路径下 `seq` 与 `sent_ts` 在同一条 UPDATE 写入,`sent_ts=0` 的行 `seq` 恒为 0,所以它不构成对「Send 成功 → MarkSent 失败」窗口的常态防御 | 残余窗口:①「Send 成功 → MarkSent 失败」只打 Warn,不增 `attempts`/`last_error`,当前只能靠日志告警;②重投发生在保留期之外;③PG 同时不可用。outbox `attempts` 告警只能覆盖投递失败(fail 路径) |
+| relay 卡死 | 已修:ingress 等回复有 `ReplyTimeout`(默认 5s),relay 单条投递有 `DeliverTimeout`(默认 3s);传输失败记 `next_attempt_ts` 退避并继续后续记录,只有关停/取消时停止 | 保持;`attempts`、`next_attempt_ts`、`dead_ts` 进监控 |
 | 单实例吞吐 | 每个分区一个 goroutine,分区内串行;吞吐 = 分区数 × 单 worker 速率(实测 ~2.6M 记录/s/核 的纯计算,瓶颈在 produce) | 需要更高吞吐时加分区数(见 O3,不能在线加) |
-| 内存 | `MaxConvs` 软上限 + 队列按批计数(批 × 4MB) | 按 O8 估容量;队列按字节限流是后续优化 |
+| 内存 | `MaxConvs` 软上限 + 队列按批数(默认 256)与字节(`queue_max_bytes`,默认 256MiB/分区)双限流 + 待持久化 `max_pending_entries`(默认 200 万/分区) | 按 O8 估容量;`max_memory_mb` 可做启动时上界校验 |
 
 ---
 
@@ -271,9 +281,9 @@ trySnapshot:
 | `internal/sequencer/worker.go` | 单分区状态机:去重、分配、快照、恢复、淘汰 |
 | `internal/sequencer/dedup.go` | 去重表(`sha256(conv,sender,cmid)` 前 16B + ts 窗口) |
 | `internal/sequencer/types.go` | 接口(`Store/Sink/Replier`)、`Snapshot`/`Claim`、`ErrFenced`/`ErrConvSeqConflict` |
-| `sequencer/adapter/kafkarun/runner.go` | 分区归属、offset 调整、启动分区校验、produce 适配 |
-| `sequencer/adapter/pgstore/store.go` | `Claim`(epoch CAS)、快照事务(`conv_seq` 分区围栏)、去重段、事件持久去重 |
-| `sequencer/adapter/natsreply/reply.go` | seq 回复的 NATS 编码 |
+| `internal/sequencer/adapter/kafkarun/runner.go` | 分区归属、offset 调整、启动分区校验、produce 适配 |
+| `internal/sequencer/adapter/pgstore/store.go` | `Claim`(epoch CAS)、快照事务(`conv_seq` 分区围栏)、去重段、事件持久去重 |
+| `internal/sequencer/adapter/natsreply/reply.go` | seq 回复的 NATS 编码 |
 | `internal/ingress/ingress.go` | 写 raw、等 seq(`ReplyTimeout`)、waiter 派发 |
 | `migrations/0001_init.sql` | `seq_ckpt` / `conv_seq` / `seq_dedup_seg` |
 | `migrations/0002_seed_partitions.sql` | `seq_ckpt` 的 64 行 seed |

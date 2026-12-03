@@ -3,7 +3,8 @@
 写给接手整个项目的人。README 讲「它由什么组成」，这里讲「一条消息怎么流过去、
 哪几处会咬人、现在到哪一步、下一步该动哪」。
 
-最后更新:2026-11-25
+最后更新:2026-12-03(代码与数据以 HEAD `74519dd` 为基线;最近一轮交接见
+[`docs/handover-2026-12.md`](docs/handover-2026-12.md))
 
 ---
 
@@ -23,8 +24,9 @@ IM / 游戏向的长连接消息链路。一条消息从客户端进来，经过
 pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──> gateway ──> 客户端
 ```
 
-规模（写作时的快照，会随迭代漂移，以 `git log` 与代码为准）：128 个 commit，
-约 2 万行非测试 Go，470 个 Test 函数，13 张 PG 表，2 个 Kafka topic。
+规模（写作时的快照，会随迭代漂移，以 `git log` 与代码为准）：193 个 commit，
+约 2.5 万行非测试 Go，570 个 Test 函数（根模块 `go test ./...` 口径，含 e2e），15 张 PG 业务表（另加
+`schema_migrations` 与 `conv_msg` 分区模板），2 个 Kafka topic。
 
 **它已经能跑。** 两种部署形态都拼起来跑过端到端验证（同一套 52 条断言，
 见 `e2e/`）：形态 A 两个进程（gateway + core，store/pusher 内嵌），形态 B
@@ -43,18 +45,18 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 | `gateway/` | 可用 | — |
 | `presence/` | 可用 | — |
 | `ingress/` | 可用 | 后台撤回限 90 天(热窗口),更早的归档消息撤不了 |
-| `ingress/` 的 `SendAsService` | 可用 | 只有 bot 与通话记录在用;编辑还没接 |
+| `ingress/` 的 `SendAsService` | 可用 | bot 与通话记录在用;编辑不做(用撤回 + 重发替代) |
 | `conv/` | 可用 | `actor_uid` 仍由调用方自报(令牌只证明调用方是谁) |
 | `internal/caller/` | 可用 | 只有令牌,没有 mTLS;只覆盖 gRPC 面 |
 | `sequencer/` | 可用 | — |
 | `store/` + `history/` | 可用 | — |
-| `read/`（已读位置与会话列表） | 可用 | 会话列表只有群;已读回执是拉取式 |
+| `read/`（已读位置与会话列表） | 可用 | 会话列表只有群;单聊已读回执经 NATS 实时推送给对方,群聊不推,`GetReads` 是丢包兜底 |
 | `archive/`（冷读 + GC） | 可用 | — |
 | `pusher/` + `pushclient/` | 可用 | — |
 | `bizevent/`（业务消费组） | 可用 | — |
 | `cmd/*` | 可用 | — |
 | `sdk/rust` + `sdk/dart` + `sdk/flutter` | 可用 | C ABI/Dart 包/Android 真机已联调;iOS/macOS 构建、AAR/XCFramework、isolate pump 未做 |
-| `e2e/` | 可用 | 手工跑，没进 CI |
+| `e2e/` | 可用 | 每日定时 + 手动触发，不在每个 PR 的必跑路径 |
 
 两条概括：
 
@@ -63,9 +65,9 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
    启动直接失败,而不是静默不推。
 2. **形态 B 是五个进程**（ingress / sequencer / store / pusher / gateway）,
    两种形态都已经各自跑过同一套端到端断言。gateway 的 `core_addr` 指向
-   ingress 进程 —— Send / 历史 / 会话管理三个服务都在它上面,这是网关唯一
-   要连的下游地址。迁移时 store / pusher 沿用相同消费组,offset 与检查点
-   天然连续,切换期间的消息不会漏。
+   ingress 进程 —— Send / 历史 / 会话管理 / 已读 / 用户资料等服务都在它上面,
+   这是网关唯一要连的下游地址。迁移时 store / pusher 沿用相同消费组,offset
+   与检查点天然连续,切换期间的消息不会漏。
 
 ---
 
@@ -143,10 +145,11 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 落库和推送是 ⑥ 里两个独立的消费者，可能都还没发生。这不是 bug，是异步链路的
 固有性质，第 7 节第 4 条展开。
 
-**`kind` 不在这条路上**。gateway 的 `SendRequest` 根本没有这个字段，
-`ingress.Service` 也不往 `deliver.Outbound` 里填。只有 `conv.Relay` 会写
-`kind=conv_event`。这是有意的：否则客户端就能伪造事件往消息流里注入
-「X 退群了」。
+**`kind` 不能由客户端自报**。gateway 的 `SendRequest` 没有这个字段。
+`conv_event` 只由 `conv.Relay` 写；`revoke` / `card_update` 分别由 ingress 的
+`Revoke`/`AdminRevoke` 与 `UpdateCardState` 在服务端构造。这是有意的：否则
+客户端就能伪造事件往消息流里注入「X 退群了」或「这条被撤回了」。完整列表见
+`docs/kinds.md`。
 
 ---
 
@@ -168,8 +171,10 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 所以 store 的 offset 可以「写完再提交」，提交失败就重放，不需要额外的去重表。
 
 **`conv_outbox` 是唯一有两个写入方的表**，但它们写的不是同一批列：
-`conv.Store` 插入行，`conv.Relay` 只改 `sent_ms` / `failed`。这不算破例——
-事件的内容写一次就不变，状态迁移是单向的。
+`conv.Store` 插入行，`conv.Relay` 只改 `sent_ts` / `seq` / `attempts` /
+`last_error` / `next_attempt_ts` / `dead_ts`。失败会写退避时间，超过
+`MaxAttempts`（默认 10）写 `dead_ts` 进死信。这不算破例——事件的内容写一次
+就不变，状态迁移是单向的。
 
 **`conv_outbox` 的 cmid 由 outbox id 派生**（`evt-<id>`），不是随机值。重投
 产生同一个 cmid，sequencer 去重后拿回同一个 seq。
@@ -195,13 +200,13 @@ pusher ──> Redis(谁在线、在哪台网关) ──> 按网关分组 ──
 `pusher.enabled = false`，Redis 就不是必需的。
 
 **gateway 在两种形态下零配置差异**。`core_addr` 指向 core 或 ingress 进程,
-两者都监听 9090、提供同样的三个 gRPC 服务 —— 形态切换只动 core 侧。
+两者都监听 9090、提供同样的入口面 gRPC 服务 —— 形态切换只动 core 侧。
 
 端口分配：
 
 | 进程 | 端口 | 用途 |
 |---|---|---|
-| `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService + ReadService |
+| `cmd/core` | 9090 | gRPC：IngressService + ConvService + HistoryService + ReadService + ProfileService |
 | `cmd/ingress` | 9090 | 同上，形态 B 的入口面，与 core 二选一 |
 | `cmd/core` `cmd/ingress` | 9290 | AdminService（只读管理查询；配了 `admin_listen` 才启动） |
 | `cmd/core` `cmd/ingress` | 9095 | 冷读导出下载 HTTP（配了对象存储与 `cold_http.addr` 才启动） |
@@ -297,7 +302,8 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 | 认证时 Redis 抖动 | **放行**，打 Warn，条目留本地账本等续期补写 |
 | 注销时 Redis 抖动 | 打 Warn，等 TTL；本地账本必须立刻删，否则会把死连接续成活的 |
 | Redis < 7.4（无 `HEXPIRE`） | **启动失败**。能力缺失，重试不会变好 |
-| 启动时连不上 Redis | **启动失败**。rueidis 在 `NewClient` 时就拨号，没有懒连接 |
+| 启动时 `NewClient` 失败 | **默认降级**：Warn，本实例不参与在线状态，需重启恢复；`redis.require_on_start=true` 才拒绝启动 |
+| 启动探针 `Check` 非版本错误 | Warn，后续操作自动重试（client 已建立） |
 
 反过来做（Redis 抖动就拒绝认证）会把一次 Redis 重启放大成全站登录失败。
 
@@ -362,15 +368,17 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ### 必看告警
 
-| 指标 | 阈值 | 含义 |
+| 指标 / 巡检 | 阈值 | 含义 |
 |---|---|---|
-| `conv_seq.next_seq` 停滞 | > 1 分钟 | sequencer 卡住，查 worker 是否已 fatal |
-| `seq_ckpt.raw_offset` 落后 raw 末尾 | > 保留期一半 | 快照长期失败，重启会丢数据 |
-| `store.Stats().Invalid` | 增长 | 上游漏写 header，或客户端发了畸形数据 |
-| `store.Stats().Duplicates` | 异常升高 | offset 提交失败重放，或 rebalance 抖动 |
-| `pusher` 的 `Dead` | > 0 | 有批次超过 `retry_budget` 被放弃。消息仍在 `conv_msg`，但推送漏了 |
-| `pusher` 的 `Offline` | 持续偏高 | presence 脏了：TTL 太长，或有网关刚崩过 |
-| gateway 的 `failed` | 持续偏高 | 慢消费者，或连接正在批量关闭 |
+| `linkx_kafka_consumer_lag_group{group="linkx-sequencer"}` | 持续 > 1 分钟 | sequencer 卡住，查 worker 是否已 fatal |
+| SQL：`seq_ckpt.raw_offset` 落后 raw 末尾 | > 保留期一半 | 快照长期失败，重启会丢数据 |
+| `linkx_store_invalid_total` | 增长 | 上游漏写 header，或客户端发了畸形数据 |
+| `linkx_store_duplicates_total` | 异常升高 | offset 提交失败重放，或 rebalance 抖动 |
+| `linkx_store_insert_permanent_errors_total` / `Dead` | > 0 | 永久错误被跳过，**数据已缺失**，需人工补 |
+| `linkx_pusher_dead_total` | > 0 | 有批次超过 `retry_budget` 被放弃。消息仍在 `conv_msg`，但推送漏了 |
+| `linkx_pusher_offline_total` | 持续偏高 | presence 脏了：TTL 太长，或有网关刚崩过 |
+| `linkx_gateway_failed_total` / `linkx_gateway_push_slow_failed_total` | 持续偏高 | 慢消费者，或连接正在批量关闭 |
+| `linkx_outbox_dead_total` | > 0 | 事件重试超限进入死信，需人工补投 |
 
 ### 症状 → 排查顺序
 
@@ -400,7 +408,7 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 ### 测过的
 
-- `go test -race ./...` 全绿，470 个 Test 函数（含需要 Redis/PG 的环境变量开关用例）。
+- `go test -race ./...` 全绿，570 个 Test 函数（根模块口径，含需要 Redis/PG 的环境变量开关用例）。
 - **端到端两种形态都跑通过**（`e2e/`，同一套 52 条断言）：建群、事件 seq 先于
   消息、双向推送、历史、权限拒绝、单聊、cmid 幂等、FORWARD 补缺口、连续发
   10 条 seq 无空洞、分页翻到头、帧预算截断。
@@ -430,8 +438,8 @@ seq），但 BACKWARD 翻页是**往回翻**的：
 
 | 项 | 为什么重要 |
 |---|---|
-| **`kafkarun` 的真实调用顺序** | `docs/sequencer-handover.md` 第 8 节已列，只有编译级验证 |
-| **Kafka / PG 长时间不可用** | 只做了 fake 层的失败注入 |
+| **Kafka / PG 长时间不可用** | 只做了 fake 层与短时 `kill -9` 的失败注入；没有持续数分钟的依赖不可用演练 |
+| **单会话大群扇出** | pusher 批内按 conv 并行已实现，但 1k/10k 成员的单群串行成本尚未单独压测 |
 
 ---
 
@@ -457,14 +465,16 @@ seq），但 BACKWARD 翻页是**往回翻**的：
    Redis CPU 持续超 60% 且分片已到运维上限，三条任一成立。
    另：SDK 的游标补拉契约（`last_seq` + `List(FORWARD)`）不属于任何一档，
    它是推送语义本身的一部分，建议单独排期。
-4. **`internal/adminclient` 对仓库外不可用**。它被 `docs/sdk.md` 写成
-   “管理后台 BFF 可用”，但 BFF 若是独立仓库，Go 的 `internal/` 规则不允许
-   import；当前仓内也没有任何调用方（是“文档承诺了、代码用不上”的空档）。
-   两种收敛方式：把它移到 `sdk/go/adminclient`（sdk 已独立成 module），
-   或者明确只有本仓库内的进程能用、同步改文档。
-
-5. **pusher 按 conv 分 lane 并行**。现在单分区串行，一条大群消息的扇出会堵住
-   整个分区。改它会让「同会话有序」从 Kafka 保证变成代码保证，所以先不做。
+4. ~~**`internal/adminclient` 对仓库外不可用**~~ → **已解决**：管理客户端已移到
+   [`sdk/go/adminclient`](sdk/go/adminclient)，独立仓库的 BFF 可直接 import。
+5. ~~**pusher 按 conv 分 lane 并行**~~ → **已实现（2026-12）**：批内按 conv
+   分组、组间并行（`BatchConcurrency`，默认 8）、组内串行，offset 仍是整批
+   barrier 之后单点提交。实测 push p50 730ms → 203ms，吞吐 4.0–5.5k msg/s；
+   同会话有序仍由「分组 + 组内串行」保证，单会话大群扇出尚未单独压测。
+   见 [`docs/bench.md`](docs/bench.md) 的「pusher conv 级并行」。
+6. **2026-12 新增的遗留问题**（群消息 1k/10k 扇出压测、生产多 broker 验证、
+   GW-04/SQ-06/PL-05 三个部分完成项）见
+   [`docs/handover-2026-12.md`](docs/handover-2026-12.md) §6。
 
 ## 11.1 已完成：群成员缓存
 
@@ -503,7 +513,7 @@ kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**�
 | cmid | `client_msg_id`，客户端生成的幂等键。重试用同一个 |
 | raw | 入口 topic，`key = conv_id`，64 分区 |
 | kafka-seq | 出口 topic，分区号与 raw 一一对应，记录头带 seq/ts/raw_off |
-| kind | 消息种类。空 = 用户消息；`conv_event` = 状态变更 |
+| kind | 消息种类。空 = 用户消息；流内另有 `conv_event` / `revoke` / `card_update`；`read` 只在 Push 里、不落库。见 `docs/kinds.md` |
 | actor / target | 事件的发起者 / 被操作者。`conv_msg.sender` 存的是 actor |
 | 时间包络 | `max(本条 ts, 之前所有条目的 ts)`，单调不降，抵抗 broker 时钟回拨 |
 | sid | 会话 ID（gwx 的概念），presence 的 hash field |
@@ -518,12 +528,26 @@ kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**�
 | 文件 | 讲什么 |
 |---|---|
 | `README.md` | 架构、协议、业务规则、已知限制（最完整的一篇） |
-| `docs/style.md` | 代码规范：benchmark / 注释 / 错误 / 生成代码 / 测试 / 状态写入 |
-| `docs/sequencer-handover.md` | 定序模块的心智模型、五条易踩规则、运维手册 |
-| `internal/sequencer/README.md` | 九条不变量与代码位置对照 |
+| `docs/handover-2026-12.md` | **最近一轮交接**：review issue 修复、观测体系、压测结论 |
+| `docs/seq.md` | 定序设计：不变量、恢复/围栏、运维约束（动 sequencer 前必读） |
+| `docs/sequencer-handover.md` | 定序模块的心智模型、易踩点、运维手册 |
+| `internal/sequencer/README.md` | 13 条不变量与代码位置对照 |
 | `internal/gateway/README.md` | 客户端协议：命令表、错误码表、拉历史、下行推送 |
+| `docs/observability.md` | 日志/指标/trace 的配置、指标清单与排查手册 |
+| `docs/partitioning.md` | `conv_msg` 分区、冷归档与异步导出 |
+| `docs/pushing.md` | 大规模群推送策略（P1 已实施,档 2+ 暂缓） |
+| `docs/business.md` | 业务语义接入：撤回、已读、bot/通话记录、调用方鉴权 |
+| `docs/kinds.md` | 消息 `kind` 注册表：body 格式、写入方、客户端行为 |
+| `docs/sdk.md` | SDK 设计 v2 与已实现范围 |
+| `docs/bench.md` | 端到端压测方法与 2026-12 基线 |
+| `docs/style.md` | 代码规范：benchmark / 注释 / 错误 / 生成代码 / 测试 / 状态写入 |
+| `docs/oa-integration.md` | OA 接入：2a 已实现,2b/2c 待实施 |
+| `docs/offline-push.md` | 与推送网关的离线触达契约 |
+| `docs/client-completion.md` | 客户端能力 L1–L11 实施记录 |
+| `docs/web-wasm.md` | Web/WASM(P5)评估,未实施 |
+| `docs/README.md` | 文档总索引与维护约定 |
 | `e2e/README.md` | 怎么起一套完整环境、验的清单、端口表 |
-| `docs/changelog.md` | 本地文件，不进 git。每次变更一条：日期 / 摘要 / commit |
+| `docs/review-2026-11*.md` | 2026-11 审查快照（问题已处理,不再追代码） |
 
 ---
 
@@ -540,4 +564,4 @@ kafka-seq 分区、只被一个 pusher 实例按 seq 串行处理」，所以**�
 | `498dc5f` | pusher 内嵌进 core，形态 A 收敛成两个进程。端到端 18 条断言复跑全绿 |
 | `6c320a2` | 多网关 + 崩溃套件抓出 pushclient 退避窗口缺陷：传输失败即弃连接，下一条全新拨号 |
 | `70c2be3` | rebalance 套件：扩缩容、kill -9 分区交接、交接窗口零丢失，18 条断言全绿 |
-| 本次 | 形态 B 落地：新增 cmd/ingress、cmd/sequencer；cmd/store 退成纯消费者（9093 的 HistoryService 没有调用方，历史由 cmd/ingress 提供）。形态 B 端到端 18 条断言全绿 |
+| 早期（2026-11） | 形态 B 落地：新增 cmd/ingress、cmd/sequencer；cmd/store 退成纯消费者（9093 的 HistoryService 没有调用方，历史由 cmd/ingress 提供）。当时形态 B 端到端 18 条断言全绿（标准套件现在是 52 条） |

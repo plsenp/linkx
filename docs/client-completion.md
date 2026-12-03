@@ -1,6 +1,8 @@
 # linkx 客户端能力完善计划
 
-> 状态:**计划,待评审**(2026-11-26)。
+> 状态:**已完成(2026-11-26),保留为实施记录**。L1–L11 全部落地;
+> P5 Web/WASM 仅完成评估、未实施(见 [`web-wasm.md`](web-wasm.md))。
+> 本文不再是"待评审计划";后续能力变化以代码与 [`sdk.md`](sdk.md) 为准。
 > 背景:oax 要做员工端(类钉钉)。结论是**先补 linkx**,而不是在 oax 里造一套临时的
 > IM 代理;否则 linkx 补完之后 oax 那层全部作废。
 > 关联:[`sdk.md`](sdk.md)(SDK 总设计)、[`oa-integration.md`](oa-integration.md)(阶段二)。
@@ -14,7 +16,7 @@
 | **L2** sync 回灌 | ✅ 完成 | `Request::SyncStateLoaded` → `Sync::restore_cursor/restore_tombstone/restore_pending`;回灌后只补增量(有测试) |
 | **L4** 群资料/成员 | ✅ 完成 | `migrations/0003`(直接改建表语句,不做 ALTER)、`ConvService.UpdateConvInfo/ListMembers`、`Dialogs` 带 name/avatar/member_count/owner、`CMD_CONV_MEMBERS`(26/27) |
 | **L5** 用户资料 | ✅ 完成 | `migrations/0013_user_profile`、`ProfileService`(Upsert/BatchGet)、`CMD_PROFILES`(28/29)、core/ingress 装配与 caller 示例 |
-| **L6** Dart 编解码 | ✅ 完成 | `LinkxContent.image/file/card` + `decode()`,未知类型返回 `UnknownContent`;15 条 Dart 测试 |
+| **L6** Dart 编解码 | ✅ 完成 | `LinkxContent.image/file/card` + `decode()`,未知类型返回 `UnknownContent`;当时新增 15 条 content 测试(Dart 总测试现为 52 条) |
 | **L3** 消息库 | ✅ 完成 | native 壳 `store.rs`(rusqlite/bundled,单文件 SQLite);core 交付时发 `StoreCmd::UpsertMsgs`;查询/统计/清理走 Request 26/27/28(Event 21/22/23);C ABI 配置 `store.path`;Dart 请求/事件封装 |
 | **L7** 媒体上传封装 | ✅ 完成(2026-11-26) | `sdk/dart/lib/src/media.dart`:`LinkxMedia`(上传/下载/URL 解析,prefix 可配默认 `/v1/media`) |
 | **L8** 已读回执 | ✅ 完成(2026-11-26) | core:`Effect::ReadReceipt` → `ClientEvent::ReadReceipt` → 控制协议 Event 18(加 `ts`);不再混进 Deliver;契约 spec 按条数断言 |
@@ -70,6 +72,9 @@ cd sdk/dart && dart test
 客户端就能直连 linkx,oax 只做业务接入。
 
 ## 1. 能力矩阵
+
+> **计划时快照（2026-11-26）**：下表是开工前的缺口清单，不是当前状态。
+> L1–L11 完成后，当前能力以 §0.0 与代码为准；下表保留作实施记录。
 
 图例:✅ 已实现 / 🟡 部分 / ❌ 缺
 
@@ -482,7 +487,8 @@ S2 之后再做。
   字段编号一旦发布不复用;
 - C ABI 已有 `LINKX_C_ABI_VERSION`,新增的是 **Request/Reply 字段**而非函数签名,
   不需要升 ABI 版本;如果新增查询类函数(如未来的本地库),再升版本;
-- gateway 命令编号:现有最大 25(`CMD_CONV_OP_RESULT`),新命令从 26 开始追加;
+- gateway 命令编号:现有最大 29(`CMD_PROFILES_RESULT`),新命令从 30 开始追加
+  (26/27 已是 `CMD_CONV_MEMBERS*`);
 - `DialogsResult` 的 `Dialog` 加字段是**服务端 → 客户端**的追加,老客户端忽略新字段即可。
 
 ## 5. 与 oax 的边界(修订接入方案)

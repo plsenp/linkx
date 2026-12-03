@@ -10,6 +10,9 @@ lib/src/native.dart   C ABI 的 dart:ffi 映射(LinkxBuf/函数指针/加载)
 lib/src/client.dart   LinkxClient(handle 生命周期、post、next/wait、replies 流)
 lib/src/control.dart  控制协议手写编解码(Request/Reply/Event)
 lib/src/config.dart   TLS/代理/连接配置
+lib/src/export.dart   冷数据导出任务(建/查/下载)
+lib/src/media.dart    媒体上传/下载封装(LinkxMedia)
+lib/src/errors.dart   错误类型
 test/fake_gateway.dart  独立实现的 LengthField v2 + 网关 protobuf 假网关
 test/linkx_client_test.dart  假网关端到端测试
 tool/real_gateway_probe.dart 真实网关联调 CLI

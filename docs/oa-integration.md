@@ -1,6 +1,10 @@
 # OA 接入(阶段二)改动清单
 
-> 状态:设计,待实施。范围:**原地审批**(卡片动作上行 + 卡片状态下行 + 批量成员同步)。
+> 状态:**2a 已实现;2b CardAction/webhook、2c 批量成员同步待实施**。
+> 2a(`UpdateCardState` + `CardUpdate` + `kind="card_update"`)已落地
+> (`internal/ingress/service.go`、`internal/ingress/card_update.go`、
+> `proto/linkx/msg/v1/card.proto`)。范围:**原地审批**(卡片动作上行 +
+> 卡片状态下行 + 批量成员同步)。
 > 阶段一「OA 发待办卡片 + 链接跳转 H5 审批 + 已读查询」**不改 IM 协议**,可直接用现有
 > `SendAsService` + `Content.Card` + `ReadService`,不在本文范围。
 > 依据:`oax/design.md` §5.1(IM 交互卡片)、§5.2(候选人抢占 + 卡片状态广播)、
@@ -19,12 +23,14 @@
 | 事件方向 | OA → IM 用 gRPC(公开 proto);IM → OA 用 **HTTP webhook**(签名 + 重试),不共享 Kafka/DB |
 | seq 纪律 | 动作上行**不占 seq**;卡片状态更新**必须占 seq**(追加记录);批量成员变更不许每人一个 seq |
 
-**先决条件(前置 PR,不属于本清单但阻塞阶段二):**
+**先决条件(前置 PR,不属于本清单):**
 
-1. 修复 `internal/gateway/handler.go` 的错误分类(`ErrReplyTimeout`/`InvalidArgument` 等确定性失败
-   不能映射成 TIMEOUT + 断连,见 `seq.md` §8 与 review L1);
-2. `gateway` 记录/透传 `device` 或明确不用于业务(卡片动作不需要);
-3. 指标:卡片动作成功/失败/超时计数、webhook 失败计数(`internal/obs`)。
+1. ~~修复 `internal/gateway/handler.go` 的错误分类~~ → **已完成(IN-01,2026-12)**:
+   确定性失败返回错误帧并保持连接,只有「可能已写」才回 TIMEOUT 并断连;
+2. ~~`gateway` 记录/透传 `device`~~ → **已完成(IN-03,2026-12)**:device 已贯通
+   到 ingress 的记录头(卡片动作本身不需要它);
+3. 指标:卡片动作成功/失败/超时计数、webhook 失败计数(`internal/obs`)——
+   **随阶段二实施**(本文新增的接口还没有对应指标)。
 
 ---
 
@@ -78,22 +84,21 @@ message Card {
   string card_id     = 8;
   // revision 是卡片当前状态版本,单调递增;状态更新记录携带更大的 revision。
   // 客户端丢弃旧 revision,避免乱序导致状态回退。
+  // 注意:字段 9 尚未加入;CardUpdate.revision 已实现,卡片本身暂不带 revision。
   int64  revision    = 9;
 }
 
-enum CardActionKind {
-  CARD_ACTION_KIND_UNSPECIFIED = 0;
-  CARD_ACTION_KIND_LINK        = 1;  // 老行为:打开 url
-  CARD_ACTION_KIND_CALLBACK    = 2;  // 新增:通过 CMD_CARD_ACTION 上行
-}
-
 message CardAction {
-  string text      = 1;  // 现有
-  string url       = 2;  // 现有(LINK 时使用)
-  string action_id = 3;  // 新增:CALLBACK 时的动作标识,OA 定义,如 "approve"/"reject"
-  CardActionKind kind = 4; // 新增:缺省(0)按 LINK 处理,兼容老数据
+  string text    = 1;  // 现有
+  string url     = 2;  // 现有(LINK 时使用)
+  string action  = 3;  // 现有:动作标识,OA 定义,如 "approve"/"reject"(空 = 纯链接)
+  bytes  payload = 4;  // 现有:动作载荷,OA 不透明
 }
 ```
+
+> **注意**:现有 `CardAction` 已经有 `action=3` / `payload=4`,不要再按旧稿加
+> `action_id=3` / `kind=4` —— 那会改已有字段的语义。用 `action` 非空表示
+> CALLBACK,空表示 LINK 即可。`Card.revision=9` 尚未占用,可以新增。
 
 ### 2.2 `proto/linkx/msg/v1/card.proto`(新文件)— 状态更新记录
 
@@ -128,15 +133,15 @@ enum CardState {
 ### 2.3 `proto/linkx/gateway/v1/gateway.proto` — 客户端命令
 
 ```proto
-// Cmd 追加(现有最大 25)
-CMD_CARD_ACTION        = 26;  // C→S CardActionRequest
-CMD_CARD_ACTION_RESULT = 27;  // S→C CardActionResult
+// Cmd 追加(现有最大 29;26/27 已是 CMD_CONV_MEMBERS*)
+CMD_CARD_ACTION        = 30;  // C→S CardActionRequest
+CMD_CARD_ACTION_RESULT = 31;  // S→C CardActionResult
 
 message CardActionRequest {
   string conv      = 1;
   int64  seq       = 2;      // 被点击的卡片消息 seq
   string card_id   = 3;
-  string action_id = 4;      // CardAction.action_id
+  string action_id = 4;      // CardAction.action(现有字段 3)
   string cmid      = 5;      // 幂等键:超时重发不得产生两次审批
   bytes  payload   = 6;      // 可选:表单类动作的附加数据(OA 必须校验)
 }
@@ -167,7 +172,7 @@ service IngressService {
 
   // UpdateCardState 由业务调用方(OA)调用:追加一条 kind="card_update" 记录。
   // 调用方必须以服务身份通过 caller 鉴权,content 白名单需含 "card_update"。
-  rpc UpdateCardState(UpdateCardStateRequest) returns (UpdateCardStateReply);
+  rpc UpdateCardState(UpdateCardStateRequest) returns (UpdateCardStateResponse);
 }
 
 message CardActionRequest {
@@ -202,7 +207,7 @@ message UpdateCardStateRequest {
   int64  updated_by = 7;
   string cmid       = 8;  // 幂等键(OA 生成,重试必须相同)
 }
-message UpdateCardStateReply {
+message UpdateCardStateResponse {
   oneof result {
     SendAck ok    = 1;  // 复用:返回这条 card_update 的 seq
     BusiError error = 2;
@@ -210,15 +215,16 @@ message UpdateCardStateReply {
 }
 ```
 
-**校验规则(`UpdateCardState`,服务端):**
+**校验规则(`UpdateCardState`,服务端实际):**
 
-1. `target_seq` 必须存在、kind 为空(用户消息)、且是 `Content.Card` 且 `card_id` 一致;
-   否则 `BusiError(REVOKE_NOT_FOUND / CONTENT_REJECTED)`;
-2. `revision` 必须大于该卡片当前已知 revision(服务端从 `conv_msg` 的 card_update 记录里推不出时,
-   以 OA 为准;linkx 只做基本单调性校验:比较已落库的最近一条);
-3. 只能由持有该卡片发送者身份、或 caller 白名单含 `card_update` 的服务调用;
-4. 写流:构造 `msgv1.CardUpdate` → `deliver.KindCardUpdate` → 与 `SendAsService` 相同的投递路径
-   (**占 seq**)。
+1. `target_seq` 必须存在、kind 为空(用户消息)、且是 `Content.Card`;
+   请求带了 `card_id` 时还必须与卡片一致;否则 `CONTENT_REJECTED` / 目标不存在;
+2. **`revision` 不由 linkx 校验** —— linkx 没有卡片状态表,权威版本归业务系统;
+   OA 保证单调,客户端按「`revision` 更大才应用」兜底;
+3. 归属由 `Service.UpdateCardState` 按 caller uid 校验(只能更新自己发的卡片,
+   或由被授权的服务调用);caller 白名单需含 `card_update`;
+4. 写流:构造 `msgv1.CardUpdate` → `deliver.KindCardUpdate` → 与 `SendAsService`
+   相同的投递路径(**占 seq**)。
 
 ### 2.5 `proto/linkx/conv/v1/conv.proto` — 成员同步
 
@@ -361,11 +367,11 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 
 | 文件 | 改动 |
 |---|---|
-| `proto/linkx/msg/v1/content.proto` | Card 追加 4 字段;CardAction 追加 2 字段;新增 `CardActionKind` |
-| `proto/linkx/msg/v1/card.proto` | 新文件:`CardUpdate`、`CardState` |
-| `proto/linkx/gateway/v1/gateway.proto` | `CMD_CARD_ACTION=26`、`CMD_CARD_ACTION_RESULT=27`、两个 message |
-| `proto/linkx/ingress/v1/ingress.proto` | `CardAction`、`UpdateCardState` 两个 RPC + message |
-| `proto/linkx/conv/v1/conv.proto` | `SyncConvMembers` RPC + message |
+| `proto/linkx/msg/v1/content.proto` | Card 已有 schema/payload/card_id,只需追加 `revision=9`;CardAction 已有 `action`/`payload`,**不追加** |
+| `proto/linkx/msg/v1/card.proto` | **已实现**:`CardUpdate`、`CardState` |
+| `proto/linkx/gateway/v1/gateway.proto` | 待实施:`CMD_CARD_ACTION=30`、`CMD_CARD_ACTION_RESULT=31`、两个 message |
+| `proto/linkx/ingress/v1/ingress.proto` | `UpdateCardState` **已实现**;`CardAction` 待实施 |
+| `proto/linkx/conv/v1/conv.proto` | 待实施:`SyncConvMembers` RPC + message |
 | `proto/README.md` | 补新文件与新命令 |
 
 > 生成:`make proto`。**完成后再冻结**,之后字段只能追加。
@@ -386,7 +392,7 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 | 文件 | 改动 |
 |---|---|
 | `internal/ingress/card_action.go`(新) | `CardAction`:幂等缓存、目标校验(复用 `TargetLoader`)、限流、调用 webhook、结果映射 |
-| `internal/ingress/card_state.go`(新) | `UpdateCardState`:校验目标卡片、构造 `CardUpdate`、走 `deliver`(服务端设置 kind) |
+| `internal/ingress/card_update.go`(已实现) | `UpdateCardState`:校验目标卡片、构造 `CardUpdate`、走 `deliver`(服务端设置 kind) |
 | `internal/ingress/service.go` | `Service` 增加 `cards`/`cardStore`/`webhook` 依赖与两个入口 |
 | `internal/ingress/ids.go`(新,可选) | cmid 长度/字符集上限(当前网关只校验非空) |
 | `ingress/*_test.go` | 表驱动:目标不存在/kind 非用户消息/card_id 不匹配/revision 回退/重试幂等/webhook 超时映射 |
@@ -461,7 +467,7 @@ OA ──UpdateCardState{conv,target_seq,card_id,revision,state}──> ingress
 
 | 阶段 | 内容 | 预估 |
 |---|---|---|
-| 2a | 协议冻结 + proto 生成 + `UpdateCardState`(状态下行,客户端折叠)+ 指标 | 3–4 天 |
+| 2a ✅ | 协议冻结 + proto 生成 + `UpdateCardState`(状态下行,客户端折叠)；指标随 2b 补 | 3–4 天 |
 | 2b | `CMD_CARD_ACTION` + `internal/webhook` + 幂等/限流 + 错误映射 | 4–5 天 |
 | 2c | `SyncConvMembers`(批量 + silent + revision)+ 下一号 migration | 3–4 天 |
 | 2d | webhook 异步事件/ERP 复用(阶段三) | 5 天 |

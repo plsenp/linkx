@@ -6,8 +6,8 @@
 | 文件 | 内容 | 谁消费 |
 |---|---|---|
 | `frames.txt` | LengthField v2 黄金帧(帧头字段 + 完整线上字节) | Go 网关侧(`e2e/wire_spec_test.go`)、Rust core(`wire::tests::golden_frames_match_go`)、Web(wasm,P5) |
-| `messages.txt` | protobuf 黄金消息(name + hex),7 条 gateway 消息 + 空 ping | Go(`e2e/proto_spec_test.go`)、Rust core(`tests/proto_messages.rs`) |
-| `conformance/` | L3 语义用例(缺口/乱序/重发/墓碑/顶号),P2 起填充 | Rust conformance runner;无线程/无网络,纯内存驱动 |
+| `messages.txt` | protobuf 黄金消息(name + hex),8 条 gateway 消息 + 空 ping | Go(`e2e/proto_spec_test.go`)、Rust core(`tests/proto_messages.rs`) |
+| `conformance/` | L3 语义用例(缺口/乱序/重发/墓碑/顶号),现有 15 条(`sync.json`) | Rust conformance runner;无线程/无网络,纯内存驱动 |
 
 ## frames.txt 格式
 

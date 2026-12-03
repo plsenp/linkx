@@ -47,7 +47,7 @@
 | 8 | `CMD_PUSH` | S→C | `Push{conv, seq, body, sender, ts, kind}`,由 `GatewayPushService` 投递 |
 | 9 | `CMD_KICK` | S→C | `Kick{reason}`,随后排空关闭 |
 | 10 | `CMD_HISTORY` | C→S | `HistoryRequest{conv, direction, seq, limit}` |
-| 11 | `CMD_HISTORY_RESULT` | S→C | `HistoryResult{msgs, has_more}`,帧头 Seq 与请求一致 |
+| 11 | `CMD_HISTORY_RESULT` | S→C | `HistoryResult{msgs, has_more, older, gap_in_cold}`,帧头 Seq 与请求一致 |
 | 12 | `CMD_HISTORY_EXPORT_CREATE` | C→S | `ExportCreateRequest{conv, direction, seq, limit}` |
 | 13 | `CMD_HISTORY_EXPORT_CREATE_RESULT` | S→C | `ExportCreateResult{task}` |
 | 14 | `CMD_HISTORY_EXPORT_GET` | C→S | `ExportGetRequest{task_id, refresh}` |
@@ -58,10 +58,14 @@
 | 19 | `CMD_READ_ACK` | S→C | `ReadAck{conv, last_seq}`,last_seq 是**落库后**的位置 |
 | 20 | `CMD_READ_QUERY` | C→S | `ReadQuery{conv, uids}`,uids 空表示查自己 |
 | 21 | `CMD_READ_QUERY_RESULT` | S→C | `ReadQueryResult{reads}` |
-| 22 | `CMD_DIALOGS` | C→S | 空(uid 来自连接,payload 被忽略) |
-| 23 | `CMD_DIALOGS_RESULT` | S→C | `DialogsResult{dialogs}`,只有群会话 |
-| 24 | `CMD_CONV_OP` | C→S | `ConvOpRequest{oneof op}`:create / add / remove / dissolve |
+| 22 | `CMD_DIALOGS` | C→S | `DialogsRequest{after_conv}`;空 payload = 第一页 |
+| 23 | `CMD_DIALOGS_RESULT` | S→C | `DialogsResult{dialogs, has_more, next_conv}`,只有群会话 |
+| 24 | `CMD_CONV_OP` | C→S | `ConvOpRequest{oneof op}`:create / add / remove / dissolve / transfer_owner / update_info |
 | 25 | `CMD_CONV_OP_RESULT` | S→C | `ConvOpResult{}`,空 —— 状态变化全部由 conv_event 推送到达 |
+| 26 | `CMD_CONV_MEMBERS` | C→S | `ConvMembersRequest{conv, include_left, after_uid}` |
+| 27 | `CMD_CONV_MEMBERS_RESULT` | S→C | `ConvMembersResult{members, info, has_more, next_uid}` |
+| 28 | `CMD_PROFILES` | C→S | `ProfilesRequest{uids}`,最多 200 个 |
+| 29 | `CMD_PROFILES_RESULT` | S→C | `ProfilesResult{profiles}` |
 
 `CMD_REVOKE` 不是「带特殊 body 的 `CMD_SEND`」:撤回的正文由服务端构造
 (`target_sender` 要查库),客户端只给 `target_seq`。
@@ -77,7 +81,8 @@ MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,
 位置,客户端按它去重与排序。
 
 `CMD_CONV_OP` 是一个命令而不是每操作一对:`Cmd` 是 uint8(上限 255),是最稀缺
-的协议资源;而四个操作的响应形状统一(成功/失败),状态变化全部通过已有的
+的协议资源;而各操作(create / add / remove / dissolve / transfer_owner /
+update_info)的响应形状统一(成功/失败),状态变化全部通过已有的
 `conv_event` 推送到达。它与 `CMD_REVOKE` 当初拒绝的「带特殊 body 的 Send」
 不矛盾 —— 那里是同一字段 Content/Revoke 二义且分支依据是客户端可控字段,
 这里 oneof 的每个分支是独立 message,服务端按 case 分发。三条要点:
@@ -108,6 +113,7 @@ MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,
 | `""` | `msgv1.Content` | 消息 seq | 用户消息,占会话流的一个位置 |
 | `conv_event` | `convv1.ConvEvent` | 事件 seq | 建群/加人/退群/解散,**占 seq**(它就是会话流里的追加记录) |
 | `revoke` | `msgv1.Revoke` | 撤回记录 seq | 撤回也是追加记录,占 seq |
+| `card_update` | `msgv1.CardUpdate` | 卡片更新记录 seq | 追加记录,占 seq;客户端不渲染气泡,按 `target_seq` + `revision` 合并到原卡片 |
 | `read` | `readv1.ReadReceipt` | **恒 0** | 已读回执,**不占 seq** —— 高频上报会把消息流打爆,丢了由 GetReads 拉取兜底,所以它走 NATS fire-and-forget,客户端按 kind 分支、忽略序号 |
 
 ## 错误码
@@ -119,12 +125,13 @@ MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,
 | 1 | `UNAUTHED` | 未认证就发了非 Auth 命令 | 先发 `CMD_AUTH` |
 | 2 | `AUTH_FAILED` | token 无效 | 换 token;连接未断 |
 | 3 | `BAD_REQUEST` | payload 解析失败 / 缺字段 / 被 sequencer 拒绝 | 修 bug,别原样重发 |
-| 4 | `TIMEOUT` | 等 seq 超时 | **原样重发同一条**,会命中去重拿回原 seq |
+| 4 | `TIMEOUT` | 等 seq 超时,**可能已写** | 网关会断连;重连后用同 cmid 重发,命中去重拿回原 seq |
 | 5 | `INTERNAL` | 下游故障 | 退避后重试 |
 | 6 | `KICKED` | 同 uid 同 device 顶号 | 不要立刻重连,否则两边互踢 |
 | 7 | `UNSUPPORTED_PROTO` | 客户端协议版本超上限 | 提示升级 App,别重试 |
 | 8 | `FORBIDDEN` | 不是这个会话的成员,不能读它的历史 | 不要重试,也别提示「网络错误」 |
 | 9 | `NOT_FOUND` | 要的东西不存在或已过期(导出任务) | 重建任务,别重发同一个请求 |
+| 10 | `RETRY` | 服务端暂时不可用,但**确定没写**(校验组件故障/NATS 断连) | 连接保持;退避后原样重发 |
 | 100 | `NOT_IN_GROUP` | 发送者不在会话里 | 不重试 |
 | 101 | `MUTED` | 被禁言 | 不重试,`msg` 里有截止时间 |
 | 102 | `BLOCKED` | 被拉黑或全局封禁 | 不重试 |
@@ -135,8 +142,9 @@ MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,
 | 107 | `PRECONDITION` | 权限够,但会话当前状态不允许(已解散/群主退群/目标不在群) | 不重试,提示 msg 里的原因 |
 | 108 | `ALREADY_EXISTS` | 资源已存在(建群撞上自己刚建的 conv_id) | 视为重试成功 |
 
-`TIMEOUT` 是唯一需要"盲目重发"的:网关无法确定那条记录是否已经被分配 seq,
-重发安全,不重发才可能丢消息。
+`TIMEOUT` 与 `RETRY` 都鼓励重发,但语义不同:`TIMEOUT` 是「可能已写」,
+网关会断连,客户端重连后必须用**同一个 cmid** 重发;`RETRY` 是「确定没写」,
+连接保持,退避后原样重发即可。前者靠去重兜底,后者不会产生重复。
 
 `REVOKE_DENIED` 与 `REVOKE_EXPIRED` 分开:前者是「这条不属于你或不能撤」,
 后者是「撤晚了」。对用户是两句不同的话,压成一个码就只能说「撤回失败」。
@@ -148,7 +156,8 @@ MarkRead 落库后经 NATS 发事件,pusher 推给对方 —— fire-and-forget,
 ## 协议版本
 
 `AuthRequest.proto` 是客户端实现的协议版本,0 视为 1(老客户端不会填)。
-服务端上限是 `gateway.maxProtocolVersion`,超出直接回 `UNSUPPORTED_PROTO`。
+服务端上限是编译期常量 `maxProtocolVersion`(当前为 1,不是配置项),超出直接
+回 `UNSUPPORTED_PROTO`。
 
 这个字段和帧头的 `version` 不是一回事:后者是 gwx 的帧格式版本,业务无权解释。
 
@@ -252,9 +261,14 @@ TLS 连接的写合并（`tls.Conn` 不支持 writev，逐块写会变成每帧�
 
 ## 超时语义
 
-`Send` 返回错误时,Handler 会先回 `Error{code=TIMEOUT}`,然后**返回 error 让
-gwx 关闭连接**。理由:这条记录可能已经进了 raw,继续处理后续帧会让客户端看到
-的确认顺序与实际 seq 顺序错位。客户端重连后重发同一条,命中去重拿回原 seq。
+`Send` 返回错误时按「确定没写 / 可能已写」分两类:
+
+- `FailedPrecondition` / `InvalidArgument`:确定没进 raw,回 `Error{code=RETRY}`
+  并**保持连接**;客户端退避后原样重发是安全的。
+- 其余下游错误(超时/不可用):那条记录可能已经进了 raw,回
+  `Error{code=TIMEOUT}` 并**返回 error 让 gwx 关闭连接**。继续处理后续帧会让
+  客户端看到的确认顺序与实际 seq 顺序错位。客户端重连后用**同一个 cmid**
+  重发,靠去重拿回原 seq。
 
 这是 gwx `OnMessage` 契约要求的做法(见 gwx/conn.go 的 Handler 注释)。
 
@@ -335,7 +349,8 @@ PushRequest{msg: Push, uids: []int64, device: string} → PushResponse{delivered
 
 ## 当前边界
 
-- 没有限流、没有消息大小之外的配额检查(可以做成 gwx 中间件)。
+- 没有**消息速率**限流;连接数配额已有(未认证全局/每 IP、已认证全局/每 uid/每 IP,
+  `MaxUnauth*` / `MaxAuthed*`),超限拒绝计入 `gateway_authed_rejected_total`。
 - ingress 的 Kafka/NATS 只做了编译级 + 派发逻辑单测,没有端到端集成测试。
 
 ## 在线状态
@@ -353,11 +368,13 @@ PushRequest{msg: Push, uids: []int64, device: string} → PushResponse{delivered
 
 ## 配置
 
-见 `cmd/gateway/config.example.json`。`tokens` 不能为空,否则没人能认证。
+见 `cmd/gateway/config.example.json`。`auth_service.addr` 与 `tokens` 至少配置
+一个:前者走认证服务,后者是开发用的静态表;两个都配或都不配都是启动错误。
 `redis.addr` 为空则不启用在线状态(网关仍收发,只是推送找不到它);
 配了 `redis` 就必须配 `gateway_addr`,且必须是对外可达地址。
 
 `tls` 整段为空时明文监听,启动会打一条 WARN —— **只允许用于开发联调**。
+`profile=prod` 时缺 TLS 配置直接拒绝启动(不是 WARN)。
 生产必须配齐 `cert_file` / `key_file`,理由见上面「TLS」一节。
 
 ## 测试

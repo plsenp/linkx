@@ -5,7 +5,7 @@
   "seq_topic": "kafka-seq",
   "consumer_group": "linkx-pusher",
   "pg_dsn": "postgres://postgres:postgres@127.0.0.1:5432/linkx?sslmode=disable",
-  "nats_url": "nats://127.0.0.1:54222",
+  "nats_url": "nats://127.0.0.1:4222",
   "redis": {
     "addr": "127.0.0.1:6379",
     "username": "",

@@ -76,22 +76,37 @@ provider(span 是 no-op)。日志始终可用,`obs.logs.level/format` 可调。
 
 | 进程 | 指标 |
 |---|---|
-| core / sequencer | `linkx_sequencer_processed_total`、`_duplicates_total`、`_invalid_total`、`_snapshots_total`、`_snapshot_failures_total`、`_event_dedup_errors_total`;gauge:`_dedup_entries`、`_inflight` |
-| core / store | `linkx_store_stored_total`、`linkx_store_duplicates_total`、`linkx_store_invalid_total` |
-| core / pusher | `linkx_pusher_messages_total`、`_delivered_total`、`_failed_total`、`_offline_total`、`_no_route_total`、`_dead_total`、`_offline_events_total`(离线触达事件数,按收件人计) |
-| gateway | `linkx_gateway_authed_total`、`_sent_total`、`_failed_total` |
-
+| core / sequencer | `linkx_sequencer_processed_total`、`_duplicates_total`、`_invalid_total`、`_snapshots_total`、`_snapshot_failures_total`、`_event_dedup_errors_total`;gauge:`_dedup_entries`、`_inflight`、`_pending_entries`;counter:`_backpressure_total` |
+| core / store | `linkx_store_stored_total`、`linkx_store_duplicates_total`、`linkx_store_invalid_total`、`linkx_store_insert_permanent_errors_total`(永久错误跳过并计入死信,>0 = 数据缺失) |
+| core / pusher | `linkx_pusher_messages_total`、`_delivered_total`、`_failed_total`、`_offline_total`、`_no_route_total`、`_dead_total`、`_push_budget_exhausted_total`、`_offline_events_total`(离线触达事件尝试数,按收件人计) |
+| gateway | `linkx_gateway_authed_total`、`_sent_total`、`_failed_total`、`_authed_connections`、`_authed_rejected_total`、`_idle_closed_total`、`_push_slow_failed_total` |
+| gateway / media | `linkx_auth_client_{hits,misses,stale,upstream_failures,rejected,negative_hits}_total`、`linkx_auth_client_breaker_open`(认证缓存/熔断) |
+| core / ingress | `linkx_ingress_seq_reply_timeouts_total`、`linkx_ingress_nats_connected` |
 | core / ingress | `linkx_outbox_pending`、`linkx_outbox_attempts`、`linkx_outbox_failed_total`、`linkx_outbox_dead_total`(outbox relay) |
 | 所有消费进程 | `linkx_kafka_consumer_lag`(分区级,标签 group/topic/partition)、`linkx_kafka_consumer_lag_group`(汇总,告警用) |
+
+**阶段耗时直方图**(2026-12 新增)按模块注册,均带 `stage` 标签:
+
+| 指标 | stage |
+|---|---|
+| `linkx_gateway_stage_seconds` | `send` / `revoke` / `total` |
+| `linkx_ingress_stage_seconds` | `produce` / `reply` / `send` / `total` |
+| `linkx_sequencer_stage_seconds` | `prefetch` / `process` / `snapshot` / `raw_age` / `emit_ack` / `reply` / `total` |
+| `linkx_store_stage_seconds` | `insert` |
+| `linkx_pusher_stage_seconds` | `recipients` / `routes` / `push` / `total` |
+
+HistogramVec 是懒注册的:没有流量时 `/metrics` 里不会出现该指标行,排查前
+先跑一轮流量。
 
 **消费 lag** 由 `wire.StartKafkaLagReporter` 后台每 15s 刷新(kadm 查组提交
 位点与分区末端 offset),core 上报 store/pusher/sequencer 三组,独立进程各上报
 自己的组。**outbox 积压**来自 relay 每轮扫描前的 `count(*)`:pending 是量,
 attempts 是重试压力(积压不大但 attempts 持续涨 = 同一批记录反复失败,和
-「单纯消费滞后」是两种问题)。
+「单纯消费滞后」是两种问题)。`outbox_dead_total > 0` 表示重试超限、事件永久
+丢失,必须告警并人工补投。
 
-**还没埋的**(见 §7):NATS 丢回复、端到端推送延迟分布。前者可以从
-`ingress_seq_reply_timeouts_total` 与日志补,后者需要客户端回执采样。
+**还没埋的**(见 §7):端到端推送延迟分布(需要客户端回执采样);NATS 丢回复
+已有 `linkx_ingress_seq_reply_timeouts_total` 与 `linkx_ingress_nats_connected`。
 
 > sequencer 指标来自 `kafkarun.Runner.Stats()`:它是**当前归属分区**的瞬时
 > 视图(分区迁移后新 owner 从自己的检查点继续),不是进程生命周期累计。
@@ -157,9 +172,11 @@ ctx, span := obs.StartConsumerSpan(ctx, "store.consume",
 defer span.End()
 ```
 
-**当前状态**:gRPC 链路已全量接入;raw / kafka-seq 的 header 注入与消费端
-span 尚未落地(见 §7)。在此之前,sequencer → store/pusher 段是独立的
-trace 起点 —— 排「消息为什么慢」时仍要看各进程的 RPC 指标与日志。
+**当前状态**:gRPC 链路已全量接入;raw / kafka-seq 的 traceparent 注入与
+提取也已接线(ingress 写 raw、sequencer 转发、store/pusher 提取)。尚未落地
+的是**消费端 span**(`obs.StartConsumerSpan` 还没有生产调用),所以
+sequencer → store/pusher 段目前是独立的 trace 起点 —— 排「消息为什么慢」时
+仍要看各进程的 RPC 指标与阶段直方图。
 
 ---
 
@@ -196,7 +213,8 @@ gRPC 拦截器在**失败**时自动打一条 `grpc failed` 日志,带
 
 | 现象 | 先看 |
 |---|---|
-| `/metrics` 404 | 该进程的 `obs.metrics.listen` 没配;端口在启动日志里(`metrics listening`) |
+| `/metrics` 连接被拒 | 该进程的 `obs.metrics.listen` 没配(不配就不开端口);配了会在启动日志里打 `metrics listening` |
+| `/metrics` 404 | 端口已开但路径不对(抓取地址少了/多了前缀) |
 | trace 断在 gateway | 下游是否配置了 trace(没配时客户端仍会注入,traceparent 被忽略但不会报错) |
 | trace 只有一半 span | 采样:入口的比例采样决定整条 trace;把 `sample_ratio` 调到 1 复现 |
 | Collector 没收到 | `traces.enabled` 是否为 true、endpoint 是否为 base URL、导出错误在进程日志 `traces` 相关 Warn |
@@ -234,15 +252,11 @@ groups:
 
 ## 7. 已知边界(后续)
 
-1. **异步链路 trace**:ingress→raw→sequencer→kafka-seq→store/pusher 的
-   header 注入/提取尚未接线(`obs.Traceparent`/`WithTraceparent` 已可用);
-   注意 sequencer 包刻意保持「只依赖标准库」,接线时应由 adapter/入口层
-   处理上下文,避免把 otel 依赖带进状态机。
-2. **Kafka 消费 lag**:需要在消费者侧读 `kadm`/`kmsg` 的 lag,当前只有
-   `store_duplicates_total` 之类的间接信号。
-3. **outbox 积压**:可加 GaugeFunc 查 `conv_outbox`(按 `sent_ts=0` 计数),
-   目前只能靠 relay 日志与审计表。
-4. **exemplars**:Prometheus 侧暂未接 trace exemplar,指标到 trace 的跳转
+1. **消费端 span**:ingress→raw→sequencer→kafka-seq→store/pusher 的
+   traceparent 注入/提取已接线;`obs.StartConsumerSpan` 还没有生产调用,
+   消费段目前是独立 trace 起点。注意 sequencer 包刻意保持「只依赖标准库」,
+   接线时应由 adapter/入口层处理上下文,避免把 otel 依赖带进状态机。
+2. **exemplars**:Prometheus 侧暂未接 trace exemplar,指标到 trace 的跳转
    目前靠时间 + trace_id 搜索。
-5. **metrics 只走 Prometheus pull**:不支持 OTLP push(与 trace 不同传输,
+3. **metrics 只走 Prometheus pull**:不支持 OTLP push(与 trace 不同传输,
    这是有意的:指标通常由集群内 Prometheus 抓取)。

@@ -1,6 +1,9 @@
 # SDK 设计(v2)
 
-> 状态:**设计 v2,取代 v1 的「Go + TS 双实现」方案**。本版只改文档,代码尚未开始。
+> 状态:**设计 v2,取代 v1 的「Go + TS 双实现」方案**。核心已实现(2026-11/12):
+> Rust 内核 + native 壳 + C ABI + Dart/Flutter 绑定 + Go 服务端 SDK;
+> 分期状态见 §9,落地记录见 §11–§14。未实施的是 P5 Web/WASM 与各节标注的
+> 后续项——本文保留设计意图,但「已实现/未实现」以下文的分期表与落地记录为准。
 >
 > 与 v1 的关系:v1 的 **L3 同步语义**(游标只滞后、缺口不交付、cmid 重发、墓碑持久化、
 > 顶号终态)经过评审保留;变的是**实现形态**——客户端内核统一为 Rust 一份,
@@ -28,12 +31,12 @@ Kotlin+Swift 两套;UniFFI 的类型化优势在"多原生壳"场景才值回成
 |---|---|---|
 | 客户端内核 | **一份 Rust core(Sans-I/O)** | 4 个客户端目标(Android/iOS/Flutter 桌面/Web)共用同一套 L1–L3,不再有 JS 第二实现 |
 | 平台绑定 | UniFFI(Kotlin/Swift)、C ABI(Dart/Flutter 桌面,未来 mygo 用 cgo)、wasm-bindgen(Web) | 三套绑定都只暴露"两个字节函数",不重复定义业务模型 |
-| 服务端接入 | **Go Server SDK**(内部服务/OA)+ **Admin(仅 internal,走 BFF)** | 后端 Go 栈,与管理权限物理隔离 |
+| 服务端接入 | **Go Server SDK**(内部服务/OA)+ **Admin 独立包 `sdk/go/adminclient`**(独立端口/令牌) | 后端 Go 栈,与管理权限物理隔离 |
 | 跨 FFI 协议 | `linkx.sdk.v1` 的 protobuf `Request` / `Reply` 信封 | 控制面与业务载荷都是字节,四端只需 protobuf 代码生成 |
-| 本地存储(native) | **两个 SQLite 文件**:`sync.db`(游标/待发送/墓碑)+ `messages.db`(消息+索引) | 全保留的无界增长不得拖累同步正确性;消息库可清可重建 |
+| 本地存储(native) | **单文件 SQLite**:消息、游标、墓碑、待发送同库(实现已改为单文件,见 §5.1) | 全保留的无界增长不得拖累同步正确性;消息库可清可重建 |
 | 本地存储(Web) | 仅 `sessionStorage` 存同步状态;**不建消息库** | Web 不做本地查询(已确认),避免 IndexedDB 与多标签页复杂度 |
-| 客户端消息查询 | **native 支持**:分页 / 跨会话 / 发送者 / 类型 / 时间 / 全文(子串);Web 返回 `Unsupported` | 能力差异显式化,不假装支持 |
-| 全文检索 | 一期 **LIKE 子串扫描**(明确扫描上限与可取消),二期可换 FTS5 trigram,API 不变 | 「简单实现」优先;LIKE 对中文 2 字词天然可用,代价是扫描成本 |
+| 客户端消息查询 | **native 支持**:分页 / 跨会话 / 发送者 / 类型 / 时间 / 全文(子串);Web 规划返回 `Unsupported` | 能力差异显式化,不假装支持 |
+| 全文检索 | 一期 **LIKE 子串扫描**(当前实现对整段 body,只有 limit 1–200;扫描上限/超时/取消尚未实现),二期可换 FTS5 trigram | 「简单实现」优先;LIKE 对中文 2 字词天然可用,代价是扫描成本 |
 | 保留策略 | **全保留,不自动淘汰**;清理只能由客户端显式调用 | 已确认;SDK 提供 `LocalStats` + `ClearLocal*` API 与维护任务 |
 | 加密 | 一期不做,依赖 OS 沙箱加密;**默认排除系统备份** | 已确认;后续可加 SQLCipher,存储接口预留 |
 | 代理 | HTTP CONNECT + Basic + 平台发现;**不支持 PAC/SOCKS/NTLM**;失败不静默直连 | 企业代理必须支持(已确认) |
@@ -69,7 +72,7 @@ Kotlin+Swift 两套;UniFFI 的类型化优势在"多原生壳"场景才值回成
 
 ```
 sdk/
-├── spec/                 语言无关:frames.json(黄金帧)+ conformance/*.json + 回放录制
+├── spec/                 语言无关:frames.txt(黄金帧)+ conformance/*.json + 回放录制
 ├── proto/                仅客户端用到的 proto 子集(从 proto/ 裁剪生成)
 ├── rust/                 cargo workspace
 │   ├── core/             Sans-I/O 状态机:codec、auth、心跳、L3、Query/Store 指令编排
@@ -92,82 +95,98 @@ sdk/
 跨 FFI 只有两个方向:宿主把 `Request` 字节交给内核,内核把 `Reply` 字节交回宿主;
 native 壳与 wasm 壳只改变"谁执行 I/O",不改变协议。
 
+> **实现注记(2026-12)**:早期设计稿的编号已经演进。**实际编解码以
+> `sdk/proto/linkx/sdk/v1/client.proto` 与
+> `sdk/rust/crates/core/src/control.rs` 为准**;schema 目前只回填到 Request 16 /
+> Event 11,Rust 已实现的 Request 17–29 / Event 12–23 还没进 proto。
+> 生成 Kotlin/Swift/prost 绑定时不要用旧编号,也暂时不能只靠 schema。
+
 ### 3.1 Request(宿主 → 内核)
 
-```proto
-// proto/linkx/sdk/v1/client.proto(示意)
-message Request {
-  oneof req {
-    ConnectReq        connect               = 1;  // url, device, token_provider_hint
-    SendReq           send                  = 2;  // conv, cmid, content_bytes
-    RevokeReq         revoke                = 3;  // conv, cmid, target_seq
-    SubscribeReq      subscribe             = 4;
-    UnsubscribeReq    unsubscribe           = 5;
-    HistoryReq        history               = 6;  // conv, dir, seq, limit(远端)
-    MarkReadReq       mark_read             = 7;
-    ConvOpReq         conv_op               = 8;  // create/add/remove/dissolve(oneof bytes)
-    QueryMessagesReq  query_messages        = 9;  // 本地查询、分页、全文(native)
-    LocalStatsReq     local_stats           = 10;
-    ClearLocalReq     clear_local           = 11; // conv? / before_ts? / all(messages only)
-    SetNetworkReq     set_network           = 12; // proxy, ca_pem, pin, no_proxy
-    LifecycleReq      lifecycle             = 13; // foreground/background/visibility/network_changed
-    SocketDataReq     socket_data           = 14; // 收到的字节
-    SocketClosedReq   socket_closed         = 15; // reason
-    TimerReq          timer_fired           = 16; // id
-    StoreResultReq    store_result          = 17; // StoreCmd 的回执(见 §3.3)
-    SyncStateReq      sync_state_loaded     = 18; // 启动时载入的 sync.db 快照
-    CloseReq          close                 = 19;
-  }
-}
-```
+1–16 是 schema 已有的部分;17–29 是 Rust 内核已支持、schema 待回填的扩展:
+
+| 编号 | 名称 | 用途 |
+|---|---|---|
+| 1 | `Connect` | 启动/切换 profile(`device`, `proto_version`) |
+| 2 | `ProvideToken` | 回应 `NeedToken`(不是 `set_token`) |
+| 3 | `Send` | 发送(`conv`, `cmid`, `content` 字节) |
+| 4 | `Revoke` | 撤回(`conv`, `cmid`, `target_seq`) |
+| 5 | `Subscribe` | 订阅会话 |
+| 6 | `Unsubscribe` | 取消订阅 |
+| 7 | `MarkRead` | 本地已读口径(`conv`, `seq`) |
+| 8 | `NetworkChanged` | 切网,立即重连 |
+| 9 | `Foreground` | 前台 |
+| 10 | `Background` | 后台 |
+| 11 | `SocketData` | 宿主读到的原始字节 |
+| 12 | `SocketClosed` | socket 关闭(`reason`) |
+| 13 | `TimerFired` | 定时器到点(`id`, `generation`) |
+| 14 | `StoreResult` | StoreCmd 的回执 |
+| 15 | `Close` | 关闭 |
+| 16 | `Connected` | socket 建立成功 |
+| 17 | `History` | 拉远端历史(`conv/dir/seq/limit/req_id`) |
+| 18 | `MarkRead`(服务端上报) | 与 7 的本地已读口径区分 |
+| 19 | `ReadQuery` | 查已读(`conv/uids`) |
+| 20 | `Dialogs` | 会话列表 |
+| 21 | `ConvOp` | 群管理(oneof 字节) |
+| 22 | `Export` | 冷数据导出任务 |
+| 23 | `SyncStateLoaded` | 启动时回灌游标/墓碑/待发送 |
+| 24 | `Members` | 群成员列表(`conv/include_left/req_id`) |
+| 25 | `Profiles` | 批量用户资料(`uids/req_id`) |
+| 26 | `QueryMessages` | 本地消息查询(分页/过滤) |
+| 27 | `LocalStats` | 本地库统计 |
+| 28 | `ClearLocal` | 清理本地库 |
+| 29 | `ExportGet` | 查询/重签导出任务 |
 
 ### 3.2 Reply(内核 → 宿主)
 
-```proto
-message Reply {
-  oneof reply {
-    OpenSocketReply open_socket   = 1; // url + tls/proxy 配置(宿主建立连接)
-    FrameReply       frame        = 2; // 要写进连接的字节
-    SetTimerReply    set_timer    = 3;
-    CancelTimerReply cancel_timer = 4;
-    NeedTokenReply   need_token   = 5; // 宿主去认证服务换/续 token,再送 Request.set_token
-    StoreCmd         store_cmd    = 6; // 见 §3.3
-    EventReply       event        = 7; // 业务事件:Record/Sent/Kick/HistoryPage/QueryResult...
-    LogReply         log          = 8; // 结构化日志(trace_id 可选)
-    UnsupportedReply unsupported  = 9; // 例如 Web 上的本地查询
-    FatalReply       fatal        = 10; // 不可恢复:协议不支持/账号被顶到终态
-  }
-}
-```
+实际只有 8 个分支(与 `client.proto` 一致):
+
+| 编号 | 名称 | 用途 |
+|---|---|---|
+| 1 | `Frame` | 要写进连接的完整帧 |
+| 2 | `OpenSocket` | 宿主建立连接 |
+| 3 | `CloseSocket` | 宿主关闭连接(`reason`) |
+| 4 | `ScheduleTimer` | 排定时器(`id/generation/after_ms`) |
+| 5 | `CancelTimer` | 取消定时器 |
+| 6 | `NeedToken` | 宿主换/续 token 后送 `ProvideToken` |
+| 7 | `Event` | 业务事件;schema 1–11 + Rust 已实现的 12–23(历史页/已读/成员/资料/本地查询等) |
+| 8 | `StoreCmd` | 存储指令(见 §3.3) |
+
+**没有** `log` / `unsupported` / `fatal` 这三种 Reply:不可恢复错误走
+`Event.Fatal`,日志由宿主自己采。
 
 ### 3.3 存储是异步通道(core 仍然没有 I/O)
+
+实际的 `StoreCmd` 有 8 个分支(schema 与 Rust 一致):
 
 ```proto
 message StoreCmd {
   oneof cmd {
-    PersistSyncCmd  persist_sync  = 1; // 游标/待发送/墓碑增量 → sync.db
-    UpsertMsgsCmd   upsert_msgs   = 2; // 消息批量写入(native)
-    QueryMsgsCmd    query_msgs    = 3; // 本地查询(native;Web 返回 Unsupported)
-    ClearMsgsCmd    clear_msgs    = 4;
-    StatsCmd        stats         = 5;
-    MaintenanceCmd  maintenance   = 6; // WAL checkpoint / incremental vacuum / FTS 维护
+    PersistCursor    persist_cursor    = 1; // 游标
+    PersistTombstone persist_tombstone = 2; // 撤回墓碑
+    PersistPending   persist_pending   = 3; // 待发送
+    RemovePending    remove_pending    = 4;
+    UpsertMessages   upsert_messages   = 5; // native 写本地消息库;Web 回 unsupported
+    QueryMessages    query_messages    = 6;
+    ClearMessages    clear_messages    = 7;
+    Stats            stats             = 8;
   }
-  uint64 id = 100; // 配额回执
+  uint64 id = 100;
 }
 ```
 
-- native 壳:同步执行 SQLite,立即通过 `Request.store_result` 回执;
-- Web 壳:不实现消息库,`query_msgs` 直接回 `Unsupported`;
+- native 壳:同步执行 SQLite(单文件,见 §5.1);**`StoreResult` 回执尚未实现**,
+  driver 对落盘错误目前直接忽略;也没有 `Event::LocalStoreError`。
+- Web 壳:不实现消息库,本地查询返回 Unsupported。
 - core 不假设存储是同步的:每个 StoreCmd 带 id,回执按 id 关联,顺序无关。
 
 ### 3.4 绑定形态
 
-| 平台 | 绑定 | 导出 |
+| 平台 | 绑定 | 状态与导出 |
 |---|---|---|
-| Android | UniFFI → Kotlin | `Client(uid, config_bytes)`、`post(req_bytes): bytes`、`poll(timeout_ms): bytes`、`close()` |
-| iOS | UniFFI → Swift | 同上,薄封装成 `AsyncSequence` |
-| Flutter 桌面/移动 | C ABI(手写 `bindings/c/linkx.h`) | `linkx_client_new/post/next_reply/free`,Dart `dart:ffi` + 轮询流 |
-| Web | wasm-bindgen | `post(Uint8Array): Uint8Array`、`poll(timeout): Uint8Array`;JS adapter 实现 WS/sessionStorage/timer/visibility |
+| Android/iOS(未来原生壳) | UniFFI → Kotlin/Swift | 生成物已就绪,原生壳未打包;实际内核构造是 `LinkxClient::new(host, port, device)`,TLS/代理走 `with_network`(不是 `Client(uid, config_bytes)`) |
+| Flutter 桌面/移动 | C ABI(手写 `bindings/c/linkx.h`) | 已实现:`linkx_client_new`(创建时 JSON 传 TLS/代理配置)/`post`/`next_reply`/`free`,Dart `dart:ffi` + 轮询流 |
+| Web | wasm-bindgen | **未实施**(P5);规划 `post/poll` + JS adapter 实现 WS/sessionStorage/timer/visibility |
 | 未来 mygo | cgo 调同一 C ABI | 不改 native 库 |
 
 **线程模型**:一个 client 一个 owner 线程执行 `post`/`poll`;所有 `Reply` 在 `poll` 线程
@@ -176,7 +195,7 @@ message StoreCmd {
 ### 3.5 认证
 
 内核不直接访问认证服务:`AuthResponse` 需要 token 时发 `NeedToken`,
-宿主调认证服务(或本地 token 缓存)后送 `Request.set_token`;内核负责 token 过期前
+宿主调认证服务(或本地 token 缓存)后送 `Request.provide_token`;内核负责 token 过期前
 提前触发刷新(避免热路径上卡一次 RTT)。
 
 ## 4. L3 状态模型(沿用 v1)
@@ -195,7 +214,8 @@ v1 §3 的两组状态与九条规则继续有效,这里只列出跨语言不变
 | 兼容 | 未知 Cmd 忽略并计数;未知 Content oneof 降级渲染 |
 | 订阅 | 未订阅会话只推进 `MaxSeq`/未读,不交付正文;Subscribe 后先补拉再交付 |
 
-v1 的契约用例(20 条)继续沿用,新增"本地查询/存储"用例(§8)。
+v1 的契约用例继续沿用(当前 `sdk/spec/conformance` 15 条),本地查询/存储用例
+尚未补齐(§8)。
 
 ## 5. 本地消息库(native)
 
@@ -203,144 +223,131 @@ v1 的契约用例(20 条)继续沿用,新增"本地查询/存储"用例(§8)。
 > (分页、跨会话、全文)。代价是 SDK 永久承担 schema 迁移、空间管理与备份策略,
 > 这些在 §5.6/§5.7 里写成硬约束。
 
-### 5.1 两个文件,按"关键性"拆分
+### 5.1 单文件 SQLite(实现与原设计的差异)
+
+**实际是单文件**,不是设计稿里的 `sync.db` + `messages.db` 两个文件:收到消息 →
+写消息 + 推进游标经常要在同一个事务语义里一起完成,拆两个文件会留下
+「消息在、游标没动」的崩溃裂缝(见 `sdk/rust/crates/native/src/store.rs` 包注释)。
 
 | 文件 | 内容 | 损坏/写满时 |
 |---|---|---|
-| `sync.db` | 游标、未发送队列、墓碑、schema 版本 | 关键:不能丢;写失败时内存继续运行并上报,重启最多重放(重复交付由 L3 吸收) |
-| `messages.db` | 消息正文、检索索引、本地会话索引 | 可丢弃可重建:停写并上报,收发/同步不受影响;恢复 = 清库重同步 |
+| 单文件 `<APP 沙箱>/linkx/<uid>/*.db`(路径由 C ABI 的 `store.path` 配置) | 消息、游标、墓碑、待发送、schema 版本 | 本地缓存,可丢弃重建;写失败不应把 SDK 拖死 |
 
-目录:`<APP 沙箱>/linkx/<uid>/`。**两个文件都必须排除系统备份**
-(iOS `NSURLIsExcludedFromBackupKey`,Android 放 `noBackupFilesDir`),原因:
-全保留 + 明文(一期不加密)会让备份体积与隐私风险同时失控。
+**必须排除系统备份**(iOS `NSURLIsExcludedFromBackupKey`,Android 放
+`noBackupFilesDir`):全保留 + 明文(一期不加密)会让备份体积与隐私风险同时失控。
 重装、换机不保留本地历史——这是"设备本地缓存"语义,不是账号级同步。
 
-### 5.2 schema(示意)
+### 5.2 schema(实际 v1)
 
 ```sql
--- sync.db
-CREATE TABLE cursors (
-  conv        TEXT PRIMARY KEY,
-  last_seq    INTEGER NOT NULL,   -- 已连续交付到的位置(只滞后)
-  max_seq     INTEGER NOT NULL,   -- 见过的最大 seq(未读计算)
-  last_read   INTEGER NOT NULL,
-  updated_ts  INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE outbox (             -- 未确认发送(含 content 字节)
-  cmid        TEXT PRIMARY KEY,
-  conv        TEXT NOT NULL,
-  content     BLOB NOT NULL,
-  created_ts  INTEGER NOT NULL
-);
-CREATE TABLE tombstones (         -- 撤回目标(全量小,启动时全读入内存)
-  conv        TEXT NOT NULL,
-  target_seq  INTEGER NOT NULL,
-  revoke_seq  INTEGER NOT NULL,
-  PRIMARY KEY (conv, target_seq)
-) WITHOUT ROWID;
-CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
-
--- messages.db
-CREATE TABLE messages (
+CREATE TABLE msg (                -- 已确认记录
   conv    TEXT NOT NULL,
   seq     INTEGER NOT NULL,
-  ts      INTEGER NOT NULL,       -- 服务器单调时间包络,跨会话排序用
+  ts      INTEGER NOT NULL,
   sender  INTEGER NOT NULL,
   kind    TEXT NOT NULL DEFAULT '',
   cmid    TEXT NOT NULL DEFAULT '',
-  content BLOB NOT NULL,          -- 原始 Content/ConvEvent/Revoke 字节(透传)
-  text    TEXT,                   -- 从 Content.text 提取;非文本为 NULL
+  body    BLOB NOT NULL,          -- 原始 Content/ConvEvent/Revoke 字节(透传)
   PRIMARY KEY (conv, seq)
-) WITHOUT ROWID;
-CREATE INDEX messages_ts     ON messages(ts);
-CREATE INDEX messages_sender ON messages(conv, sender, seq);
-CREATE INDEX messages_kind   ON messages(conv, kind, seq);
-CREATE TABLE local_meta (         -- 本地完整度:哪些会话有连续缓存
-  conv      TEXT PRIMARY KEY,
-  oldest_seq INTEGER NOT NULL,
-  newest_seq INTEGER NOT NULL,
-  contiguous INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);   -- schema_version
+);
+CREATE INDEX msg_conv_ts ON msg(conv, ts);
+CREATE INDEX msg_ts      ON msg(ts);
+CREATE INDEX msg_sender  ON msg(sender, ts);
+CREATE INDEX msg_cmid    ON msg(cmid) WHERE cmid <> '';
+
+CREATE TABLE conv_state (
+  conv     TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL,      -- 已连续交付到的位置(只前进)
+  max_seq  INTEGER NOT NULL,
+  read_seq INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE tombstone (          -- 撤回目标
+  conv       TEXT NOT NULL,
+  target_seq INTEGER NOT NULL,
+  revoke_seq INTEGER NOT NULL,
+  PRIMARY KEY (conv, target_seq)
+);
+CREATE TABLE pending (            -- 未确认发送
+  cmid     TEXT PRIMARY KEY,
+  conv     TEXT NOT NULL,
+  body     BLOB NOT NULL,
+  created  INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
 ```
 
-**不做冗余列**:撤回合并不写进 `messages` 表——墓碑全量在内存里(§5.1),
-core 在返回查询结果前把 `revoked/revoked_by_seq` 打上标记;未发送消息也由 core
-从内存 outbox 合并。`messages.db` 永远只是"已确认记录"的纯缓存,写入路径最短。
+schema 版本存在 `PRAGMA user_version`(当前 1);升级只做加法。
+**没有** `local_meta` 完整度表,`ListMessages` 也没有 `revoked/pending` 冗余列;
+这些是设计稿里的字段,尚未实现。
 
 ### 5.3 写入路径
 
-- 收到 `CMD_PUSH` 或 `HistoryPage` → 同一批次在一个事务里 `INSERT ... ON CONFLICT DO NOTHING`;
+- core 产出 `StoreCmd`(UpsertMessages / PersistCursor / PersistTombstone /
+  PersistPending / RemovePending)→ native driver 在存储线程同步调用
+  `Store::apply`;落库与状态推进顺序发生。
 - `PRAGMA journal_mode=WAL; synchronous=NORMAL`:崩溃最多回滚最后一个事务,
-  消息重拉、游标重放,符合 at-least-once;
-- 按 batch 提交(不是每条 fsync);写失败 != 收消息失败:上抛 `Event::LocalStoreError`,
-  投递照常交给 App。
+  消息重拉、游标重放,符合 at-least-once。
+- **已知缺口**:`StoreResult` 回执与 `Event::LocalStoreError` **尚未实现**,
+  driver 对落盘错误目前直接忽略(见 `native/src/driver.rs`)。设计稿里的
+  「写失败上报、投递照常」还没有落地。
 
-### 5.4 查询 API
+### 5.4 查询 API(实际实现)
 
-```go
-// 概念签名(实际是 linkx.sdk.v1 的 protobuf 消息)
-ListMessages{conv, from_seq?, to_seq?, before_seq?, limit}          // 会话内分页
-GetMessage{conv, seq}
-SearchMessages{conv?, text, sender?, kind?, ts_from?, ts_to?, limit, cursor} // 全文/筛选
-LocalStats{}
-ClearMessages{conv? | before_ts? | all}                              // 只动 messages.db
-```
+控制协议用 `Request.QueryMessages(26)` / `LocalStats(27)` / `ClearLocal(28)`,
+对应 `Event.MessageQueryPage(21)` / `LocalStatsResult(22)` / `ClearedResult(23)`。
 
-返回的 `Record` 字段:`conv/seq/ts/sender/kind/cmid/content/revoked/revoked_by_seq/pending`。
-`ListMessages` 结果 = 已确认记录(按 seq)+ 未发送消息(按 created_ts 追加,`pending=true`),
-这样重启后 UI 的"发送中"占位能恢复。
+`QueryMessages` 请求字段:
+`conv / before_seq / before_ts / ts_from / ts_to / sender / kind / query / limit / req_id`。
+`conv` 非空时按 `seq` 降序翻页,否则按 `ts` 降序;`limit` 被 clamp 到 1–200。
+结果按时间升序返回,带 `has_more` / `next_before_seq` / `next_before_ts`。
 
-**完整度语义**(必须有,否则 App 不知道要不要走远端):
-`oldest_local_seq / newest_local_seq / contiguous / has_more_local`。
-本地没有的部分由 App 调远端 `History`(或导出流程)补齐;SDK 不自动全量回填。
+`StoredMessage` 字段:`conv / seq / ts / sender / kind / cmid / payload`。
+设计稿里的 `revoked/revoked_by_seq/pending`、`oldest_local_seq/newest_local_seq/
+contiguous/has_more_local` **都还没有实现**;大白话:当前只能查已落库的记录,
+不会合并未发送消息,也不告诉 App 本地缓存是否连续。
 
-**Web**:`QueryMessages/LocalStats/ClearLocal` 返回 `Reply::Unsupported{feature:"local_store"}`,
-文档明确 Web 无本地查询能力,App 需分支处理。
+**Web**:P5 未实施,没有本地库。设计目标是返回 `Unsupported{feature:"local_store"}`。
 
-### 5.5 全文检索:一期做"简单实现"
+### 5.5 全文检索:当前是整段 body 的 LIKE
 
-已确认一期不引入分词器。语义 = **大小写不敏感的子串包含(CJK 按字符子串)**:
+实际实现(`native/src/store.rs`)是:
 
 ```sql
-SELECT ... FROM messages
-WHERE (conv = ? OR ? IS NULL)
-  AND (ts BETWEEN ? AND ?)
-  AND text LIKE '%' || ? || '%' ESCAPE '\'
-ORDER BY ts DESC LIMIT ?;
+WHERE CAST(body AS TEXT) LIKE '%<query>%'
 ```
 
-必须配的边界(否则全保留 + 全表扫是延迟炸弹):
+即对整段 protobuf body 字节做子串匹配,不是只索引 `Content.text`;只用
+`limit.clamp(1,200)` 控制返回量,**没有** `scan_limit`、查询超时、取消或
+`truncated` 标志。`busy_timeout(2s)` 只是 SQLite 忙等超时,不是查询超时。
 
-- `text` 只索引 `Content.text`,Card payload / 自定义类型不索引;
-- 单次查询 `scan_limit`(默认 20 万行)与 `timeout`(默认 2s),超限返回
-  `truncated=true` 并提示用户缩小范围,而不是无限等;
-- 查询在 native 后台线程执行,可取消(取消后丢弃回执);
-- 建议 App 带上会话或时间范围;全库搜索允许但受上述上限约束;
-- **升级路径**:二期加 `FTS5 trigram` 虚拟表 + 回填迁移,**API 与结果结构不变**;
-  `LIKE` 保留为 <3 字符查询的回退。功能开关放在 storage 层,不暴露给业务。
+原设计的边界(只索引文本、20 万行扫描上限、2s 超时、可取消、FTS5 trigram
+升级路径)保留为后续目标,不要当成已实现。
 
 ### 5.6 全保留的运维边界(必须写进 App 文档)
 
-- **清理只能由客户端显式调用**,默认永不淘汰;`ClearMessages` **只删 messages.db**,
-  游标/未发送/墓碑(sync.db)**绝对不清理**(已确认);
-- `ClearAll` 之后本地完整度归零,App 需要重新从远端拉最近几页;
-- SDK 定期维护(前台空闲/回前台):WAL checkpoint、`incremental_vacuum`、
-  删除后重建索引;全保留下大库的 `VACUUM` 可能耗时,只在清理后按需做;
-- `LocalStats` 给 App 做"存储管理"页:字节数、消息条数、本地最老/最新时间;
-- 空间告警由 App 负责(读 `LocalStats`),SDK 不做自动删除。
+- **清理只能由客户端显式调用**,默认永不淘汰;`ClearLocal` 只删 `msg` 表,
+  游标(`conv_state`)/待发送(`pending`)/墓碑(`tombstone`)不清理。
+- 清理后 App 需要重新从远端拉最近几页;当前没有 `local_meta` 完整度表,
+  「本地是否连续」需要 App 自己判断。
+- 设计中的定期维护(WAL checkpoint、`incremental_vacuum`、FTS 维护)、
+  损坏库改名 `.corrupt`、schema 前向迁移、`local_store_unavailable` 事件
+  **均未实现**;当前只有 `PRAGMA user_version` 的建表版本号。
+- `LocalStats` 给 App 做「存储管理」页:`msg_count / conv_count / pending_count /
+  db_bytes`。空间告警由 App 负责,SDK 不做自动删除。
 
 ### 5.7 迁移与恢复矩阵
 
+> **当前状态**:v1 只有 `PRAGMA user_version` 建表;下表中的前向迁移、损坏改名、
+> 写失败上报、`local_store_unavailable` 事件都还是设计目标,尚未实现。
+
 | 情形 | 行为 |
 |---|---|
-| schema_version 相同 | 直接打开 |
-| 旧版本 | 按内置迁移脚本前向迁移;迁移在后台线程,失败则清 messages.db |
-| 版本更高(降级安装) | 拒绝并清 messages.db(消息可重建);sync.db 若也更高 → 清空重同步 |
-| messages.db 打不开/损坏 | 改名 `.corrupt` 留证,新建空库,发事件提示"本地历史需重建" |
-| messages.db 写满/写失败 | 停止本地写入并上报;收发/同步/游标继续 |
-| sync.db 损坏 | 改名留证,同步状态归零,触发全量重同步(重复由 at-least-once 吸收) |
-| 迁移/清库期间的查询 | 返回 `local_store_unavailable`,不阻塞收发 |
+| schema_version 相同 | 直接打开(当前已实现) |
+| 旧版本 | 设计目标:按内置迁移脚本前向迁移;当前 v1 只建表 |
+| 版本更高(降级安装) | 设计目标:拒绝并清空本地库(消息可重建) |
+| 本地库打不开/损坏 | 设计目标:改名 `.corrupt` 留证,新建空库,发事件提示"本地历史需重建" |
+| 本地库写满/写失败 | 设计目标:停止本地写入并上报;当前 driver 忽略错误 |
+| 迁移/清库期间的查询 | 设计目标:返回 `local_store_unavailable`,不阻塞收发 |
 
 ## 6. 连接、认证、TLS、代理、生命周期
 
@@ -352,9 +359,10 @@ ORDER BY ts DESC LIMIT ?;
 
 ### 6.2 TLS
 
-- rustls;CA 来源两种:系统根证书(平台桥接传入 PEM)或 `custom_ca_pem`(私有 CA/MDM);
-- 支持 **SPKI 证书固定**(`pinned_spki[]`,可配置多个做轮换);
-- 仅 debug 允许 `dev_insecure`(生产构建编译期关闭);
+- rustls;实际 `TlsConfig` 支持内置 `webpki_roots`、`ca_pem`(私有 CA/MDM)与
+  `insecure_skip_verify`。**系统根证书平台桥接未做**。
+- **SPKI 证书固定(`pinned_spki[]`)未实现**;这是设计目标,不要按已有能力接入。
+- `insecure_skip_verify` 仅 debug 构建可用,release 拒绝(用于 e2e 自签网关)。
 - 证书错误属于**不可重试**错误,直接上报,不进退避循环。
 
 ### 6.3 企业代理(已确认必须支持)
@@ -364,14 +372,16 @@ ORDER BY ts DESC LIMIT ?;
 
 流程:`TCP → proxy → CONNECT host:port → 407 处理(Basic)→ 200 → TLS(rustls,目标 host)→ WS 握手`。
 
-- 配置:`SetNetworkConfig{proxy_url, username, password, no_proxy[], ca_pem, pinned_spki[]}`;
-- 平台发现由宿主负责并以同一个命令推入:Android `ProxySelector`/`ConnectivityManager`,
-  iOS `CFNetworkCopySystemProxySettings()`,桌面 `HTTPS_PROXY/HTTP_PROXY/NO_PROXY`;
-- 网络切换/回前台时重新发现并重连(切换网络后旧代理可能不再可用);
+- **没有运行期 `SetNetworkConfig` 命令**:代理/TLS 在创建客户端时以 JSON 配置
+  传入(`with_network` / C ABI `linkx_client_new` 的配置);改配置需要重建客户端。
+- 平台发现由宿主负责,把结果写进创建配置:Android `ProxySelector`/
+  `ConnectivityManager`,iOS `CFNetworkCopySystemProxySettings()`,桌面
+  `HTTPS_PROXY/HTTP_PROXY/NO_PROXY`;
+- 网络切换/回前台时由宿主重新发现并重建/重连(切换网络后旧代理可能不再可用);
 - `no_proxy` 匹配到则直连;
 - **代理失败绝不静默直连**(否则"公司要求走代理"会变成"看起来走了")。错误分类:
   `ProxyAuthRequired`(不重试,等新凭据)、`ProxyUnreachable/502/504`(退避重试)、
-  `ProxyTimeout`(重试)、`TlsError/PinMismatch`(不重试);
+  `ProxyTimeout`(重试)、`TlsError`(不重试;PinMismatch 随 pinning 一起待实现);
 - Web 不涉及:浏览器自己处理代理与 PAC。
 
 ### 6.4 生命周期钩子
@@ -402,11 +412,11 @@ ORDER BY ts DESC LIMIT ?;
 | 层 | 内容 | 工具 |
 |---|---|---|
 | core 单元 | 帧编解码、状态机、游标/缺口/去重/墓碑、发送重试 | `cargo test` + proptest |
-| 契约用例 | `sdk/spec/conformance/*.json`:v1 的 20 条 + 本地查询/清理/完整度用例 | Rust runner(内存驱动) |
-| 跨目标 parity | 同一份用例分别在 **native core 与 wasm core** 跑;查询用例标 native-only | `wasm-bindgen-test`(node) |
-| wire 对拍 | `sdk/spec/frames.json` 黄金帧:Go 端(gwx codec)↔ Rust codec ↔ wasm 一致 | Go test + cargo test |
-| 存储健壮性 | 半写/断电模拟、损坏库、磁盘满、schema 迁移、大库(10 万条)查询延迟 | Rust 集成测试(临时目录 + 故障注入) |
-| 真实链路 e2e | Rust CLI(`linkx-sdk-e2e`)跑 8 条:登录/收发/历史/缺口补拉/撤回/已读 | e2e compose,Go e2e 的 52 条保留 |
+| 契约用例 | `sdk/spec/conformance/*.json`:现有 15 条(主要是 L3 同步),本地查询/清理/完整度用例未补齐 | Rust runner(内存驱动) |
+| 跨目标 parity | 同一份用例分别在 **native core 与 wasm core** 跑;查询用例标 native-only | **未实施**(wasm 壳未做) |
+| wire 对拍 | `sdk/spec/frames.txt` 黄金帧:Go 端(gwx codec)↔ Rust codec 一致 | Go test + cargo test |
+| 存储健壮性 | 半写/断电模拟、损坏库、磁盘满、schema 迁移、大库(10 万条)查询延迟 | **未实施**(当前只有常规单测) |
+| 真实链路 e2e | Rust CLI(`linkx-sdk-e2e`)跑 8 条:登录/收发/历史/缺口补拉/撤回/已读 | **Rust CLI 未实现**;现有 Dart `real_gateway_probe` 与 C ABI/Android 真机验证 |
 | 浏览器 | Playwright:登录、收发、重连补拉、可见性切换 | CI node |
 | 故障注入 | 代理 407/502/超时;TLS 错误/Pin 错误;切网 | Rust 集成测试 + 本地 mock 代理 |
 
@@ -419,10 +429,10 @@ ORDER BY ts DESC LIMIT ?;
 |---|---|---|
 | P0(1.5–2w)✅ | `proto/` 独立 module + `sdk/spec` 黄金帧 + Rust workspace + Go↔Rust wire 对拍 + wasm 体积 spike + SQLite 体积 spike | 字节一致;体积数字出来(wasm/每 ABI)。见 §11 |
 | P1(1w,可并行)✅ | Go Server SDK(caller 连接、SendAsService、Conv、History/Read、webhook 验签辅助)+ Admin internal | 内部服务/OA 可联调;SDK 鉴权头被 `internal/caller` 接受(bufconn 测试)。见 §12 |
-| P2(3–4w)🚧 | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 21+ 条契约全绿;`wasm32` 编译守门绿。里程碑1(L3)已完成,见 §13 |
-| P3(3–4w) | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、sync.db;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | 真机/模拟器收发、切网重连、代理 407/502 流程;e2e 8 条 |
-| P4(2–3w) | ✅ **已提前实施(2026-11-26)**:messages.db 写入/查询/统计/清理 + 游标/墓碑/待发送落盘 | native 壳 `crates/native/src/store.rs`(单文件 SQLite);查询走控制协议 Request 26/27/28;已用 Dart SDK 对真实网关联调验证。未做:FTS 与 StoreResult 回执。见 `docs/client-completion.md` L3 |
-| P5(2w) | wasm + JS adapter(WS/sessionStorage/timer/visibility)+ parity + 浏览器测试 | Web 收发/补缺口;native↔wasm parity 绿 |
+| P2(3–4w)✅ | `core`:codec、控制协议、认证/心跳状态机、L3、StoreCmd 编排 + 契约用例(内存驱动) | 运行闭环完成,62 项测试全绿;契约完备性两项延后,见 §13.11 |
+| P3(3–4w)🟡 | `native` I/O:TCP/TLS/WS、CONNECT 代理、生命周期、SQLite;UniFFI(AAR/XCFramework)+ C ABI;Android/iOS 绑定;Rust e2e CLI | C ABI + Dart/Flutter + Android 真机已通;**iOS/macOS 构建、AAR/XCFramework、WS、Rust e2e CLI 未做**,见 §14 |
+| P4(2–3w) | ✅ **已提前实施(2026-11-26)**:本地消息库写入/查询/统计/清理 + 游标/墓碑/待发送落盘 | native 壳 `crates/native/src/store.rs`(单文件 SQLite);查询走控制协议 Request 26/27/28;已用 Dart SDK 对真实网关联调验证。未做:FTS、StoreResult 回执、完整度字段。见 `docs/client-completion.md` L3 |
+| P5(2w)⬜ 未实施 | wasm + JS adapter(WS/sessionStorage/timer/visibility)+ parity + 浏览器测试 | Web 收发/补缺口;native↔wasm parity 绿 |
 | P6 | 阶段二:OA 卡片动作、离线推送钩子(APNs/FCM 预留) | 随产品阶段 |
 
 **顺序注意**:P3 的绑定流水线是最容易超期的部分(Android NDK/Xcode 交叉编译、
@@ -486,15 +496,15 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 - **交叉编译未验证**:本机无 Android NDK、无完整 Xcode(只有 CommandLineTools),
   `aarch64-linux-android` / `aarch64-apple-ios` 无法产出。CI 前置:
   Android NDK + `cargo-ndk`;macOS runner + Xcode;Windows runner(Flutter 桌面)。
-- crates 需要 `cargo vendor` 后随仓库/镜像分发(当前环境可在首次联网时
-  fetch)。实测 vendor 体积:wasm spike 依赖 5.2MB、SQLite spike 依赖(含
-  `sqlite3.c`)约 28MB;workspace 的 `Cargo.lock` 入库,spikes 的 lock 不入库。
+- **`cargo vendor` 离线源尚未落地**:当前 `.cargo/config.toml` 用 rsproxy
+  镜像,仓库里没有 `vendor/`。设计上的离线分发目标(随仓库/镜像携带 crates)
+  仍未完成;workspace 的 `Cargo.lock` 入库,spikes 的 lock 不入库。
 - 新增 Makefile 目标:`make sdk-wire`、`make sdk-test`、`make sdk-portability`。
 
 ### 11.4 后续待办(P2 前)
 
-1. `cargo vendor` + `.cargo/config.toml` 离线源(P2 开始引入 prost/tokio 依赖前必须就绪);
-2. Rust 侧 protobuf 代码生成(prost/buf)与 wasm 体积二次实测;
+1. **未完成**:`cargo vendor` + `.cargo/config.toml` 离线源(P2/P4 已结束但仍未做);
+2. **未完成**:Rust 侧 protobuf 代码生成(prost/buf)与 wasm 体积二次实测;
 3. Android AAR / iOS XCFramework 的构建链(P3,需要 NDK/Xcode);
 4. `sdk/spec/conformance/` 用例与 runner(P2);
 5. `sdk/go` Server SDK(P1)。
@@ -512,12 +522,12 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | 业务方法 | `SendAsService`、`Revoke`、`CreateConv/AddMember/RemoveMember/DissolveConv`、`HistoryList`、`MarkRead/GetReads/ListDialogs`;其余走生成的 client | 编译 + 契约测试 |
 | 错误分类 | `server.BusinessError`(不重试)vs `server.Retryable`(status codes) | e2e:业务拒绝断言不可重试;Unauthenticated 不可重试 |
 | webhook 验签 | `sdk/go/server/webhook`(HMAC-SHA256 + 时间戳 ±5min + constant-time;CardAction 解析) | 8 组反例(篡改/过期/未来/缺头/错密钥/空密钥 fail-closed) |
-| Admin 内部客户端 | `internal/adminclient`(独立 `x-admin-token`、fail-closed)。**只能在 `github.com/plsenp/linkx/` 子树内 import**：仓库外的 BFF 用不了它 | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
+| Admin 内部客户端 | `sdk/go/adminclient`(独立 `x-admin-token`、fail-closed)。sdk 是独立 module,仓库外的 BFF 可直接 import `github.com/plsenp/linkx/sdk/adminclient` | bufconn 测试:正确令牌通、错误令牌 Unauthenticated、空令牌 Dial 失败 |
 | 模块边界 | root `go.mod` 加 `replace .../sdk => ./sdk/go`;sdk 只依赖 proto/grpc | 两种构建模式通过 |
 
 ### 12.2 刻意不做
 
-- Server SDK **不包含** AdminService(独立端口/独立令牌,放 `internal/adminclient`);
+- Server SDK **不把 AdminService 并入 `server`**(它走独立端口/独立令牌,放在 `sdk/go/adminclient`);
 - **不提供匿名调用**:Caller 为空时 Dial 直接失败(服务端也是 default-deny);
 - **不封装业务权限判定**:群管理/内容类型由服务端按调用方白名单校验,SDK 只搬运。
 
@@ -526,10 +536,8 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 - OA 侧所需的最小闭环已具备:以 bot 身份发消息(`SendAsService`)+ 接收入口
   回调(`webhook.Verify/ParseCardAction`);成员同步所需的 `AddMember/RemoveMember`
   也已封装;
-- 管理后台 BFF 若与本仓库同源(例如本仓自己的 cmd)，可直接用
-  `internal/adminclient` 访问 AdminService，不经过公共 SDK；**独立仓库的 BFF
-  不能 import `internal/`** —— 这条边界目前是文档承诺与代码可用性的缺口，
-  见 HANDOVER §11 待办；
+- 管理后台 BFF 可直接用 `sdk/go/adminclient` 访问 AdminService，不经过公共
+  `server` 包；sdk 是独立 module，独立仓库的 BFF 也能 import；
 - 下一阶段:客户端 Rust core(P2)与 OA 卡片链路(P6)可以并行推进。
 
 ## 附录:与 v1 的差异
@@ -537,15 +545,15 @@ seq=uint32 max、ext TLV、60KB 大 payload、单字节 payload。
 | 项 | v1 | v2 |
 |---|---|---|
 | 客户端语言 | Go + TS 双实现 | **Rust 单内核**(native + wasm),无 JS L3 |
-| 服务端接入 | v1 未展开 | Go Server SDK + Admin(internal) |
+| 服务端接入 | v1 未展开 | Go Server SDK + `sdk/go/adminclient`(独立包) |
 | 逻辑复用 | 靠 JSON 契约测试对齐两份 L3 | 同一份 L3;契约测试退化为"规格 + parity" |
-| 本地消息库 | **明确不做** | native 内置 SQLite(sync.db + messages.db),全保留 |
+| 本地消息库 | **明确不做** | native 内置单文件 SQLite,全保留 |
 | 全文检索 | 无 | 一期 LIKE 子串,二期 FTS5 trigram |
 | 存储安全 | — | OS 沙箱;一期不加密;默认排除备份 |
 | 构建 | go build / npm | cargo workspace + Android AAR / XCFramework / dylib / wasm |
 | FFI | — | `linkx.sdk.v1` Request/Reply(两个字节函数) |
 | 代理 | 未涉及 | HTTP CONNECT + Basic + 平台发现 |
-| 契约测试 | 20 条 × Go/TS 两 runner | 21+ 条 × Rust runner + native/wasm parity + Go 对拍 |
+| 契约测试 | 20 条 × Go/TS 两 runner | 15 条 × Rust runner + Go 黄金帧对拍;native/wasm parity 未做 |
 
 ## 13. P2 进行中(2026-11-21)
 
@@ -685,7 +693,7 @@ C ABI 是这一期的正式绑定,Dart 包是第一个消费者;UniFFI 生成物
 | C ABI | `sdk/rust/crates/ffi/src/c_abi.rs` | `cargo test -p linkx-ffi`:3 条集成测试 |
 | 头文件 | `sdk/rust/bindings/c/linkx.h` + `compile_check.c` | `make sdk-c-header`(C11 `-Wall -Wextra -Werror`) |
 | C ABI 冒烟 | `sdk/rust/crates/ffi/tests/c_abi.rs` | 测试不 import Rust 类型,直接声明 `extern "C"`;覆盖 handle/reply/错误码/并发:NeedToken→Ready→Subscribe→Send→ACK+Push→Deliver/Cursor |
-| Dart 包 | `sdk/dart` | `dart test`:4 条(黄金字节 + 假网关端到端 + 错误/close) |
+| Dart 包 | `sdk/dart` | `dart test`:52 条(content/export/media/conv_op/客户端/卡片/事件等) |
 | 假网关 | `sdk/dart/test/fake_gateway.dart` | 独立实现 LengthField v2 + gateway protobuf,不与 Rust 共用代码 |
 | Flutter 示例 | `sdk/flutter/linkx_demo` | `flutter test`(widget);真实 UI 运行需 Xcode/Android SDK |
 | 真实网关 | `sdk/dart/tool/real_gateway_probe.dart` | e2e 形态 A(authmock+core+gateway):`--insecure` 与「私有 CA + leaf 证书」两条路径都跑到 `OK` |

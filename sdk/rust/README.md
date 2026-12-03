@@ -46,10 +46,10 @@ I/O、存储、时钟、随机数都由平台壳注入;core 只推演状态。
 
 ## 离线与工具链(重要)
 
-- 本仓库的构建环境可能没有外网:crates 需要 `cargo vendor` 后提交/随镜像分发,
-  并在 `.cargo/config.toml` 里把 `crates-io` 指到 `vendor/`(P2 前完成);
-- CI 固定 Rust 版本(`rustup default 1.97.1`),`rust-toolchain.toml` 只声明
-  stable + 组件/目标,避免不同机器漂移;
+- **离线构建未完成**:crates 仍从 rsproxy 镜像拉取,仓库没有 `vendor/`;
+  「`cargo vendor` 后随仓库/镜像分发」是待办,不要按已有离线源理解;
+- CI 用 `dtolnay/rust-toolchain@stable`;`rust-toolchain.toml` 也声明 stable +
+  组件/目标。文档早期写的固定 1.97.1 已不是当前 CI 行为;
 - 交叉编译前置:**Android 需要 NDK**(`cargo-ndk`,arm64-v8a),**iOS 需要完整
   Xcode + iOS SDK**(当前开发机只有 CommandLineTools,无法产出 XCFramework)。
 

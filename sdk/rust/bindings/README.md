@@ -21,7 +21,9 @@ C ABI 是移动端一期(Dart FFI)的正式路径;UniFFI 的 `LinkxClient`/`TlsO
 
 ## Android NDK(本机)
 
-NDK r27c 已装在工作区 `.toolchain/android-ndk`(不入库)。交叉编译:
+本机使用 **NDK 28.2**(`/opt/homebrew/share/android-commandlinetools/ndk/28.2`);
+`android-env.sh` 的默认路径是 `.toolchain/android-ndk`,不存在时按实际安装路径
+覆盖。交叉编译:
 
 ```sh
 source sdk/rust/scripts/android-env.sh

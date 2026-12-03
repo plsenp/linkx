@@ -17,21 +17,19 @@ cmd/sequencer       独立进程入口(形态 B);形态 A 内嵌在 cmd/core
 
 ## 验证状态
 
-- `go build` / `go vet` 通过;`go test -race -count=20 ./sequencer/` 稳定通过。
-- 模块已加入父目录 `/Users/shen/plsenp/go.work` 的 `use` 列表,在仓库根目录直接
-  跑 `go` 命令即可,不再需要 `GOWORK=off`。`github.com/plsenp/gwx` 由 workspace
-  的 `replace` 解析到本地 `../gwx`。
+- `go build` / `go vet` 通过;`go test -race -count=20 ./internal/sequencer/` 稳定通过。
+- 仓库根 `go.mod` 用 `replace github.com/plsenp/gwx => ../gwx`,单独 clone 时需要
+  把 gwx 放到兄弟目录;如果父目录有 `go.work`,也可以把本模块加入它的 `use`
+  列表。没有 workspace 时直接 `go` 命令即可,不要依赖作者本机的路径。
 - `migrations/` 在 postgres:17-alpine 上实测;`pgstore` 有一组集成测试
   (`store_integration_test.go`),覆盖 Claim / LoadConvSeq / Snapshot /
-  epoch 栅栏 / 幂等重试 / prune / 段窗口过滤 / 未 seed 分区报错。
-  没有 `PG_TEST_DSN` 时自动跳过,所以无数据库的机器上 `go test ./...` 仍然可跑:
-  `PG_TEST_DSN='postgres://...' go test ./sequencer/adapter/pgstore/ -v`。
-- `migrations/` 在 postgres:17-alpine 上实测:建表、seed,以及 pgstore 的
-  `Claim` / `LoadConvSeq` / `Snapshot` / `LoadDedupSegs` / epoch 栅栏 /
-  同 epoch 幂等重试 / prune 删段 / 未 seed 分区报错全部分支通过。
-- `adapter/kafkarun` 只做到编译通过。`AdjustFetchOffsetsFn`、`PauseFetchPartitions`、
-  `OnPartitionsLost` 与静态成员(`InstanceID`) 的真实行为必须靠集成环境验证,
-  升级 franz-go 时请对照 `consumer_group.go` 重新核对调用顺序。
+  LoadDedupSegs / epoch 栅栏 / 幂等重试 / prune 删段 / 段窗口过滤 /
+  未 seed 分区报错。没有 `PG_TEST_DSN` 时自动跳过,所以无数据库的机器上
+  `go test ./...` 仍然可跑:
+  `PG_TEST_DSN='postgres://...' go test ./internal/sequencer/adapter/pgstore/ -v`。
+- `adapter/kafkarun` 已在真实 Kafka 上验证:`e2e/ -rebalance` 覆盖多实例扩缩容、
+  `kill -9` 后的分区交接与交接窗口零丢失;`cmd/sequencer` 作为独立进程跑通了
+  e2e 形态 B。升级 franz-go 时仍需对照 `consumer_group.go` 重新核对调用顺序。
 
 ## 不变量与代码位置
 
@@ -72,7 +70,8 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
    PG 事务期间 raw 继续处理。PG 故障时状态保留在内存并重试,代价只是崩溃后多重放一段。
 6. **进程级 fail-fast,而不是分区级重启。** 分区级重启需要在已分配分区上重新 seek,
    franz-go 各版本在这一点上的语义有差异,先用最稳妥的方式。代价:一个分区放弃会让本实例的全部分区
-   重启一次(约 10~20s 不可定序,期间 ingress 回"已受理")。静态成员保证重启后分区仍归属本实例。
+   重启一次(约 10~20s 不可定序,期间 ingress 等 seq 会超时,客户端同 cmid
+   重试后靠去重拿回原 seq)。静态成员保证重启后分区仍归属本实例。
    稳定后可改成分区级重启。
 
 ## 运维前置
@@ -87,10 +86,10 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
   与距上次成功快照的时间、`Stats().Duplicates` 比例、`Stats().DedupEntries`、
   `Stats().Inflight`。
 - raw 里记录的 header 契约:`sender`、`cmid`、`reply`;key = conv_id。ingress 必须写全。
-- 去重窗口 ≥ max(客户端最后一次重试距首发的时间 + ingress deadline,2×produce 交付超时)。
-  当前取 5 分钟(客户端重试 3s / 15s / 60s);`DeliveryTimeout` 默认 30s,所以下界是 60s。
-  配置小于下界时 `Config.setDefaults` 会抬升并打 Warn —— 这条关系不能靠运维记住:
-  未 ack 的去重条目一旦被窗口淘汰,`markAcked` 就找不到它,同一 cmid 会拿到第二个 seq。
+- 去重窗口必须 ≥ 2×produce 交付超时(`DeliveryTimeout`,默认 30s → 下界 60s);
+  `Config.setDefaults` 会校验并抬到这个下界。当前运行值 5 分钟,同时覆盖客户端
+  3s / 15s / 60s 的重试,但客户端与 ingress 的 deadline **不在自动校验里**,
+  改客户端重试策略时要同步确认窗口。
 
 ## 故障注入清单
 
@@ -108,8 +107,10 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 
 ## 下游需要的约定
 
-- store:`(conv_id, seq)` 唯一索引,`ON CONFLICT DO NOTHING`;另需 `(conv_id, sender, client_msg_id)` 唯一索引支撑客户端对账查询。
-- push:每会话 `last_pushed_seq`,丢弃 `seq <= last` 的重复;同一会话固定在同一个发布队列。
+- store:`(conv_id, seq)` 唯一索引,`ON CONFLICT DO NOTHING`。`conv_msg` 没有
+  `client_msg_id` 列,`(conv_id, sender, cmid)` 对账索引**尚未实现**。
+- push:pusher 没有每会话 `last_pushed_seq` 状态;同会话有序由「批内按 conv 分组、
+  组内串行」保证,重复推送由客户端按 `(conv, seq)` 去重。
 - 重放产生的重复副本会出现在 kafka-seq 的同一分区内,值与第一份逐字节相同(`ts` 也是 raw 的时间包络)。
 
 ## 容量参数与上界
@@ -122,15 +123,19 @@ franz-go 的实际顺序是:`OnPartitionsAssigned` → 拉取组 offset → `Adj
 | `max_convs_per_partition` | 每个 Worker(每个分区)缓存的会话状态上限 | 分区数 × max_convs × ~96B |
 | `conv_cache_ceiling_mb` | 上面那条的折算结果 | — |
 | `queue_batches_per_partition` | 每分区的 poller→worker 队列批数 | 分区数 × queue_batches × 4MiB |
-| `raw_queue_ceiling_mb` | 上面那条的折算结果 | — |
+| `queue_max_bytes_per_partition` | 队列的字节上限(实际暂停阈值) | 默认 256MiB/分区 |
+| `max_pending_entries_per_partition` | 待持久化条目硬上限 | 默认 200 万/分区,约 100B/条 |
+| `raw_queue_ceiling_mb` | 按批数折算的队列上界(日志估算值) | — |
 | `dedup_window` | 内存去重表窗口 | 条目数 ≈ 吞吐 × 窗口(约 74B/条) |
 | `producer_buffer_mb` | kafka-seq producer 的字节缓冲上限 | 固定 512MiB |
 
-默认值(64 分区 / `max_convs=1<<20` / `queue_batches=256`)算出来的两个上界
-约 6GB 与 64GB —— 它们**远大于稳态**(队列通常几乎空、dirty 会话远少于
-max_convs),不代表实际会占这么多。这个上界的意义是:它决定"配置被调到
-离谱量级时内存会先爆还是先背压"。真要接近这个量级,先调小这两个值或拆
-实例,而不是加机器。
+默认值(64 分区 / `max_convs=1<<20` / `queue_batches=256` / `queue_max_bytes=256MiB`)
+下,日志里的 `raw_queue_ceiling_mb` 约 64GB —— 它只按批数×4MiB 估算,是理论值;
+实际 dispatch 会在 `queue_max_bytes` 处暂停,64 分区的队列实际上界约 16GiB。
+待持久化状态另有 `max_pending_entries` 上限(64 分区约 12.8GB)。这些都
+**远大于稳态**(队列通常几乎空、dirty 会话远少于 max_convs),不代表实际会占
+这么多。真要接近这个量级,先调小这些值或拆实例,而不是加机器。
 
-判断实际是否贴着上限,看两个指标:`sequencer_dedup_entries`(去重表条目,
-≈ 吞吐 × 窗口)与 `sequencer_inflight`(已 emit 未确认数)。
+判断实际是否贴着上限,看 `linkx_sequencer_dedup_entries`、
+`linkx_sequencer_inflight`、`linkx_sequencer_pending_entries` 与
+`linkx_sequencer_backpressure_total`。

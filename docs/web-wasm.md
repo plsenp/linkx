@@ -37,7 +37,7 @@ WebSocket 语义对称,JS 侧把收到的每条 message 追加进缓冲区即可
     ├─ WebSocket(wss)→ 网关 mux → wsstream → 同一份 Frame
     ├─ 定时器:core ScheduleTimer → setTimeout → TimerFired
     ├─ 可见性:visibilitychange → Background/Foreground
-    └─ 存储:core StoreCmd → IndexedDB(可选)
+    └─ 存储:仅 sessionStorage 保存同步状态;不建本地消息库
   wasm 壳(linkx-core 的 wasm-bindgen 导出)
     ├─ start() / post(Request字节) 
     ├─ on_data(SocketData) / on_connected / on_closed
@@ -51,9 +51,9 @@ WebSocket 语义对称,JS 侧把收到的每条 message 追加进缓冲区即可
 
 1. **传输**:WS message 边界 ≠ 业务帧边界。JS 侧把收到的 message 顺序拼接,
    交给 `on_data`;core 的 `inbuf` 已经处理半帧/粘帧,无需改。
-2. **本地消息库**:浏览器没有 SQLite。wasm 壳**不配** `store.path`,
-   于是 `StoreCmd` 按既有设计转交宿主 —— JS 胶水写 IndexedDB。
-   这条路径在 L3 就已经留好,不需要新协议。
+2. **本地消息库:Web 不做**。浏览器没有 SQLite,而 sdk.md 已确认 Web
+   **只把同步状态放 `sessionStorage`、不建消息库**;消息类 `StoreCmd` /
+   `QueryMessages` 在 Web 返回 Unsupported。不要再按 IndexedDB 方案实现。
 3. **定时器**:core 输出 `ScheduleTimer{id,generation,after_ms}`,
    JS 用 `setTimeout` 转发,到点回灌 `TimerFired{id,generation}`。
    过期 generation 由 core 自己丢弃,与 native 壳同一套语义。
@@ -66,7 +66,7 @@ WebSocket 语义对称,JS 侧把收到的每条 message 追加进缓冲区即可
 | 项 | 内容 | 估时 |
 |---|---|---|
 | **P5a wasm 壳** | `crates/wasm` + wasm-bindgen 导出(post/on_data/next_reply/start),与 C ABI 同构;`crate-type=["cdylib"]` | 2–3 天 |
-| **P5b TS 胶水** | WS 字节流拼接、定时器、可见性、IndexedDB 存储(StoreCmd)、重连 | 3–4 天 |
+| **P5b TS 胶水** | WS 字节流拼接、定时器、可见性、sessionStorage 同步状态、重连 | 3–4 天 |
 | **P5c 浏览器验证** | Playwright 起页面连 e2e 网关:登录/收消息/发消息/断线重连;TLS 自签处理 | 2–3 天 |
 | **P5d parity** | native ↔ wasm 的契约帧对拍(同一组 Request/Reply 字节),复用 `sdk/spec` | 2 天 |
 | **P5e 体积与文档** | wasm 体积预算(历史测量:core 50KB raw/20KB gzip)、使用文档 | 1–2 天 |
@@ -81,8 +81,8 @@ WebSocket 语义对称,JS 侧把收到的每条 message 追加进缓冲区即可
   (部署配置),否则任意网站可建连(仍需 token 才能 AUTH,风险有限但应显式)。
 - **移动浏览器后台**:WS 会被系统挂起;依赖重连 + 重放(与移动端一致),
   不需要新机制。
-- **IndexedDB 存储的加密**:本地消息库明文落盘(桌面端也明文);Web 端
-  建议宿主自行决定是否启用。
+- **sessionStorage 的边界**:同步状态同样是明文,且随标签页关闭丢失;
+  Web 不承担本地历史,历史走远端 `History` 或冷导出。
 
 ## 结论
 

@@ -31,8 +31,9 @@ GET  /v1/media/{key}       key 形如 <uid>/<32位hex>.<ext>
 - 服务端代理下载(与冷读下载同一立场,见 `history/download.go` 头部注释:
   对象存储在内网客户端够不着、presign 签出去撤不回、endpoint 是部署细节);
 - `Content-Type` 由 key 的 ext 反推(上传时判的,对象内容不会变);
-- **不支持 Range**。视频拖动需要它,记为已知限制;做的时候给 BlobStore
-  加带 range 参数的读接口,而不是绕过代理直接下发签名 URL。
+- **支持单段 Range**:`Range: bytes=...` 返回 `206` 与 `Content-Range`,
+  越界返回 `416`,响应带 `Accept-Ranges: bytes`(视频拖动)。多段 Range
+  回退为 `200` 整段(客户端几乎不用);仍走服务端代理,不下发签名 URL。
 
 ## 鉴权模型(与冷读下载的关键差异)
 

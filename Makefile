@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench ci docs docs-check check issue-new issue-list issue-close issues issue-check sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
+.PHONY: proto sqlc gen test build bench ci docs docs-check check issue-new issue-list issue-close issues issue-check skills-install skills-check sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -67,6 +67,17 @@ issue-check:
 # 产品代码测试用 make test;完整检查(race/生成物/SDK)用 make ci。
 check: docs-check issue-check
 	go test ./tools/...
+
+# 把 .agents/skills 安装到全局 OpenCode skills 目录(其他项目/agent 可用)。
+skills-install:
+	./.agents/skills/install-global.sh
+skills-check:
+	@for s in docs-system local-issues dev-pipeline; do \
+		diff -rq ".agents/skills/$$s" "$${OPENCODE_SKILLS_DIR:-$$HOME/.config/opencode/skills}/$$s" >/dev/null || { \
+			echo "$$s 未安装或不是最新:运行 make skills-install" >&2; exit 1; \
+		}; \
+	done
+	@echo "skills 已全局安装且与仓库一致"
 
 # SDK 侧的校验。wire 基准是服务端(gwx codec)生成的,Rust core 与它是同一份
 # 字节基准;改协议/分帧后先跑这三个。

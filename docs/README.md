@@ -176,5 +176,6 @@ go run ./tools/docsgen -area sequencer   # 只看一个领域
 - `local-issues`:本地 issue 状态机、索引/看板、关闭记录;
 - `dev-pipeline`:plan/ADR → issue → 实现 → 检查 → 收尾的编排。
 
-每个 skill 自带 `SKILL.md`、参考文档和单文件 Go 工具;可复制到全局
-`~/.config/opencode/skills/` 供其他项目/agent 使用。
+每个 skill 自带 `SKILL.md`、参考文档和单文件 Go 工具;`make skills-install`
+会把它们安装到全局 `~/.config/opencode/skills/`,供其他项目/agent 使用;
+`make skills-check` 校验全局副本与仓库一致。

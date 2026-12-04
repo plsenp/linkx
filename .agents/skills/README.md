@@ -48,12 +48,22 @@ go run "$SKILL_DIR/scripts/issue/main.go" check
 ## 安装到全局(所有项目)
 
 ```bash
+make skills-install     # 安装/更新到 ~/.config/opencode/skills
+make skills-check       # 确认全局副本与仓库一致
+```
+
+等价的原始命令:
+
+```bash
 mkdir -p ~/.config/opencode/skills
 cp -R .agents/skills/docs-system \
       .agents/skills/local-issues \
       .agents/skills/dev-pipeline \
       ~/.config/opencode/skills/
 ```
+
+仓库里的 `.agents/skills/` 是**版本化源**,全局目录是给其他项目/agent 使用的
+副本;改完 skill 后跑一次 `make skills-install`。
 
 其他 agent(Claude Code 等)如果使用同一套 `SKILL.md` 约定,复制到对应的
 skills 目录即可;脚本不依赖 OpenCode 专有 API。

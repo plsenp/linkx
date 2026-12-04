@@ -336,11 +336,14 @@ func checkLinks(root string) []error {
 		}
 		name := entry.Name()
 		if entry.IsDir() {
-			if name == ".git" || name == "node_modules" || name == "target" || name == "vendor" {
+			switch name {
+			case ".git", ".tmp", ".toolchain", ".cache", ".dart_tool",
+				"node_modules", "target", "vendor":
 				return filepath.SkipDir
 			}
-			// iOS 工程里是 Xcode 生成的第三方 README,不参与本项目链接检查。
-			if strings.Contains(path, filepath.Join("linkx_demo", "ios")) {
+			// iOS/构建目录里是 Xcode/Flutter 生成的第三方 README,不参与本项目检查。
+			if strings.Contains(path, filepath.Join("linkx_demo", "ios")) ||
+				strings.Contains(path, filepath.Join("linkx_demo", "build")) {
 				return filepath.SkipDir
 			}
 			return nil

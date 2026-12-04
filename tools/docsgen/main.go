@@ -107,12 +107,16 @@ func repoRoot() (string, error) {
 		return "", err
 	}
 	for {
+		// 优先按 docs/ 识别项目根,这样工具可以复制到非 Go 项目使用。
+		if _, err := os.Stat(filepath.Join(dir, "docs")); err == nil {
+			return dir, nil
+		}
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
 			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", errors.New("找不到仓库根(go.mod)")
+			return "", errors.New("找不到项目根(docs/ 或 go.mod)")
 		}
 		dir = parent
 	}

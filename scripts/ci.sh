@@ -95,6 +95,17 @@ if want go; then
 	step "本地 Issue 索引与状态"
 	go run ./tools/issue check
 
+	step "skills 工具与 tools 同步"
+	cmp -s tools/docsgen/main.go .agents/skills/docs-system/scripts/docsgen/main.go || {
+		echo "tools/docsgen/main.go 与 skill 副本不一致;同步后重试" >&2
+		exit 1
+	}
+	cmp -s tools/issue/main.go .agents/skills/local-issues/scripts/issue/main.go || {
+		echo "tools/issue/main.go 与 skill 副本不一致;同步后重试" >&2
+		exit 1
+	}
+	echo "skills 工具与 tools 一致"
+
 	step "go build"
 	go build ./...
 

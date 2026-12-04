@@ -166,3 +166,15 @@ go run ./tools/docsgen -area sequencer   # 只看一个领域
 
 根 [`README.md`](../README.md) 是**项目首页**:定位、架构图、快速启动、角色入口。
 它不再承载协议细节、业务规则、运维手册 —— 那些都在 `docs/` 的条目里。
+
+## 给其他 agent 用
+
+这套模型与流程已抽象成三个 skill,在
+[`.agents/skills/`](../.agents/skills/README.md):
+
+- `docs-system`:条目化文档、frontmatter、索引、审计、迁移;
+- `local-issues`:本地 issue 状态机、索引/看板、关闭记录;
+- `dev-pipeline`:plan/ADR → issue → 实现 → 检查 → 收尾的编排。
+
+每个 skill 自带 `SKILL.md`、参考文档和单文件 Go 工具;可复制到全局
+`~/.config/opencode/skills/` 供其他项目/agent 使用。

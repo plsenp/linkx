@@ -161,5 +161,6 @@ go run ./tools/docsgen -check   # 文档 frontmatter/链接/索引
 ## 文档
 
 - [`docs/INDEX.md`](docs/INDEX.md):全部条目,按类型/领域/状态过滤;
+- [`docs/issues/INDEX.md`](docs/issues/INDEX.md):本地执行队列(issue 列表)与看板;
 - [`docs/README.md`](docs/README.md):文档规范、模板、生成与校验;
 - [`docs/archive/`](docs/archive/README.md):重构前原文与历史快照。

@@ -42,6 +42,38 @@ related: architecture, message-lifecycle, glossary
 7. **presence 是旁路索引,不是门禁。** Redis 抖动应降级,不能拒绝认证。
 8. **事件占 seq。** `conv_event` / `revoke` / `card_update` 都是流内记录;`read` 只走 Push。
 
+## 开发流程(本地 Issues)
+
+跨模块、有验收、需要追踪的改动先建 issue;一行修复可以直接改。
+
+```bash
+# 1. 建 issue(自动分配 4 位编号,生成 docs/issues/0001-*.md)
+make issue-new TITLE="网关 TIMEOUT/RETRY 语义回归" KIND=bug PRIORITY=P1 \
+  AREA=gateway SLUG=fix-gateway-retry
+
+# 2. 切分支:issue-0001-fix-gateway-retry
+git switch -c issue-0001-fix-gateway-retry
+
+# 3. 实现 + 测试;文档/issue/工具快速守门(不依赖 gwx)
+make check
+make test        # 产品代码测试(需要 ../gwx)
+
+# 4. commit 末尾写 Refs: issue-0001
+git commit -m "fix(gateway): 区分 TIMEOUT 与 RETRY
+
+Refs: issue-0001"
+
+# 5. 关闭:写结论、状态改 done、索引/看板重生成
+make issue-close ID=1 RESOLUTION="根因 + 修复 + 验证"
+```
+
+规则:
+
+- `make issue-list` 看当前队列;`make issues` 重生成索引/看板;
+- `done`/`wontfix` 必须有非空「关闭结论」;
+- 长期结论回写 `reference/`,issue 只保留执行上下文;
+- 大功能先建 `plans/`,issue 是 plan 下的执行切片。
+
 ## 工作区
 
 ```bash

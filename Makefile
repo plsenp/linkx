@@ -1,4 +1,4 @@
-.PHONY: proto sqlc gen test build bench ci docs docs-check sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
+.PHONY: proto sqlc gen test build bench ci docs docs-check check issue-new issue-list issue-close issues issue-check sdk-wire sdk-test sdk-portability sdk-go-test sdk-ffi-test sdk-ffi-build sdk-c-header sdk-dart-test sdk-flutter-test sdk-android-native sdk-android-test
 
 # proto 用 buf 管理:buf 自带解析器,不依赖本地 protoc 的版本;
 # lint 与 breaking 检查也在同一个工具里。
@@ -44,6 +44,29 @@ docs:
 	go run ./tools/docsgen
 docs-check:
 	go run ./tools/docsgen -check
+
+# ---- 本地 Issue tracker ----
+# make issue-new TITLE="..." KIND=bug PRIORITY=P1 AREA=gateway SLUG=fix-gateway-retry
+issue-new:
+	go run ./tools/issue new -title "$(TITLE)" -kind "$(or $(KIND),task)" \
+		-priority "$(or $(PRIORITY),P2)" -area "$(or $(AREA),platform)" \
+		-owners "$(or $(OWNERS),shen)" -slug "$(SLUG)" -plan "$(PLAN)" -related "$(RELATED)"
+issue-list:
+	go run ./tools/issue list $(if $(STATUS),-status "$(STATUS)",) \
+		$(if $(AREA),-area "$(AREA)",) $(if $(PRIORITY),-priority "$(PRIORITY)",) \
+		$(if $(ALL),-all,)
+issue-close:
+	go run ./tools/issue close -id "$(ID)" -resolution "$(RESOLUTION)" \
+		$(if $(filter wontfix,$(STATUS)),-wontfix,)
+issues:
+	go run ./tools/issue board
+issue-check:
+	go run ./tools/issue check
+
+# 本地快速守门:文档 + issue 索引 + 工具测试(不依赖 gwx)。
+# 产品代码测试用 make test;完整检查(race/生成物/SDK)用 make ci。
+check: docs-check issue-check
+	go test ./tools/...
 
 # SDK 侧的校验。wire 基准是服务端(gwx codec)生成的,Rust core 与它是同一份
 # 字节基准;改协议/分帧后先跑这三个。

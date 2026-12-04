@@ -92,6 +92,9 @@ if want go; then
 	step "文档索引与链接"
 	go run ./tools/docsgen -check
 
+	step "本地 Issue 索引与状态"
+	go run ./tools/issue check
+
 	step "go build"
 	go build ./...
 

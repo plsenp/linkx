@@ -280,7 +280,8 @@ func render(docs []doc, onlyArea string) string {
 	b.WriteString("- [接手 / 改代码](start/developer.md)\n")
 	b.WriteString("- [运维 / 排障](start/operator.md)\n")
 	b.WriteString("- [外部接入](start/integrator.md)\n")
-	b.WriteString("- [产品 / 管理](start/product.md)\n\n")
+	b.WriteString("- [产品 / 管理](start/product.md)\n")
+	b.WriteString("- [执行队列](issues/INDEX.md)\n\n")
 
 	sections := []struct {
 		Type  string

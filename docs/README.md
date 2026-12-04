@@ -25,6 +25,7 @@ docs/
   runbooks/                 # 照着做的操作手册
   adr/                      # 架构决策记录,一个决策一篇
   plans/                    # 未实施/进行中的计划
+  issues/                   # 本地执行队列(issue tracker)
   archive/                  # 历史快照与重写前原文,默认不读
 ```
 
@@ -36,6 +37,7 @@ docs/
 | `runbooks/` | `runbook` | 部署、告警、排障、演练 |
 | `adr/` | `adr` | 决策:背景 / 决定 / 后果 |
 | `plans/` | `plan` | 未实施:目标 / 验收 / 关闭条件 |
+| `issues/` | `issue` | 本地执行队列:这次做什么 / 验收 / 关闭结论 |
 | `archive/` | `archive` | 历史快照,不再追代码 |
 
 ## Frontmatter
@@ -94,6 +96,52 @@ related: sequencer-operations, storage-schema
 5. **Plan 必须有:** 目标、非目标、验收标准、关闭条件、当前状态。
 6. **不重复。** 同一事实只在一个 reference 里出现,其他位置链接过去。
 
+## 执行队列(Issues)
+
+`docs/issues/` 是本地 issue tracker:一个 issue 一个 Markdown 文件,状态在
+frontmatter,索引和看板由工具生成。它只记录「这次具体做什么 + 验收 + 关闭结论」;
+长期事实回写 `reference/`,决策回写 `adr/`。
+
+```yaml
+---
+id: issue-0001
+title: 网关 TIMEOUT/RETRY 语义回归
+type: issue
+kind: bug                 # bug | feature | task | doc
+status: open              # open | in-progress | blocked | done | wontfix
+priority: P1              # P0 | P1 | P2 | P3
+area: gateway
+owners: shen
+created: 2026-12-04
+updated: 2026-12-04
+closed:                   # done/wontfix 时必填
+blocked_by:               # blocked 时必填
+plan:                     # 可选,关联 plans/ 的 id
+related: gateway-errors   # 可选
+---
+```
+
+常用命令:
+
+```bash
+make issue-new TITLE="网关 TIMEOUT/RETRY 语义回归" KIND=bug PRIORITY=P1 \
+  AREA=gateway SLUG=fix-gateway-retry
+make issue-list                 # 默认 open/in-progress/blocked
+make issue-list AREA=sequencer
+make issue-close ID=1 RESOLUTION="根因 + 修复 + 验证"
+make issues                     # 生成 docs/issues/INDEX.md 与 BOARD.md
+make issue-check                # CI 校验
+```
+
+约定:
+
+- 分支名:`issue-0001-fix-gateway-retry`;
+- commit 末尾写 `Refs: issue-0001`;关闭时写 `Closes: issue-0001`;
+- `done`/`wontfix` 必须有 `closed` 日期和非空「关闭结论」;
+- 小改动不强制建 issue;跨模块、有验收、需要追踪的改动才建;
+- issue 关闭后不搬家,索引自动折叠到 Done/Wontfix;需要长期保留的结论回写
+  `reference/` 或新增 ADR。
+
 ## 生成与校验
 
 ```bash
@@ -102,7 +150,8 @@ make docs-check                  # CI:frontmatter + 链接 + 索引一致性
 go run ./tools/docsgen -area sequencer   # 只看一个领域
 ```
 
-`make ci` 会跑 `docs-check`。新增/删除/改 frontmatter 后必须重新生成索引。
+`make check` 跑 `docs-check` + `issue-check` + 工具测试;`make ci` 也会跑
+`docs-check` / `issue-check`。新增/删除/改 frontmatter 后必须重新生成索引。
 
 ## 新增与归档
 
